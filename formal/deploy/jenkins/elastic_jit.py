@@ -7,9 +7,9 @@ import os
 import re
 from pathlib import Path
 
-MAX_MODULES = 16
-MAX_DIRECT = 1024 * 1024
-MAX_SOURCE = 4 * 1024 * 1024
+MAX_MODULES = int(os.environ.get('ELASTIC_MAX_MODULES', '32'))
+MAX_DIRECT = int(os.environ.get('ELASTIC_MAX_DIRECT', str(4 * 1024 * 1024)))
+MAX_SOURCE = int(os.environ.get('ELASTIC_MAX_SOURCE', str(10 * 1024 * 1024)))
 HEX = re.compile('[a-f0-9]{64}')
 COMMUNITY = re.compile(r'Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*')
 GRH = re.compile(r'(?:Lib|New)(?:\.[A-Za-z][A-Za-z0-9_]*)+|Main|Statements')

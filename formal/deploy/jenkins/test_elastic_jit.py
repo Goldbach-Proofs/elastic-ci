@@ -56,9 +56,9 @@ class FrozenInputs(unittest.TestCase):
         self.assertEqual(set(jit.direct_sources(self.base,records,[self.dep])),{self.dep})
         with self.assertRaises(ValueError):jit.direct_sources(self.base,records,['unknown'])
         with self.assertRaises(ValueError):jit.direct_sources(self.base,[[self.dep,'0'*64,7]],[self.dep])
-        with self.assertRaises(ValueError):jit.direct_sources(self.base,[[self.dep,'0'*64,2**20+1]],[self.dep])
+        with self.assertRaises(ValueError):jit.direct_sources(self.base,[[self.dep,'0'*64,jit.MAX_DIRECT+1]],[self.dep])
 
     def test_rejects_oversized_or_unsafe_closures(self):
-        for names in [['../outside'],['Conjectures.Goldbach.M'+str(i) for i in range(17)]]:
+        for names in [['../outside'],['Conjectures.Goldbach.M'+str(i) for i in range(jit.MAX_MODULES+1)]]:
             (self.work/'outside-build-order.txt').write_text('\n'.join(names))
             with self.assertRaises(ValueError):self.identity()
