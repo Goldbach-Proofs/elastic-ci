@@ -1,0 +1,52 @@
+pipeline {
+    agent { label 'goldbach-isolated-site' }
+    options {
+        skipDefaultCheckout()
+        timeout(time: 300, unit: 'MINUTES')
+    }
+    stages {
+        stage('Formal Lean proof verification') {
+            steps {
+                sh '''
+                    python3 - <<'PY'
+import os
+import re
+import socket
+
+job = os.environ["CI_JOB_ID"]
+if not re.fullmatch(r"[1-9][0-9]{0,17}", job):
+    raise SystemExit("Invalid formal proof job ID")
+def open_runner():
+    elastic = socket.socket(socket.AF_UNIX)
+    elastic.settimeout(4)
+    try:
+        elastic.connect("/runner/elastic-jit.sock")
+        return elastic
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+        elastic.close()
+    original = socket.socket(socket.AF_UNIX)
+    original.settimeout(4)
+    original.connect("/runner/runner.sock")
+    return original
+
+
+with open_runner() as connection:
+    # Once a request is sent, that runner owns the job through its final response.
+    connection.settimeout(17700)
+    connection.sendall(("formal " + job + " keepalive\\n").encode())
+    with connection.makefile("rb") as response:
+        while True:
+            status = response.readline(16)
+            if status != b"running\\n":
+                break
+            print("Formal check still running for job " + job, flush=True)
+if status == bytes([49, 10]):
+    raise SystemExit("Lean verifier rejected the proof")
+if status != bytes([48, 10]):
+    raise SystemExit("Formal Lean proof could not be checked: " + repr(status))
+print("Formal Lean proof accepted for job " + job)
+                '''
+            }
+        }
+    }
+}

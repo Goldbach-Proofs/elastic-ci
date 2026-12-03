@@ -1,0 +1,8 @@
+[Unit]
+Description=Goldbach verified artifact return timer
+[Timer]
+OnBootSec=10
+OnUnitInactiveSec=25
+AccuracySec=2
+[Install]
+WantedBy=timers.target

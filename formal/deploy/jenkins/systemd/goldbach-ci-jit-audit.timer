@@ -1,0 +1,8 @@
+[Unit]
+Description=Goldbach task-scoped audit timer
+[Timer]
+OnBootSec=10
+OnUnitInactiveSec=45
+AccuracySec=2
+[Install]
+WantedBy=timers.target

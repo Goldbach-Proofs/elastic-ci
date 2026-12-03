@@ -1,0 +1,13 @@
+[Unit]
+Description=Goldbach task-scoped audit
+After=docker.service
+[Service]
+EnvironmentFile=/etc/goldbach-elastic/deployment.env
+EnvironmentFile=/etc/goldbach-ci/elastic-pool/original-runner.env
+Environment=ELASTIC_PROTOCOL=2 ELASTIC_APP=/opt/goldbach-ci/elastic-pool-jit ELASTIC_CONFIG=/etc/goldbach-ci/elastic-pool-jit ELASTIC_STATE=/var/lib/goldbach-ci-elastic-jit ELASTIC_SOCKET=elastic-jit.sock
+Environment=PYTHONPATH=/opt/goldbach-ci/elastic-pool-jit:/opt/goldbach-ci/controller:/opt/goldbach-ci/kproof-shadow
+UMask=0022
+LimitCORE=0
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/goldbach-ci/elastic-pool-jit/elastic_pool_audit.py
+Type=oneshot

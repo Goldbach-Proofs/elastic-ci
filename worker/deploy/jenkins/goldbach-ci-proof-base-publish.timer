@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover missed Goldbach proof base publications
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=3min
+Unit=goldbach-ci-proof-base-publish.service
+
+[Install]
+WantedBy=timers.target

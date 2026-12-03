@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the authoritative Goldbach dependency cache mirror
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+Unit=goldbach-ci-cache-mirror.service
+
+[Install]
+WantedBy=timers.target

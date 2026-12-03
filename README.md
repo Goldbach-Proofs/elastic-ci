@@ -1,0 +1,23 @@
+# Goldbach elastic verification sources
+
+Each directory contains the tracked additions and modifications relative to the upstream Goldbach revision listed below. Paths inside each directory mirror the original repository. To reconstruct a source tree, check out the corresponding upstream revision in a separate checkout and copy that directory over its root, preserving file modes.
+
+## formal
+
+Upstream baseline: [d32e2e18154a](https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/d32e2e18154abcd2ae2fa69e52d9fcfd05cf2fd6).
+Original local source commit: `8cbf3d08b5a0152deb4fd9bdd628919276010f47`.
+
+## worker
+
+Upstream baseline: [283c9e5ca7d9](https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/283c9e5ca7d98c94e61df46e3c8a53bd167f82c1).
+Original local source commit: `ccec89abd3bb8c8e1d56b6d875c33e28f2eb2ebb`.
+
+## Task-scoped verification on Hangzhou workers
+
+The isolated Jenkins job connects to the JIT Unix socket. If that listener is unavailable, the job connects to the original runner. Each worker holds a single execution lease. CPU admission, a recent heartbeat and a matching immutable runtime are required for routing.
+
+The controller signs no verdict on behalf of a worker. It checks the worker's enrolled key, the frozen statement and the hashes of the guarded import closure, then independently replays the certificate. Changes elsewhere on main can pass. An incompatible dependency or a failed replay sends the proof through canonical source verification. The policy file controls the source size limit, key allowlist and asynchronous audit rate.
+
+The dedicated units under `formal/deploy/jenkins/systemd` use the production runner environment and a separate state directory. Copy the JIT Python sources into the paths named by the units. Install `elastic_jit_monitor.py` as `monitor.py`, `elastic_pool_kernel.py` as `kernel.py`, and `elastic_pool_cache_plan.py` as `cache-plan.py`. Worker sync, the internal OSS signer and the public status publisher run under separate restricted commands. Provision keys and policies on their respective hosts. Only enable the Jenkins route after the worker roster, the independent replay and the canonical fallback pass acceptance.
+
+[新增弹性节点接入说明](docs/node-enrollment.md) · [部署变量示例](example.env)

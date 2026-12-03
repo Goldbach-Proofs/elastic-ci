@@ -1,0 +1,24 @@
+[Unit]
+Description=Goldbach KProof sidecar with isolated shadow state
+After=docker.service
+Requires=docker.service
+
+[Service]
+EnvironmentFile=/etc/goldbach-elastic/deployment.env
+Type=simple
+StateDirectory=goldbach-ci-kproof-shadow
+StateDirectoryMode=0700
+RuntimeDirectory=goldbach-ci-kproof-shadow
+RuntimeDirectoryMode=0750
+Environment=PYTHONPATH=/opt/goldbach-ci/controller
+ExecStart=/usr/bin/python3 -B /opt/goldbach-ci/kproof-shadow/kproof_sidecar_service.py --state /var/lib/goldbach-ci-kproof-shadow --database /var/lib/goldbach-ci-kproof-shadow/shadow.sqlite --socket /run/goldbach-ci-kproof-shadow/runner.sock --proof-bases /opt/goldbach-ci/proof-bases --toolchain /opt/goldbach-ci/toolchains/lean-4.36.0 --ownership-check /opt/goldbach-ci/controller/build-ownership.sh --policy /var/lib/goldbach-ci-kproof-shadow/policy.json --audit-salt ${GOLDBACH_AUDIT_SALT_FILE}
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+LimitCORE=0
+TimeoutStopSec=22
+
+[Install]
+WantedBy=multi-user.target
