@@ -43,7 +43,7 @@ def execute(raw):
             if len(blob)>(524288 if name=='proof.lean' else 65536):raise ValueError('input too large')
             (work/name).write_bytes(blob)
         records=request['closure']['community']
-        names=jit.modules(work,'outside-build-order.txt',jit.COMMUNITY,16)
+        names=jit.modules(work,'outside-build-order.txt',jit.COMMUNITY,jit.MAX_MODULES)
         if names!=[r[0] for r in records] or any(not jit.HEX.fullmatch(r[1]) or type(r[2])!=int or r[2]<0 for r in records) or sum(r[2] for r in records)>jit.MAX_SOURCE:
             raise ValueError('invalid dependency manifest')
         stage=root/'snapshot';project=stage/'lean';project.mkdir(parents=True)
