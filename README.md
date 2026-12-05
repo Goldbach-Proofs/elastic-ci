@@ -21,3 +21,7 @@ The controller signs no verdict on behalf of a worker. It checks the worker's en
 The dedicated units under `formal/deploy/jenkins/systemd` use the production runner environment and a separate state directory. Copy the JIT Python sources into the paths named by the units. Install `elastic_jit_monitor.py` as `monitor.py`, `elastic_pool_kernel.py` as `kernel.py`, and `elastic_pool_cache_plan.py` as `cache-plan.py`. Worker sync, the internal OSS signer and the public status publisher run under separate restricted commands. Provision keys and policies on their respective hosts. Only enable the Jenkins route after the worker roster, the independent replay and the canonical fallback pass acceptance.
 
 [新增弹性节点接入说明](docs/node-enrollment.md) · [部署变量示例](example.env)
+
+## pull_worker
+
+Pull-mode verification worker for `Goldbach-Proofs/goldbach-web`'s `/api/v1/worker/*` control plane (`pull_worker/runner.py`, `pull_worker/engines.py`, `pull_worker/systemd/gb-worker.service`). See [pull_worker/README.md](pull_worker/README.md).

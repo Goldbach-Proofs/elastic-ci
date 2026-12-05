@@ -1,0 +1,27 @@
+[Unit]
+Description=Goldbach Control-Plane Pull-Mode Verification Worker (Leck + runc)
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/goldbach-elastic-ci
+StateDirectory=gb-worker
+StateDirectoryMode=0750
+EnvironmentFile=/etc/goldbach-v3/worker.env
+Environment=GOLDBACH_SOURCE_JUDGE=leck
+Environment=GOLDBACH_LEAN_DEP_CACHE=/var/cache/goldbach-lean-deps
+Environment=GOLDBACH_LECK_BUNDLE=/opt/goldbach-ci/checker-releases/leck-035-29ec0e0f-pr8181/bundle
+Environment=GOLDBACH_LECK_STORE=/var/lib/goldbach-leck/store
+Environment=GOLDBACH_LECK_IMPORTS=/var/lib/goldbach-leck-seeds/imports-032/a0852a84134542f60cb9c581f1ae2d933ffa3738855fdb23287505e386853f99
+Environment=GOLDBACH_LECK_JOBS=4
+Environment=GOLDBACH_TRUSTED_BASE=/opt/goldbach-ci/proof-bases/current
+Environment=GB_OVERLAY_DIR=/var/lib/gb-worker/proof-overlay
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B -m pull_worker.runner
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
