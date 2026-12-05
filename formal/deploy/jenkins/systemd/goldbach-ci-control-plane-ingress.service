@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=/etc/goldbach-elastic/deployment.env
+EnvironmentFile=-/etc/goldbach-elastic/deployment.env
+EnvironmentFile=-/etc/goldbach-ci/control-plane.env
 EnvironmentFile=-/etc/goldbach-ci/elastic-pool/original-runner.env
 Environment=PYTHONPATH=/opt/goldbach-ci/elastic-pool-jit:/opt/goldbach-ci/controller:/opt/goldbach-ci/kproof-shadow
 UMask=0022
