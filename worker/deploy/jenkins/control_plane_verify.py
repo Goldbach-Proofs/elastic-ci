@@ -134,18 +134,80 @@ def _merge_verified_imports_isolated(base_idx_path: Path, overlay_idx_path: Path
     return {str(k) for k in overlay_loaded.keys()}
 
 
+def list_overlay_modules(overlay_snapshot: Path | None) -> set[str]:
+    """Return module names present in an incremental overlay snapshot without copying."""
+    modules: set[str] = set()
+    if not overlay_snapshot or not overlay_snapshot.is_dir():
+        return modules
+    overlay_lean = overlay_snapshot / "lean"
+    if overlay_lean.is_dir():
+        for src in overlay_lean.rglob("*.lean"):
+            if src.is_file():
+                rel = src.relative_to(overlay_lean)
+                modules.add(".".join(rel.with_suffix("").parts))
+    overlay_idx = overlay_snapshot / "verified-imports.json"
+    if overlay_idx.is_file():
+        loaded = json.loads(overlay_idx.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            modules.update(str(k) for k in loaded.keys())
+    return modules
+
+
+def _resolve_work_root(work_root: Path | None) -> Path | None:
+    if work_root is not None:
+        resolved = Path(work_root).resolve()
+        _mkdir_readable(resolved)
+        return resolved
+    env_dir = os.environ.get("GOLDBACH_CONTROL_PLANE_WORK_DIR", "").strip()
+    if env_dir:
+        resolved = Path(env_dir).resolve()
+        _mkdir_readable(resolved)
+        return resolved
+    return None
+
+
+def _build_lean_path(project: Path) -> str:
+    """Compute container LEAN_PATH matching verify_proof.native_lean_path (no `lake` required)."""
+    manifest = project / "lake-manifest.json"
+    if manifest.is_file():
+        packages = json.loads(manifest.read_bytes()).get("packages") or []
+        names = [str(pkg["name"]) for pkg in packages]
+        if len(set(names)) == len(names) and all(re.fullmatch(r"[A-Za-z0-9_]+", n) for n in names):
+            return ":".join([
+                *(f"/project/.lake/packages/{name}/.lake/build/lib/lean" for name in reversed(names)),
+                "/project/.lake/build/lib/lean",
+                "/toolchain/lib/lean",
+            ])
+    return "/project/.lake/build/lib/lean:/toolchain/lib/lean"
+
+
 def stage_overlaid_base(proof_base: Path, overlay_snapshot: Path | None, staged_base: Path) -> set[str]:
     """Create a hardlinked clone of proof_base, then merge overlay files safely.
 
     Guarantees:
+    - Uses instant `cp -al` when `staged_base.parent` is on the same filesystem as `proof_base`.
+    - Falls back cleanly to `shutil.copytree` if across filesystems (avoids EXDEV crash).
     - Overwriting a file in `staged_base` never modifies the underlying `proof_base` inode.
     - `verified-imports.json` is merged (`{**base, **overlay}`), never wiping baseline modules.
     - Returns the set of module names added or updated by the incremental overlay.
     """
-    if os.name == "posix" and proof_base.is_dir():
-        subprocess.run(["cp", "-al", str(proof_base), str(staged_base)], check=True)
+    resolved_base = proof_base.resolve(strict=True)
+    same_device = (
+        os.name == "posix"
+        and resolved_base.is_dir()
+        and resolved_base.stat().st_dev == staged_base.parent.resolve().stat().st_dev
+    )
+    if same_device:
+        subprocess.run(["cp", "-al", str(resolved_base), str(staged_base)], check=True)
     else:
-        shutil.copytree(proof_base, staged_base)
+        if os.name == "posix":
+            LOG.warning(
+                "Cross-device staging detected (%s -> %s); falling back to copytree. "
+                "Set GOLDBACH_CONTROL_PLANE_WORK_DIR on the same filesystem as proof_base.",
+                resolved_base,
+                staged_base.parent,
+            )
+        shutil.copytree(resolved_base, staged_base, symlinks=True)
     _chmod_if_posix(staged_base, 0o755)
 
     overlay_modules: set[str] = set()
@@ -327,38 +389,45 @@ def check_statement(
             if mod_name not in extra_imports:
                 extra_imports.append(mod_name)
 
+    resolved_base = proof_base.resolve(strict=True)
+    lean_project = resolved_base / "lean"
+    if not lean_project.is_dir():
+        return {"verdict": "error", "diagnostic": f"missing lean project dir {lean_project}", "elapsed_ms": 0}
+
+    overlay_modules = list_overlay_modules(overlay_snapshot)
+    has_lake = (lean_project / ".lake").is_dir()
+    for mod_name in extra_imports:
+        if mod_name == "Mathlib":
+            continue
+        if mod_name in overlay_modules and not _has_precompiled_olean(resolved_base, toolchain, mod_name):
+            return {
+                "verdict": "rejected",
+                "diagnostic": (
+                    f"import {mod_name!r} is only present in the incremental source overlay and has no "
+                    "precompiled .olean in proof_base yet; wait for proof-base publish before check_statement"
+                ),
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+        if has_lake and not _has_precompiled_olean(resolved_base, toolchain, mod_name):
+            return {
+                "verdict": "rejected",
+                "diagnostic": (
+                    f"import {mod_name!r} has no precompiled .olean in proof_base or toolchain; "
+                    "check_statement only supports Mathlib and precompiled base modules"
+                ),
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+
     image = _sandbox_image(sandbox_image)
+    lean_path = _build_lean_path(lean_project)
+    scope_file = resolved_base / "research" / "check-statement-scope.lean"
+    scope_src = scope_file.read_text(encoding="utf-8") if scope_file.is_file() else ""
+
+    # CheckStatement only imports precompiled .olean modules, so mount proof_base/lean directly :ro
+    # without cloning proof_base (`cp -al` is unnecessary and avoids cross-device issues).
     with tempfile.TemporaryDirectory(prefix="gb-stmt-") as tmp:
         tmp_dir = Path(tmp)
         _chmod_if_posix(tmp_dir, 0o755)
-        staged_base = tmp_dir / "base"
-        overlay_modules = stage_overlaid_base(proof_base, overlay_snapshot, staged_base)
-
-        has_lake = (proof_base / "lean/.lake").is_dir()
-        for mod_name in extra_imports:
-            if mod_name == "Mathlib":
-                continue
-            if mod_name in overlay_modules and not _has_precompiled_olean(proof_base, toolchain, mod_name):
-                return {
-                    "verdict": "rejected",
-                    "diagnostic": (
-                        f"import {mod_name!r} is only present in the incremental source overlay and has no "
-                        "precompiled .olean in proof_base yet; wait for proof-base publish before check_statement"
-                    ),
-                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                }
-            if has_lake and not _has_precompiled_olean(proof_base, toolchain, mod_name):
-                return {
-                    "verdict": "rejected",
-                    "diagnostic": (
-                        f"import {mod_name!r} has no precompiled .olean in proof_base or toolchain; "
-                        "check_statement only supports Mathlib and precompiled base modules"
-                    ),
-                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                }
-
-        scope_file = staged_base / "research" / "check-statement-scope.lean"
-        scope_src = scope_file.read_text(encoding="utf-8") if scope_file.is_file() else ""
 
         lines = [
             "import Mathlib",
@@ -399,20 +468,29 @@ def check_statement(
             "--security-opt", "no-new-privileges",
             "--cpus", "4",
             "--memory", "8g",
+            "--memory-swap", "8g",
             "--pids-limit", "128",
+            "--ulimit", "core=0:0",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
-            "-v", f"{staged_base / 'lean'}:/project:ro",
-            "-v", f"{toolchain}:/toolchain:ro",
-            "-v", f"{check_dir}:/work:ro",
-            "-w", "/project",
-            "-e", "PATH=/toolchain/bin:/usr/bin:/bin",
-            "-e", "HOME=/tmp",
+            "--mount", f"type=bind,source={lean_project},target=/project,readonly",
+            "--mount", f"type=bind,source={toolchain.resolve()},target=/toolchain,readonly",
+            "--mount", f"type=bind,source={check_dir},target=/work,readonly",
+            "--env", f"LEAN_PATH={lean_path}",
+            "--env", "LEAN_SYSROOT=/toolchain",
+            "--env", "PATH=/toolchain/bin:/usr/bin:/bin",
+            "--env", "HOME=/tmp",
+            "--entrypoint", "/usr/bin/timeout",
             image,
-            "bash", "-lc",
-            "lake env lean -j 2 --tstack=400000 -DautoImplicit=false /work/CheckStatement.lean",
+            "--kill-after=10", str(timeout),
+            "/toolchain/bin/lean",
+            "--threads=4",
+            "--tstack=400000",
+            "-DautoImplicit=false",
+            "-DrelaxedAutoImplicit=false",
+            "/work/CheckStatement.lean",
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 15)
         except subprocess.TimeoutExpired:
             return {
                 "verdict": "rejected",
@@ -425,6 +503,18 @@ def check_statement(
                 "verdict": "accepted",
                 "manifest": {"engine": "lean-4.36.0", "checked": len(stmts), "imports": extra_imports},
                 "diagnostic": "",
+                "elapsed_ms": elapsed,
+            }
+        if proc.returncode == 124:
+            return {
+                "verdict": "rejected",
+                "diagnostic": f"Lean statement check timed out after {timeout}s",
+                "elapsed_ms": elapsed,
+            }
+        if proc.returncode == 137:
+            return {
+                "verdict": "rejected",
+                "diagnostic": "Lean statement check exceeded memory or time limit",
                 "elapsed_ms": elapsed,
             }
         diag = (proc.stderr or proc.stdout or "Lean statement check failed").strip()[-4000:]
@@ -453,6 +543,7 @@ def verify_job(
     toolchain: Path,
     ownership_check: Path,
     overlay_snapshot: Path | None = None,
+    work_root: Path | None = None,
     is_assembly: bool = False,
     use_elastic_routing: bool = False,
     guard_image: str = DEFAULT_GUARD_IMAGE,
@@ -507,7 +598,8 @@ def verify_job(
         )
     )
 
-    with tempfile.TemporaryDirectory(prefix="gb-verify-") as tmp:
+    resolved_work_root = _resolve_work_root(work_root)
+    with tempfile.TemporaryDirectory(prefix="gb-verify-", dir=resolved_work_root) as tmp:
         root = Path(tmp)
         _chmod_if_posix(root, 0o755)
         staged_base = root / "base"
