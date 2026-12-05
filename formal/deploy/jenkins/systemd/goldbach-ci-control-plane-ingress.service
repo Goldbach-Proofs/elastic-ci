@@ -1,0 +1,19 @@
+[Unit]
+Description=Goldbach control-plane pull ingress (/api/v1/worker/*)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/goldbach-elastic/deployment.env
+EnvironmentFile=-/etc/goldbach-ci/elastic-pool/original-runner.env
+Environment=PYTHONPATH=/opt/goldbach-ci/elastic-pool-jit:/opt/goldbach-ci/controller:/opt/goldbach-ci/kproof-shadow
+UMask=0022
+LimitCORE=0
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/goldbach-ci/elastic-pool-jit/control_plane_ingress.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

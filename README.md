@@ -20,4 +20,8 @@ The controller signs no verdict on behalf of a worker. It checks the worker's en
 
 The dedicated units under `formal/deploy/jenkins/systemd` use the production runner environment and a separate state directory. Copy the JIT Python sources into the paths named by the units. Install `elastic_jit_monitor.py` as `monitor.py`, `elastic_pool_kernel.py` as `kernel.py`, and `elastic_pool_cache_plan.py` as `cache-plan.py`. Worker sync, the internal OSS signer and the public status publisher run under separate restricted commands. Provision keys and policies on their respective hosts. Only enable the Jenkins route after the worker roster, the independent replay and the canonical fallback pass acceptance.
 
+## Control-plane pull ingress (`/api/v1/worker/*`)
+
+`formal/deploy/jenkins/control_plane_ingress.py` (with `formal/deploy/jenkins/systemd/goldbach-ci-control-plane-ingress.service`) pulls `check_statement`, `verify`, and `assembly` jobs from the web control plane over HTTPS without Jenkins webhooks or SSH tunnels. It syncs accepted proofs into SHA-256-verified immutable overlay snapshots and delegates Lean verification directly to `worker/deploy/jenkins/control_plane_verify.py`, reusing `outside-guard.mjs`, `verify_proof.py`, `lean_dep_cache.py`, and optional `proof_routing.verify_prepared` routing.
+
 [新增弹性节点接入说明](docs/node-enrollment.md) · [部署变量示例](example.env)
