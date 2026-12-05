@@ -28,6 +28,10 @@ class ControlPlaneVerifyTests(unittest.TestCase):
         (self.base / "lean/Conjectures/Goldbach/Existing.lean").write_text("-- original base\n", encoding="utf-8")
         (self.base / "lean/.lake/build/lib/lean/Conjectures/Goldbach").mkdir(parents=True)
         (self.base / "lean/.lake/build/lib/lean/Conjectures/Goldbach/Existing.olean").write_bytes(b"olean")
+        (self.base / "lean/lake-manifest.json").write_text(
+            json.dumps({"packages": [{"name": "batteries"}, {"name": "mathlib"}]}) + "\n",
+            encoding="utf-8",
+        )
         (self.base / "verified-imports.json").write_text(
             json.dumps({
                 "Conjectures.Goldbach.Existing": "old_sha",
@@ -144,15 +148,23 @@ class ControlPlaneVerifyTests(unittest.TestCase):
         self.assertEqual(res_inj["verdict"], "rejected")
         self.assertIn("statement guard rejected", res_inj["diagnostic"])
 
-        # 4) Valid statement with precompiled .olean wraps scope_src in section ... end
+        # 4) Valid statement with precompiled .olean mounts proof_base/lean :ro directly (NO cp -al, NO bash -lc)
         captured_lean = {}
-        real_run = subprocess.run
 
-        def fake_run(cmd, **kwargs):
-            if cmd and cmd[0] != "docker":
-                return real_run(cmd, **kwargs)
-            work_mount = next(arg for arg in cmd if arg.endswith(":/work:ro"))
-            work_dir = Path(work_mount[:-len(":/work:ro")])
+        def fake_run(cmd, **_kwargs):
+            self.assertEqual(cmd[0], "docker", "check_statement must not run cp -al")
+            self.assertNotIn("bash", cmd)
+            self.assertIn("/toolchain/bin/lean", cmd)
+            self.assertIn("LEAN_SYSROOT=/toolchain", cmd)
+            lean_path_arg = next(arg for arg in cmd if arg.startswith("LEAN_PATH="))
+            self.assertEqual(
+                lean_path_arg,
+                "LEAN_PATH=/project/.lake/packages/mathlib/.lake/build/lib/lean:"
+                "/project/.lake/packages/batteries/.lake/build/lib/lean:"
+                "/project/.lake/build/lib/lean:/toolchain/lib/lean",
+            )
+            work_mount = next(arg for arg in cmd if arg.endswith(",target=/work,readonly"))
+            work_dir = Path(work_mount.split("source=", 1)[1].split(",", 1)[0])
             captured_lean["src"] = (work_dir / "CheckStatement.lean").read_text(encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -175,6 +187,41 @@ class ControlPlaneVerifyTests(unittest.TestCase):
         self.assertIn("section GoldbachStatementScope", captured_lean["src"])
         self.assertIn("end GoldbachStatementScope", captured_lean["src"])
         self.assertIn("section GoldbachCheckedStmt0", captured_lean["src"])
+
+    def test_verify_job_places_temp_workspace_under_work_root(self):
+        custom_work_root = self.root / "same-fs-work"
+        seen_paths = []
+
+        def fake_verify(_entry_file, work, _project, _toolchain, _ownership):
+            seen_paths.append(work.resolve())
+            return {"ok": True}
+
+        job = {
+            "job_id": "job_workroot",
+            "kind": "verify",
+            "payload": {
+                "task_id": "L-goldbach-wr",
+                "module": "Conjectures.Goldbach.WR",
+                "entry_file": "lean/Conjectures/Goldbach/WR.lean",
+                "statement": "True",
+                "imports": [],
+            },
+        }
+        files = {"lean/Conjectures/Goldbach/WR.lean": "theorem wr : True := trivial\n"}
+        res = cpv.verify_job(
+            job,
+            files,
+            proof_base=self.base,
+            toolchain=self.toolchain,
+            ownership_check=self.ownership,
+            work_root=custom_work_root,
+            verify_fn=fake_verify,
+            guard_fn=lambda *_a, **_kw: (True, "OK"),
+            allow_verified_imports_fn=lambda *_a: None,
+        )
+        self.assertEqual(res["verdict"], "accepted")
+        self.assertEqual(len(seen_paths), 1)
+        self.assertTrue(str(seen_paths[0]).startswith(str(custom_work_root.resolve())))
 
     def test_verify_job_single_file_stages_canonical_work_and_permissions(self):
         guard_calls = []

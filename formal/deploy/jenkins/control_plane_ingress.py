@@ -225,6 +225,7 @@ class ControlPlaneIngress:
         toolchain: Path,
         ownership_check: Path,
         overlay_dir: Path,
+        work_dir: Path | None = None,
         poll_interval: float = 2.0,
         heartbeat_interval: float = 30.0,
         lease_seconds: int = 180,
@@ -243,6 +244,8 @@ class ControlPlaneIngress:
         self.toolchain = toolchain.resolve()
         self.ownership_check = ownership_check.resolve()
         self.overlay = ProofOverlayCache(client, overlay_dir, worker_id)
+        self.work_dir = (work_dir or (overlay_dir.resolve().parent / "work")).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
         self.lease_seconds = lease_seconds
@@ -349,6 +352,7 @@ class ControlPlaneIngress:
                     toolchain=self.toolchain,
                     ownership_check=self.ownership_check,
                     overlay_snapshot=snapshot,
+                    work_root=self.work_dir,
                     is_assembly=(kind == "assembly"),
                     use_elastic_routing=self.use_elastic_routing,
                     guard_image=self.guard_image,
@@ -452,6 +456,7 @@ def main() -> int:
     parser.add_argument("--toolchain", default=os.environ.get("GOLDBACH_TOOLCHAIN", "/opt/goldbach-ci/toolchains/lean-4.36.0"))
     parser.add_argument("--ownership-check", default=os.environ.get("GOLDBACH_OWNERSHIP_CHECK", "/opt/goldbach-ci/controller/build-ownership.sh"))
     parser.add_argument("--overlay-dir", default=os.environ.get("GOLDBACH_CONTROL_PLANE_OVERLAY_DIR", "/var/lib/goldbach-ci-control-plane/overlay"))
+    parser.add_argument("--work-dir", default=os.environ.get("GOLDBACH_CONTROL_PLANE_WORK_DIR", ""))
     parser.add_argument("--docker-runtime", default=os.environ.get("GOLDBACH_CONTROL_PLANE_DOCKER_RUNTIME", "runsc"))
     parser.add_argument("--guard-image", default=os.environ.get("GOLDBACH_GUARD_IMAGE", "goldbach-site-agent:site-check"))
     parser.add_argument("--statement-timeout", type=int, default=int(os.environ.get("GOLDBACH_STATEMENT_TIMEOUT", "35")))
@@ -478,6 +483,7 @@ def main() -> int:
         toolchain=Path(args.toolchain),
         ownership_check=Path(args.ownership_check),
         overlay_dir=Path(args.overlay_dir),
+        work_dir=Path(args.work_dir) if args.work_dir.strip() else None,
         poll_interval=args.poll_interval,
         use_elastic_routing=args.elastic_routing,
         docker_runtime=args.docker_runtime,
