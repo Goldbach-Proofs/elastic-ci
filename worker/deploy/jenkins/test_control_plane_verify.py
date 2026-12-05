@@ -223,6 +223,30 @@ class ControlPlaneVerifyTests(unittest.TestCase):
         self.assertEqual(len(seen_paths), 1)
         self.assertTrue(str(seen_paths[0]).startswith(str(custom_work_root.resolve())))
 
+    def test_stage_overlaid_base_inherits_leck_kernel_replay_generation(self):
+        (self.base / ".kernel-replay-base").write_text("orig_owner " + ("a" * 64) + "\n", encoding="utf-8")
+        overlay = self.root / "overlay"
+        (overlay / "lean/Conjectures/Goldbach").mkdir(parents=True)
+        (overlay / "lean/Conjectures/Goldbach/NewDep.lean").write_text("theorem d : True := trivial\n", encoding="utf-8")
+
+        fake_krc = types.ModuleType("kernel_replay_cache")
+        inherited = []
+
+        def fake_inherit(base, snapshot, final_path=None):
+            inherited.append((base, snapshot))
+            marker = snapshot / ".kernel-replay-base"
+            marker.unlink(missing_ok=True)
+            marker.write_text("staged_owner " + ("a" * 64) + "\n", encoding="utf-8")
+
+        fake_krc.inherit_proof_generation = fake_inherit
+        staged = self.root / "staged-gen"
+        with patch.dict(sys.modules, {"kernel_replay_cache": fake_krc}):
+            cpv.stage_overlaid_base(self.base, overlay, staged)
+
+        self.assertEqual(len(inherited), 1)
+        self.assertEqual((staged / ".kernel-replay-base").read_text(encoding="utf-8"), "staged_owner " + ("a" * 64) + "\n")
+        self.assertEqual((self.base / ".kernel-replay-base").read_text(encoding="utf-8"), "orig_owner " + ("a" * 64) + "\n")
+
     def test_verify_job_single_file_stages_canonical_work_and_permissions(self):
         guard_calls = []
 

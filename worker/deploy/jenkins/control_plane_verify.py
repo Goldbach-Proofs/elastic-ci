@@ -209,6 +209,14 @@ def stage_overlaid_base(proof_base: Path, overlay_snapshot: Path | None, staged_
             )
         shutil.copytree(resolved_base, staged_base, symlinks=True)
     _chmod_if_posix(staged_base, 0o755)
+    if (resolved_base / ".kernel-replay-base").is_file():
+        try:
+            import kernel_replay_cache
+
+            kernel_replay_cache.inherit_proof_generation(resolved_base, staged_base)
+            _chmod_if_posix(staged_base / ".kernel-replay-base", 0o644)
+        except ImportError:
+            pass
 
     overlay_modules: set[str] = set()
     if not overlay_snapshot or not overlay_snapshot.is_dir():
@@ -598,14 +606,21 @@ def verify_job(
         )
     )
 
+    resolved_base = proof_base.resolve(strict=True)
+    has_overlay = bool(list_overlay_modules(overlay_snapshot))
     resolved_work_root = _resolve_work_root(work_root)
     with tempfile.TemporaryDirectory(prefix="gb-verify-", dir=resolved_work_root) as tmp:
         root = Path(tmp)
         _chmod_if_posix(root, 0o755)
-        staged_base = root / "base"
         work = root / "work"
         _mkdir_readable(work)
-        overlay_modules = stage_overlaid_base(proof_base, overlay_snapshot, staged_base)
+        if has_overlay:
+            staged_base = root / "base"
+            overlay_modules = stage_overlaid_base(resolved_base, overlay_snapshot, staged_base)
+        else:
+            # No incremental overlay files: mount the immutable proof_base directly (zero cp -al).
+            staged_base = resolved_base
+            overlay_modules = set()
 
         manifest_entries: list[dict[str, Any]] = []
         try:
