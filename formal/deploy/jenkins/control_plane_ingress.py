@@ -240,7 +240,7 @@ class ControlPlaneIngress:
         self.worker_id = worker_id
         self.capabilities = capabilities
         self.slots = max(1, slots)
-        self.proof_base = proof_base.resolve()
+        self.proof_base = proof_base
         self.toolchain = toolchain.resolve()
         self.ownership_check = ownership_check.resolve()
         self.overlay = ProofOverlayCache(client, overlay_dir, worker_id)
@@ -286,7 +286,7 @@ class ControlPlaneIngress:
                     "slots_busy": self._busy_count(),
                     "cpu_count": os.cpu_count() or 1,
                     "mem_free_mb": free_memory_mb(),
-                    "base_revision": base_revision(self.proof_base),
+                    "base_revision": base_revision(self.proof_base.resolve()),
                     "meta": {
                         "engine": "elastic-ci",
                         "elastic_routing": self.use_elastic_routing,
@@ -328,11 +328,12 @@ class ControlPlaneIngress:
         threading.Thread(target=renew_loop, daemon=True).start()
         try:
             LOG.info("[%s] start job=%s kind=%s target=%s", self.worker_id, job_id, kind, job.get("target_id"))
+            proof_base = self.proof_base.resolve(strict=True)
             snapshot = self.overlay.sync()
             if kind == "check_statement":
                 result = check_stmt_fn(
                     job,
-                    proof_base=self.proof_base,
+                    proof_base=proof_base,
                     toolchain=self.toolchain,
                     overlay_snapshot=snapshot,
                     docker_runtime=self.docker_runtime,
@@ -348,7 +349,7 @@ class ControlPlaneIngress:
                 result = verify_job_fn(
                     job,
                     files,
-                    proof_base=self.proof_base,
+                    proof_base=proof_base,
                     toolchain=self.toolchain,
                     ownership_check=self.ownership_check,
                     overlay_snapshot=snapshot,
