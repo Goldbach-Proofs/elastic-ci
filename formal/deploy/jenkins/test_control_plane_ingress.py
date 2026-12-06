@@ -185,6 +185,41 @@ class ControlPlaneIngressTests(unittest.TestCase):
         self.assertEqual(self.cp.results[0][1]["verdict"], "accepted")
         self.assertEqual(self.cp.results[0][1]["lease_token"], "lease-secret")
 
+    def test_ingress_resolves_proof_base_per_job(self):
+        gen1 = self.root / "gen1"
+        gen2 = self.root / "gen2"
+        gen1.mkdir()
+        gen2.mkdir()
+        current = self.root / "current"
+        current.symlink_to(gen1)
+        seen = []
+
+        def fake_check(job, **kwargs):
+            seen.append(kwargs["proof_base"])
+            return {"verdict": "accepted", "manifest": {}, "diagnostic": "", "elapsed_ms": 1}
+
+        worker = ingress.ControlPlaneIngress(
+            client=self.client,
+            worker_id="elastic-test-1",
+            capabilities=["statement"],
+            slots=1,
+            proof_base=current,
+            toolchain=self.root / "toolchain",
+            ownership_check=self.root / "own.sh",
+            overlay_dir=self.root / "overlay",
+            check_statement_fn=fake_check,
+            verify_job_fn=fake_check,
+        )
+        current.unlink()
+        current.symlink_to(gen2)
+        self.cp.job_queue.append({
+            "job_id": "job_100",
+            "kind": "check_statement",
+            "lease_token": "lease-secret",
+        })
+        self.assertTrue(worker.run_once())
+        self.assertEqual(seen, [gen2.resolve()])
+
     def test_load_token_supports_token_file(self):
         tok_file = self.root / "worker.token"
         tok_file.write_text("gb_test_secret\n", encoding="utf-8")
