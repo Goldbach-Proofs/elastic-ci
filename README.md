@@ -24,4 +24,6 @@ The dedicated units under `formal/deploy/jenkins/systemd` use the production run
 
 `formal/deploy/jenkins/control_plane_ingress.py` (with `formal/deploy/jenkins/systemd/goldbach-ci-control-plane-ingress.service`) pulls `check_statement`, `verify`, and `assembly` jobs from the web control plane over HTTPS without Jenkins webhooks or SSH tunnels. It syncs accepted proofs into SHA-256-verified immutable overlay snapshots and delegates Lean verification directly to `worker/deploy/jenkins/control_plane_verify.py`, reusing `outside-guard.mjs`, `verify_proof.py`, `lean_dep_cache.py`, and optional `proof_routing.verify_prepared` routing.
 
+`formal/deploy/jenkins/control_plane_merge_train.py` (with `goldbach-ci-control-plane-train.{service,timer}`) runs an automated merge train every 2 minutes: it pulls unarchived accepted proofs from `/api/v1/worker/archive/pending`, builds per-proof commits via `ProofGit`, opens and auto-merges a batch PR into `goldbach-proofs` `main`, refreshes `/opt/goldbach-ci/proof-bases/current`, and acknowledges the archived commit SHA back to `/api/v1/worker/archive/ack`.
+
 [新增弹性节点接入说明](docs/node-enrollment.md) · [部署变量示例](example.env)

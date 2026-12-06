@@ -134,22 +134,36 @@ def _merge_verified_imports_isolated(base_idx_path: Path, overlay_idx_path: Path
     return {str(k) for k in overlay_loaded.keys()}
 
 
-def list_overlay_modules(overlay_snapshot: Path | None) -> set[str]:
-    """Return module names present in an incremental overlay snapshot without copying."""
+def list_overlay_modules(overlay_snapshot: Path | None, *, proof_base: Path | None = None) -> set[str]:
+    """Return module names in an overlay snapshot that are absent or differ from proof_base."""
     modules: set[str] = set()
     if not overlay_snapshot or not overlay_snapshot.is_dir():
         return modules
+    base_lean = (proof_base.resolve() / "lean") if (proof_base and proof_base.is_dir()) else None
     overlay_lean = overlay_snapshot / "lean"
     if overlay_lean.is_dir():
         for src in overlay_lean.rglob("*.lean"):
-            if src.is_file():
-                rel = src.relative_to(overlay_lean)
-                modules.add(".".join(rel.with_suffix("").parts))
+            if not src.is_file():
+                continue
+            rel = src.relative_to(overlay_lean)
+            if base_lean is not None:
+                base_file = base_lean / rel
+                if base_file.is_file() and base_file.read_bytes() == src.read_bytes():
+                    continue
+            modules.add(".".join(rel.with_suffix("").parts))
     overlay_idx = overlay_snapshot / "verified-imports.json"
     if overlay_idx.is_file():
         loaded = json.loads(overlay_idx.read_text(encoding="utf-8"))
+        base_idx_path = (proof_base.resolve() / "verified-imports.json") if (proof_base and proof_base.is_dir()) else None
+        base_idx = {}
+        if base_idx_path is not None and base_idx_path.is_file():
+            raw_base = json.loads(base_idx_path.read_text(encoding="utf-8"))
+            if isinstance(raw_base, dict):
+                base_idx = raw_base
         if isinstance(loaded, dict):
-            modules.update(str(k) for k in loaded.keys())
+            for k, v in loaded.items():
+                if base_idx.get(k) != v:
+                    modules.add(str(k))
     return modules
 
 
@@ -607,7 +621,7 @@ def verify_job(
     )
 
     resolved_base = proof_base.resolve(strict=True)
-    has_overlay = bool(list_overlay_modules(overlay_snapshot))
+    has_overlay = bool(list_overlay_modules(overlay_snapshot, proof_base=resolved_base))
     resolved_work_root = _resolve_work_root(work_root)
     with tempfile.TemporaryDirectory(prefix="gb-verify-", dir=resolved_work_root) as tmp:
         root = Path(tmp)
