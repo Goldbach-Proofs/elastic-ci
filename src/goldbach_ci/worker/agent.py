@@ -398,7 +398,7 @@ class WorkerAgent:
 
         # 2. Compute external dependency cache keys & fetch from local/remote cache or cold source
         await self._report_phase(lease, JobPhase.FETCHING_CACHE)
-        snap_id = self._base_snapshot_id or "none"
+        snap_id = self._base_snapshot_id or ""
         ext_keys = self._compute_dag_cache_keys(
             lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
         )

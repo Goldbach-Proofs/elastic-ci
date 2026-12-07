@@ -70,7 +70,7 @@ echo "[update] Syncing uv environment (direct to mirror ${UV_INDEX})..."
 )
 
 if [[ "$ROLE" == "all" || "$ROLE" == "master" ]]; then
-  if systemctl list-unit-files | grep -q '^goldbach-ci-master\.service'; then
+  if [[ -n "$(systemctl list-unit-files 'goldbach-ci-master.service' --no-legend --no-pager 2>/dev/null || true)" ]]; then
     echo "[update] Checking Master config..."
     .venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci-v4/master.toml
     echo "[update] Restarting Master (<1s, active workers unaffected)..."
@@ -79,7 +79,7 @@ if [[ "$ROLE" == "all" || "$ROLE" == "master" ]]; then
 fi
 
 if [[ "$ROLE" == "all" || "$ROLE" == "workers" ]]; then
-  if systemctl list-units --type=service --all | grep -q 'goldbach-ci-worker@'; then
+  if [[ -n "$(systemctl list-units --type=service --all 'goldbach-ci-worker@*' --no-legend --no-pager 2>/dev/null || true)" ]]; then
     echo "[update] Gracefully restarting Workers (in-flight jobs finish before restart)..."
     sudo systemctl restart 'goldbach-ci-worker@*'
   fi
