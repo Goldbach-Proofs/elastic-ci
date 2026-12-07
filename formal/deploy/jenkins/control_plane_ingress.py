@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime
 import hashlib
 import json
 import logging
@@ -35,6 +36,150 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 LOG = logging.getLogger("goldbach.control_plane_ingress")
+
+_TELEMETRY_LOCK = threading.Lock()
+_METRICS_JSONL = Path(os.environ.get("GOLDBACH_VERIFY_METRICS_FILE", "/var/log/goldbach-ci/verify_metrics.jsonl"))
+_FAILURE_ARCHIVE_DIR = Path(os.environ.get("GOLDBACH_FAILURE_ARCHIVE", "/var/lib/goldbach-ci-failures"))
+_STATUS_FILE = Path(os.environ.get("GOLDBACH_CONTROL_PLANE_STATUS_FILE", "/var/lib/goldbach-ci-control-plane/status.json"))
+_CST = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _private_archive_dir(path: Path, *, root: bool = False) -> Path:
+    """Create one private component, or repair an owned legacy 0755 child."""
+    path.mkdir(mode=0o700, parents=root, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        # The configured root is a trust boundary. Only narrow children inside it
+        # that other users could never write, as left by the old V3 writer.
+        forbidden = 0o077 if root else 0o022
+        if info.st_uid != os.geteuid() or info.st_mode & forbidden:
+            raise PermissionError(f"Unsafe failure archive directory: {path}")
+        if info.st_mode & 0o077:
+            os.fchmod(fd, info.st_mode & 0o700)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _atomic_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as stream:
+            stream.write(text)
+        if mode != 0o600:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _record_v3_telemetry(
+    worker_id: str,
+    job: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    bundle_files: dict[str, Any] | None = None,
+) -> None:
+    """Emit v3 job metrics to verify_metrics.jsonl and write failure.json on rejection/error."""
+    try:
+        now = time.time()
+        payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+        job_id = str(job.get("job_id") or "unknown")
+        kind = str(job.get("kind") or "verify")
+        task_id = str(payload.get("task_id") or payload.get("parent_id") or job.get("target_id") or "")
+        manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+        module = str(payload.get("module") or manifest.get("module") or "")
+        handle = str(payload.get("author_handle") or payload.get("handle") or "")
+        raw_verdict = str(result.get("verdict") or "error").lower()
+        verdict_upper = {"accepted": "ACCEPTED", "rejected": "REJECTED"}.get(raw_verdict, "ERROR")
+        elapsed_ms = float(result.get("elapsed_ms") or 0)
+        total_s = round(max(0.0, elapsed_ms / 1000.0), 3)
+        compile_s = float(result.get("compile_s") or 0.0)
+        replay_s = float(result.get("replay_s") or 0.0)
+        if compile_s <= 0.0 and total_s > 0.0:
+            compile_s = total_s
+
+        rec = {
+            "ts": round(now, 3),
+            "source": "v3",
+            "worker_id": worker_id,
+            "job_id": job_id,
+            "kind": kind,
+            "task_id": task_id,
+            "module": module,
+            "handle": handle,
+            "verdict": verdict_upper,
+            "total_s": total_s,
+            "compile_s": compile_s,
+            "replay_s": replay_s,
+            "replay_fallback": False,
+        }
+        try:
+            with _TELEMETRY_LOCK:
+                _METRICS_JSONL.parent.mkdir(parents=True, exist_ok=True)
+                with _METRICS_JSONL.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError as exc:
+            LOG.warning("[%s] v3 metrics write failed: %s", worker_id, exc)
+
+        if raw_verdict in ("rejected", "error"):
+            dt = datetime.datetime.fromtimestamp(now, tz=_CST)
+            iso_now = dt.isoformat(timespec="seconds")
+            safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in job_id)[:80]
+            dest_dir = _private_archive_dir(_FAILURE_ARCHIVE_DIR, root=True)
+            for part in (dt.strftime("%Y-%m-%d"), dt.strftime("%H"), f"v3-{safe_id}"):
+                dest_dir = _private_archive_dir(dest_dir / part)
+            src_out = dest_dir / "source.lean"
+            if isinstance(bundle_files, dict) and bundle_files:
+                entry_file = str(payload.get("entry_file") or "")
+                src_text = (
+                    bundle_files.get(entry_file)
+                    if entry_file in bundle_files
+                    else next(iter(bundle_files.values()), None)
+                )
+                if isinstance(src_text, str) and src_text:
+                    _atomic_text(src_out, src_text[: 2 * 1024 * 1024])
+            diag = str(result.get("diagnostic") or f"{verdict_upper}: v3 verification failed")[:4000]
+            stage = "infra" if raw_verdict == "error" else ("statement" if kind == "check_statement" else "source")
+            failure_doc = {
+                "schema": 1,
+                "source": "v3-control-plane",
+                "job_id": job_id,
+                "verdict": verdict_upper,
+                "rejection_stage": stage,
+                "reason": diag,
+                "archived_at": iso_now,
+                "finished_at": iso_now,
+                "observed_at": iso_now,
+                "source_status": "saved" if not src_out.is_symlink() and src_out.is_file() else "none",
+                "source_judge": "leck",
+                "worker_id": worker_id,
+                "elapsed_ms": int(elapsed_ms),
+                "task": {
+                    "gap": task_id,
+                    "handle": handle,
+                    "module": module,
+                    "kind": kind,
+                },
+            }
+            _atomic_text(dest_dir / "failure.json", json.dumps(failure_doc, ensure_ascii=False, indent=2) + "\n")
+    except Exception as exc:
+        LOG.warning("[%s] v3 telemetry write failed: %s", worker_id, exc)
+
+
+def _write_local_status(worker_id: str, slots_total: int, slots_busy: int) -> None:
+    try:
+        _STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        status = {
+            "ts": int(time.time()),
+            "worker_id": worker_id,
+            "slots_total": slots_total,
+            "slots_busy": slots_busy,
+        }
+        _atomic_text(_STATUS_FILE, json.dumps(status) + "\n", mode=0o644)
+    except OSError as exc:
+        LOG.warning("[%s] local status write failed: %s", worker_id, exc)
 
 
 class ControlPlaneClient:
@@ -276,6 +421,7 @@ class ControlPlaneIngress:
 
     def send_heartbeat(self) -> None:
         try:
+            _write_local_status(self.worker_id, self.slots, self._busy_count())
             self.client.call(
                 "POST",
                 "/api/v1/worker/heartbeat",
@@ -326,6 +472,8 @@ class ControlPlaneIngress:
                     LOG.warning("[%s] lease renew failed for %s: %s", self.worker_id, job_id, exc)
 
         threading.Thread(target=renew_loop, daemon=True).start()
+        _write_local_status(self.worker_id, self.slots, self._busy_count())
+        bundle_files: dict[str, Any] | None = None
         try:
             LOG.info("[%s] start job=%s kind=%s target=%s", self.worker_id, job_id, kind, job.get("target_id"))
             proof_base = self.proof_base.resolve(strict=True)
@@ -346,6 +494,7 @@ class ControlPlaneIngress:
                     extra_headers={"X-Goldbach-Lease": lease_token},
                 )
                 files = bundle.get("files") or {}
+                bundle_files = files
                 result = verify_job_fn(
                     job,
                     files,
@@ -369,6 +518,7 @@ class ControlPlaneIngress:
                 "[%s] done job=%s verdict=%s elapsed=%sms",
                 self.worker_id, job_id, result.get("verdict"), result.get("elapsed_ms", 0),
             )
+            _record_v3_telemetry(self.worker_id, job, result, bundle_files=bundle_files)
         except Exception as exc:
             LOG.exception("[%s] job %s crashed", self.worker_id, job_id)
             try:
@@ -379,10 +529,12 @@ class ControlPlaneIngress:
                 )
             except Exception:
                 pass
+            _record_v3_telemetry(self.worker_id, job, {"verdict": "error", "diagnostic": str(exc), "elapsed_ms": 0}, bundle_files=bundle_files)
         finally:
             done.set()
             with self._busy_lock:
                 self._busy = max(0, self._busy - 1)
+            _write_local_status(self.worker_id, self.slots, self._busy_count())
 
     def run_once(self) -> bool:
         res = self.client.call(

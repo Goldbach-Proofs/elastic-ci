@@ -2,11 +2,16 @@
 
 import hashlib
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import control_plane_ingress as ingress
@@ -99,6 +104,14 @@ class ControlPlaneIngressTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        telemetry = patch.multiple(
+            ingress,
+            _METRICS_JSONL=self.root / "logs" / "verify_metrics.jsonl",
+            _FAILURE_ARCHIVE_DIR=self.root / "failures",
+            _STATUS_FILE=self.root / "status" / "status.json",
+        )
+        telemetry.start()
+        self.addCleanup(telemetry.stop)
         self.cp = FakeControlPlane()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.cp.make_handler())
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -184,6 +197,112 @@ class ControlPlaneIngressTests(unittest.TestCase):
         self.assertEqual(self.cp.results[0][0], "job_99")
         self.assertEqual(self.cp.results[0][1]["verdict"], "accepted")
         self.assertEqual(self.cp.results[0][1]["lease_token"], "lease-secret")
+        self.assertFalse(ingress._FAILURE_ARCHIVE_DIR.exists())
+        self.assertEqual(json.loads(ingress._METRICS_JSONL.read_text())["verdict"], "ACCEPTED")
+        self.assertEqual(json.loads(ingress._STATUS_FILE.read_text())["slots_busy"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "archive ownership and mode bits require POSIX")
+    def test_rejected_verify_creates_a_private_shared_archive(self):
+        job_id = "job_denied"
+        entry = "lean/Proof.lean"
+        source = "-- π\ntheorem candidate : True := trivial\n"
+        self.cp.job_queue.append({
+            "job_id": job_id, "kind": "verify", "lease_token": "lease-secret",
+            "payload": {"task_id": "test-task", "entry_file": entry},
+        })
+        self.cp.payloads[job_id] = {entry: source}
+        worker = ingress.ControlPlaneIngress(
+            client=self.client, worker_id="test", capabilities=["standard"], slots=1,
+            proof_base=self.root, toolchain=self.root, ownership_check=self.root / "own.sh",
+            overlay_dir=self.root / "overlay", check_statement_fn=self.fail,
+            verify_job_fn=lambda *_a, **_kw: {"verdict": "rejected", "diagnostic": "wrong goal"},
+        )
+        root = ingress._FAILURE_ARCHIVE_DIR
+        root.mkdir(mode=0o700)  # The existing Jenkins archive owns the root.
+        old_mask = os.umask(0o022)  # production service
+        try:
+            self.assertTrue(worker.run_once())
+        finally:
+            os.umask(old_mask)
+
+        record, = root.glob("*/*/v3-job_denied/failure.json")
+        job = record.parent
+        for directory in (root, job.parent.parent, job.parent, job):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
+        for path in (record, job / "source.lean"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+        doc = json.loads(record.read_text())
+        self.assertEqual((doc["verdict"], doc["reason"], doc["source_status"]), ("REJECTED", "wrong goal", "saved"))
+        self.assertEqual((job / "source.lean").read_text(encoding="utf-8"), source)
+        self.assertEqual(self.cp.results[0][1]["verdict"], "rejected")
+
+    @unittest.skipUnless(os.name == "posix", "archive ownership and mode bits require POSIX")
+    def test_parallel_writes_reuse_or_repair_an_existing_hour(self):
+        instant = datetime(2026, 12, 7, 3, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        for existing_mode in (0o700, 0o755):
+            with self.subTest(existing_mode=existing_mode):
+                root = self.root / f"archive-{existing_mode:o}"
+                root.mkdir(mode=0o700)
+                day = root / "2026-12-07"
+                hour = day / "03"
+                old_job = hour / "v3-job_0"
+                old_job.mkdir(parents=True)
+                for directory in (day, hour, old_job):
+                    directory.chmod(existing_mode)
+                legacy = hour / "job-7"
+                legacy.mkdir(mode=0o700)
+                (legacy / "proof.lean").write_text("-- original")
+
+                def write(i):
+                    ingress._record_v3_telemetry(
+                        "worker", {"job_id": f"job_{i}"}, {"verdict": "error"},
+                        bundle_files={"Proof.lean": f"-- proof {i}"},
+                    )
+
+                with (
+                    patch.object(ingress, "_FAILURE_ARCHIVE_DIR", root),
+                    patch.object(ingress.time, "time", return_value=instant),
+                ):
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        list(pool.map(write, range(4)))
+                    # A repeat without the bundle must retain the previously archived source.
+                    ingress._record_v3_telemetry("worker", {"job_id": "job_0"}, {"verdict": "error"})
+                for directory in (day, hour, old_job):
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+                for i in range(4):
+                    job = hour / f"v3-job_{i}"
+                    self.assertEqual(json.loads((job / "failure.json").read_text())["source_status"], "saved")
+                    self.assertEqual((job / "source.lean").read_text(), f"-- proof {i}")
+                self.assertEqual((legacy / "proof.lean").read_text(), "-- original")
+
+    @unittest.skipUnless(os.name == "posix", "archive ownership and mode bits require POSIX")
+    def test_archive_refuses_untrusted_directories(self):
+        root = ingress._FAILURE_ARCHIVE_DIR
+        root.mkdir(mode=0o700)
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            ingress._private_archive_dir(outside, root=True)
+        link = root / "2026-12-07"
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            ingress._private_archive_dir(link)
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o755)
+        writable = root / "2026-12-08"
+        writable.mkdir()
+        writable.chmod(0o777)
+        with self.assertRaises(PermissionError):
+            ingress._private_archive_dir(writable)
+
+    @unittest.skipUnless(os.name == "posix", "archive ownership and mode bits require POSIX")
+    def test_metrics_io_error_does_not_drop_the_failure_archive(self):
+        ingress._METRICS_JSONL.parent.touch()
+        with self.assertLogs(ingress.LOG, level="WARNING"):
+            ingress._record_v3_telemetry("worker", {"job_id": "job_io"}, {"verdict": "error"})
+        self.assertEqual(stat.S_IMODE(ingress._FAILURE_ARCHIVE_DIR.stat().st_mode), 0o700)
+        record, = ingress._FAILURE_ARCHIVE_DIR.glob("*/*/v3-job_io/failure.json")
+        self.assertEqual(json.loads(record.read_text())["source_status"], "none")
 
     def test_ingress_resolves_proof_base_per_job(self):
         gen1 = self.root / "gen1"
