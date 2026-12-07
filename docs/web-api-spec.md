@@ -1,6 +1,6 @@
 # Goldbach CI v4 — 对外 API 与 Webhook 接口规范（Web 集成指南）
 
-> **适用版本**：`goldbach-ci >= 4.0.0-a.1`（`main` 分支）  
+> **适用版本**：`goldbach-ci >= 4.0.0-beta.1`（`main` 分支）  
 > **目标读者**：`goldbach-web` 后端 / 前端改造开发者、CLI / 第三方监控接入方  
 > **权威代码来源**：`src/goldbach_ci/shared/protocol.py`、`src/goldbach_ci/master/app.py`、`src/goldbach_ci/shared/policy.py`
 

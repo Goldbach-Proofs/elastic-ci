@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`goldbach-ci` `4.0.0-a.1`)
+# Goldbach Elastic CI v4 (`goldbach-ci` `4.0.0-beta.1`)
 
 面向 **Goldbach-Proofs** 平台的独立、解耦 Lean 4（`v4.36.0`）形式化证明分布式核验系统。
 
