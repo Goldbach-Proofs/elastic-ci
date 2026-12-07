@@ -417,6 +417,30 @@ class PublicTierSummary(BaseModel):
     jobs_running: int
 
 
+class HourlyBucket(BaseModel):
+    hour_utc: str
+    accepted: int = 0
+    rejected: int = 0
+    error: int = 0
+
+
+class ErrorCountItem(BaseModel):
+    error_code: str
+    count: int
+
+
+class StageLatencySummary(BaseModel):
+    cache_fetch_p50_ms: int | None = None
+    cache_fetch_p95_ms: int | None = None
+    dep_compile_p50_ms: int | None = None
+    dep_compile_p95_ms: int | None = None
+    compile_p50_ms: int | None = None
+    compile_p95_ms: int | None = None
+    leck_replay_p50_ms: int | None = None
+    leck_replay_p95_ms: int | None = None
+    peak_mem_p95_mb: float | None = None
+
+
 class PublicStatusResponse(BaseModel):
     service_version: str
     current_main_sha: str | None = None
@@ -427,11 +451,19 @@ class PublicStatusResponse(BaseModel):
     jobs_24h_rejected: int
     jobs_24h_error: int
     median_total_ms_24h: int | None = None
+    p95_total_ms_24h: int | None = None
+    cache_hits_24h: int = 0
+    cache_misses_24h: int = 0
+    cache_hit_rate_24h: float | None = None
+    cache_pool_objects: int = 0
+    cache_pool_gb: float = 0.0
+    hourly_24h: list[HourlyBucket] = Field(default_factory=list)
+    error_breakdown_24h: list[ErrorCountItem] = Field(default_factory=list)
+    stage_latency_24h: StageLatencySummary = Field(default_factory=StageLatencySummary)
     updated_at: datetime
 
 
 class AdminOverviewResponse(PublicStatusResponse):
-    p95_total_ms_24h: int | None = None
     outbox_pending: int = 0
     archive_pending: int = 0
 

@@ -47,11 +47,16 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.0.0-a.1
+        # 1. Version aligned to 4.0.0-beta.1 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
-        assert st.json()["service_version"] == "4.0.0-a.1"
-        assert __version__ == "4.0.0-a.1"
+        body = st.json()
+        assert body["service_version"] == "4.0.0-beta.1"
+        assert __version__ == "4.0.0-beta.1"
+        assert len(body["hourly_24h"]) == 24
+        assert body["error_breakdown_24h"] == []
+        assert body["cache_pool_objects"] == 0
+        assert "compile_p50_ms" in body["stage_latency_24h"]
 
         # 2. Submit 5 jobs via /ci/v4/jobs
         stmt = "1 + 1 = 2"

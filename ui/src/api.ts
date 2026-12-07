@@ -6,6 +6,30 @@ export interface TierSummary {
   jobs_running: number;
 }
 
+export interface HourlyBucket {
+  hour_utc: string;
+  accepted: number;
+  rejected: number;
+  error: number;
+}
+
+export interface ErrorCountItem {
+  error_code: string;
+  count: number;
+}
+
+export interface StageLatencySummary {
+  cache_fetch_p50_ms: number | null;
+  cache_fetch_p95_ms: number | null;
+  dep_compile_p50_ms: number | null;
+  dep_compile_p95_ms: number | null;
+  compile_p50_ms: number | null;
+  compile_p95_ms: number | null;
+  leck_replay_p50_ms: number | null;
+  leck_replay_p95_ms: number | null;
+  peak_mem_p95_mb: number | null;
+}
+
 export interface PublicStatus {
   service_version: string;
   current_main_sha: string | null;
@@ -16,11 +40,19 @@ export interface PublicStatus {
   jobs_24h_rejected: number;
   jobs_24h_error: number;
   median_total_ms_24h: number | null;
+  p95_total_ms_24h: number | null;
+  cache_hits_24h: number;
+  cache_misses_24h: number;
+  cache_hit_rate_24h: number | null;
+  cache_pool_objects: number;
+  cache_pool_gb: number;
+  hourly_24h: HourlyBucket[];
+  error_breakdown_24h: ErrorCountItem[];
+  stage_latency_24h: StageLatencySummary;
   updated_at: string;
 }
 
 export interface AdminOverview extends PublicStatus {
-  p95_total_ms_24h: number | null;
   outbox_pending: number;
   archive_pending: number;
 }
