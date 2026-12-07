@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`4.0.0-a.1`) — 生产部署、v3 升级与老缓存导入指南
+# Goldbach Elastic CI v4 (`4.0.0-beta.1`) — 生产部署、v3 升级与老缓存导入指南
 
 本指南面向生产运维，完整覆盖：
 1. **全新生产部署**（Master + 多实例 `standard` / `grh` Worker + 阿里云 OSS + Nginx TLS + GitHub Merge Train）
@@ -227,17 +227,39 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 ---
 
-## 8. 日常滚动升级、热备与排障
+## 8. 日常滚动升级、按 Tag 发布/回滚与运维交接
 
-### 8.1 滚动升级
+### 8.1 一条命令升级或回滚（支持 Branch / Release Tag）
+
+`scripts/update.sh` 已内置校园网代理兼容（`git fetch` 走 `master.env` 中的代理，`uv sync --frozen` 自动直连 PyPI 镜像）、`check-config` 预检与平滑重启：
 
 ```bash
-# 1. 在 /admin 点击对应 Worker 的「排空维护」等待在途任务跑完（可选）
-# 2. 执行升级脚本（拉取 main -> uv sync --frozen -> 预检配置 -> 重启服务）
+# 1. 升级到最新 main（同时更新 Master 和所有 Worker）
 sudo bash /opt/goldbach-ci-v4/scripts/update.sh
+
+# 2. 精准升级或回滚到指定 Release Tag（如 4.0.0-beta.2）
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2
+
+# 3. 仅改了 Master / 前端 UI（未改 Worker 代码），只重启 Master（<1s 无感，在途 Worker 不受影响）
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2 --role master
 ```
 
-### 8.2 SQLite 热备与 Prometheus 监控
+> **什么时候需要重启 Worker？**  
+> - 只改了 `master/` 或 `ui/`（前端面板、状态页、调度/归档接口）：`--role master` 即可，<1s 完成；  
+> - 改了 `worker/`、`shared/` 或 `pyproject.toml` 版本/依赖：用默认 `--role all`（systemd 配置了 `KillMode=process` + `TimeoutStopSec=3600`，会等在途证明跑完再平滑重启）。
+
+### 8.2 生产机（`goldbach-main-ci`）现状与交接清单
+
+- **运行中服务**：`goldbach-ci-master`、`goldbach-ci-worker@std-1`、`goldbach-ci-worker@grh-1`、`goldbach-ci-v4-tunnel`（`-R 127.0.0.1:8780:127.0.0.1:8780 xupt-ci-tunnel@47.108.30.3`）。
+- **查看集群状态页与管理台**：
+  - 临时本机单跳：`ssh -N -L 18780:127.0.0.1:8780 goldbach-web` → 浏览器打开 `http://127.0.0.1:18780/`（状态页）与 `/admin`（密码见 `/var/lib/goldbach-ci-v4/.admin_token` 或 `master.env` 中自定义 `CI_ADMIN_TOKEN`）；
+  - 公网接入：在 `goldbach-web` Nginx 配置 `ci.goldbach.tech` → `http://127.0.0.1:8780`。
+- **老 CI 下线后的收尾动作**：
+  1. Web 切流稳定、老 CI 在途作业清空后，停用旧 `goldbach-ci-control-plane-ingress.service` / `goldbach-ci-site-runner.service` / Jenkins 容器；
+  2. 按 48C/251G 宿主机余量横向增开 `std-2` ~ `std-4`（`issue-token` → `systemctl enable --now goldbach-ci-worker@std-2`）；
+  3. 确认不再回滚 v3 后，若需清理 `/opt/goldbach-ci`，**先将 `/opt/goldbach-ci/toolchains/lean-4.36.0` 与 `/etc/goldbach-ci/github-app.pem` 迁到 `/opt/goldbach-ci-v4/` 和 `/etc/goldbach-ci-v4/` 并更新配置路径**，其余旧目录与 `/var/cache/goldbach-lean-deps` 均可安全删除（`/var/lib/goldbach-ci-v4/{base,cache}` 已硬链接独立保有 inode，删旧目录不受影响）。
+
+### 8.3 SQLite 热备与 Prometheus 监控
 
 - **SQLite 热备**（禁止直接 `cp` 写入中的 WAL 文件）：
   ```bash
@@ -245,7 +267,7 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh
   ```
 - **Prometheus**：采集 `GET /metrics`（`goldbach_ci_jobs_submitted_total`、`goldbach_ci_jobs_finished_total`、`goldbach_ci_workers_online`、`goldbach_ci_queue_depth`）。
 
-### 8.3 常见问题排查
+### 8.4 常见问题排查
 
 | 现象 | 排查命令 / 原因 |
 | --- | --- |

@@ -1,23 +1,26 @@
-# Goldbach Elastic CI v2 — Agent 与开发者指南 (`AGENTS.md`)
+# Goldbach Elastic CI v4 (`4.0.0-beta.1`) — Agent 与开发者交接指南 (`AGENTS.md`)
 
-本文件面向在 `elastic-ci` 仓库（`exp` 分支及后续 CI v2 分支）进行开发、维护、部署或跨仓联调的 AI Agent 与人类开发者。
+本文件面向在 `Goldbach-Proofs/elastic-ci`（`main` 分支，CI v4）进行开发、运维、升级或跨仓联调的 AI Agent 与人类开发者。
+
+> 旧版 v3（Jenkins / Docker / SSH forced-command）已冻结归档至 **`frozen` 分支**与 Release **`3.0.0-frozen`**，切勿把旧版脚本混入 `main`。
 
 ---
 
 ## 1. 系统定位与架构红线
 
-1. **彻底独立于旧版 CI**：CI v2 不向后兼容旧版 Jenkins / Docker / SSH forced-command / `kproof` / `overlay_proofs` / WebSocket 协议。切勿重新引入 Jenkins、Docker、SSH 远端执行或 `lake build`（用户证明编译必须走纯 `lean` 动态 DAG 并发 + `leck match` 内核重放）。
+1. **彻底独立于旧版 CI**：CI v4 不兼容旧版 Jenkins / Docker / SSH 远端执行 / `kproof` / `overlay_proofs` / Web v3 拉单桥。用户证明编译必须走纯 `lean` 动态 DAG 并发 + `leck match` 独立内核重放。
 2. **单向出站与最小权限原则**：
-   - Worker 永远不监听公网端口、不接触 Git/GitHub、不持有 OSS AK/SK，仅凭无状态 HS256 JWT（`v1` 仅接受 `trust="trusted"`）出站调用 Master。
-   - Master 仅在 `accepted` 或冷依赖官方模块补编时向 Worker 签发短期 `PUT` 预签名直传 URL，拒绝缓存未通过核验的用户提交产物。
+   - Worker 永远不监听公网端口、不接触 Git/GitHub、不持有 OSS AK/SK，仅凭无状态 HS256 JWT 出站连接 Master。
+   - **安全边界**：`.leck.tar.gz` 缓存包的上传与下载**严格限定 `TrustLevel.TRUSTED` Worker**；Master 仅在 `accepted` 或冷依赖官方模块补编时签发短期 `PUT` 预签名直传 URL，绝不缓存被拒提交产物。
 3. **密钥安全红线**：
-   - 任何 Token / JWT Secret / OSS AK/SK / GitHub PAT 绝不可写入 TOML、源码、测试日志、CLI 参数或文档。
-   - 所有密钥统一经环境变量（生产使用 `chmod 600` 的 `.env` + systemd `EnvironmentFile=`）注入，且环境变量优先级严格高于 TOML。
-4. **档位隔离与不自动升级**：
-   - `standard` 作业失败或 OOM 绝不自动升级到 `grh`；档位边界完全由 `master.toml` 中 `[tiers.*]` 配置驱动。
-   - 外部依赖在 `standard` 补编发生 OOM / 超时时，必须判 `verdict="error"`（`dep_compile_oom` / `dep_compile_timeout`），**绝不能错误判用户证明 `rejected`**。
+   - 任何 Token / JWT Secret / OSS AK/SK / `.pem` 私钥内容绝不可写入 TOML、源码、测试日志、CLI 参数或文档。
+   - 敏感凭据统一经 `chmod 600` 的 `/etc/goldbach-ci-v4/master.env`（`CI_WEB_TOKEN`、`OSS_ACCESS_KEY_*`）和 `/etc/goldbach-ci/github-app.pem` 注入。
+   - **GitHub 归档认证已砍掉静态 PAT (`GITHUB_TOKEN`)**：统一走原生 **GitHub App `.pem`**（`GitHubAppAuth`，`openssl` 签 RS256 JWT 自动换取短时 installation token）。
+4. **档位隔离与自适应 OOM 降级**：
+   - `standard` 作业失败或 OOM 绝不自动升级到 `grh`；外部依赖冷补编失败判 `verdict="error"`（`dep_compile_oom` / `dep_compile_timeout`），**绝不误判用户证明 `rejected`**。
+   - `DagCompiler` 默认从 **`4j 4t`** 起步，按剩余可并发模块动态平分 cgroup v2 `MemoryMax`；遇 OOM 保留已编完模块的 `.olean` 进度并按 **`4j 4t → 4j 2t → 2j 2t → 1j 2t → 1j 1t`** 阶梯续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
 5. **预编译静态前端**：
-   - 修改 `ui/src/**` 后，**必须**执行 `cd ui && npm run build`（内含 `vue-tsc --noEmit`）并将产出的 `src/goldbach_ci/master/static/` 一并纳入提交，确保生产服务器零 Node.js 依赖。
+   - 修改 `ui/src/**` 后，**必须**执行 `cd ui && npm run build`（内含 `vue-tsc --noEmit`）并将 `src/goldbach_ci/master/static/` 一并提交，保证生产机零 Node.js 依赖。
 
 ---
 
@@ -25,95 +28,90 @@
 
 ```text
 elastic-ci/
-├── pyproject.toml                  # Python 3.14+ 项目元数据、依赖与 Ruff/Pytest 配置
+├── pyproject.toml                  # Python 3.14+ 项目元数据（PEP 440 版本号如 4.0.0b1）
 ├── uv.lock                         # 锁定的可复现依赖树
 ├── src/goldbach_ci/
-│   ├── cli.py                      # 统一 CLI：`goldbach-ci master|worker ...`
+│   ├── __init__.py                 # __version__ = "4.0.0-beta.1"
+│   ├── cli.py                      # 统一 CLI：`goldbach-ci master|worker ...`（含 import-legacy-cache）
 │   ├── shared/
-│   │   ├── protocol.py             # 全系统 Pydantic v2 契约（Web/Worker/Admin/Phase/Timeout）
-│   │   ├── config.py               # TOML + ENV 配置加载器（MasterConfig / WorkerConfig）
-│   │   ├── policy.py               # Policy v4 静态预检（tar.gz、128KiB、DAG、主干依赖闭包<=32）
+│   │   ├── protocol.py             # 全系统 Pydantic v2 契约（含 PublicStatusResponse 24h 聚合分析）
+│   │   ├── config.py               # TOML + ENV 配置加载器（默认路径全部隔离在 goldbach-ci-v4）
+│   │   ├── policy.py               # Policy v4 静态预检（tar.gz、128KiB、<=64 文件、深度<=3、主干依赖闭包<=32）
 │   │   └── hashing.py              # SHA-256、MD5-B64、DAG 传递 cache_key、Webhook/LocalStorage HMAC
 │   ├── master/
-│   │   ├── app.py                  # FastAPI 路由：Web(/ci/v2/*)、Worker(/api/worker/v1/*)、LocalStorage、Admin、SPA
-│   │   ├── db.py                   # SQLite WAL（5+1 表）、自动列迁移、租约原子认领与防脑裂校验
-│   │   ├── scheduler.py            # 后台协程：长轮询唤醒、租约回收、Outbox 指数退避回调、Git 同步、Merge Train
-│   │   ├── git_repo.py             # bare proof-repo.git 扫描、冷依赖源码读取、PR 批量合入与 Co-authored-by
+│   │   ├── app.py                  # FastAPI：/ci/v4/*（+ /ci/v2/* 别名）、/api/worker/v1/*、/api/public/v1/status、/api/admin/v1/*、SPA
+│   │   ├── db.py                   # SQLite WAL（5+1 表）、服务端分页搜索、24h 吞吐/错误归因/四段耗时聚合
+│   │   ├── scheduler.py            # 长轮询唤醒、租约回收、Outbox 指数退避回调、Git 60s 轮询、Merge Train、repo-path 对象键
+│   │   ├── git_repo.py             # GitHubAppAuth (.pem RS256)、bare proof-repo.git、batch 读源码、PR 批量合入
+│   │   ├── legacy_cache.py         # 只读导入旧版 mirror.sqlite（OSS 零拷贝）+ /var/cache/goldbach-lean-deps（硬链接）
 │   │   ├── jwt_auth.py             # 无状态 HS256 JWT 签发与校验（含 trust 闸门）
-│   │   ├── storage.py              # StorageBackend 抽象（LocalStorage / OssStorage）
-│   │   ├── preflight.py            # Master 启动 Fail-Fast 预检
-│   │   └── static/                 # Vue 3 预编译静态产物（由 ui/ 构建生成，随仓提交）
+│   │   ├── storage.py              # LocalStorage / OssStorage（对 maintenance/ 老键零拷贝透传 + CopyObject）
+│   │   ├── preflight.py            # Master Fail-Fast 预检（OSS 探针 + GitHub App 写权限探针）
+│   │   └── static/                 # Vue 3 预编译静态产物（随仓提交）
 │   └── worker/
-│       ├── agent.py                # 出站主循环：心跳、长轮询领单、五段超时控制、阶段上报、增量日志、缓存回传
-│       ├── compiler.py             # 纯 `lean` 动态入度 DAG 并发编译器
-│       ├── leck_runner.py          # per-job `leck match` 与 `check_statement` 执行器
-│       ├── sandbox.py              # Linux `systemd-run --scope` cgroup v2 硬墙 / `subprocess` 本地模式
-│       ├── cache.py                # 宿主机多 Worker 共享内容寻址 LRU 本地缓存
-│       ├── sysinfo.py              # 宿主机/容器级总遥测采集（CPU/RAM/Disk）
-│       └── preflight.py            # Worker 启动预检（Lean/Leck 版本、磁盘、systemd-run、Master 连通）
-├── ui/                             # Vue 3 + TypeScript + Vite 管理面板源码
-├── deploy/                         # 生产/冒烟 TOML、ENV、Nginx、systemd 模板
-├── scripts/                        # bootstrap.sh / update.sh（必须保持 LF 换行）
-├── docs/                           # web-api-spec.md / architecture.md / deployment.md
-└── tests/                          # 单元测试与端到端异步集成测试
+│       ├── agent.py                # 心跳、长轮询领单、四段超时+总上限、阶段上报、.olean/.leck.tar.gz 并排同步
+│       ├── compiler.py             # 纯 `lean` 动态 DAG 编译器 + 自适应 OOM 阶梯降级与断点续编
+│       ├── leck_runner.py          # `leck match` 执行器、跨机可移植 baseline.identity、.leck.tar.gz 打包/校验安装
+│       ├── sandbox.py              # Linux `systemd-run` cgroup v2 硬墙（支持动态 memory_mb_override）
+│       ├── cache.py                # 共享本地缓存：olean/{key}.olean 与 {key}.leck.tar.gz 同名并排（隔离于 leck/）
+│       ├── sysinfo.py              # 宿主机 CPU/RAM/Disk 遥测
+│       └── preflight.py            # Worker 启动预检
+├── ui/                             # Vue 3 + TypeScript + Vite 集群状态与管理面板（零外部图表库）
+├── deploy/                         # master.prod.toml / worker.toml / nginx / systemd 模板
+├── scripts/                        # bootstrap.sh / update.sh（支持 --ref <tag> / --role，必须 LF 换行）
+├── docs/                           # deployment.md / web-api-spec.md / architecture.md
+└── tests/                          # 23 个单元与端到端异步测试
 ```
 
 ---
 
-## 3. 核心契约与状态模型速查
+## 3. 现网生产拓扑速查（`goldbach-main-ci` 交接现状）
 
-### 3.1 作业主状态（`status`）与细分阶段（`phase`）
-
-- **主状态 `JobStatus`**：`queued` → `running` → 终态（`accepted` / `rejected` / `error` / `cancelled`）。
-- **细分阶段 `JobPhase`**：
-  `queued` → `fetching_bundle` → `fetching_cache` → (`compiling_deps`) → `compiling` → **`compiled`** → `replaying` → `completed`（或 `checking_statement` / `building_base` / `cancelled`）。
-- **上报与回调原则**：
-  - Worker 在每个主要阶段跃迁时立即 `POST /api/worker/v1/jobs/{job_id}/phase`（同步更新 `jobs.phase` 与 `workers.active_stage` 并续期租约）；编译中单模块进度（如 `3/8 (M03)`）随 10s 心跳附带，不刷屏接口。
-  - Master 仅在以下状态/里程碑写入 `web_outbox` 发送 Webhook（心跳绝不触发 Webhook）：
-    1. `event_type = "running"`（Worker 认领开始执行）
-    2. `event_type = "phase"`（仅在 `phase == "compiled"` 里程碑，代表 Lean 编译全部通过、即将进入 Leck 重放，同时记录 `compiled_at`）
-    3. `event_type = "completed"`（终态裁决：`accepted` / `rejected` / `error`）
-    4. `event_type = "cancelled"`（取消）
-    5. `/archived`（Merge Train 归档完成或冲突）
-
-### 3.2 五段独立超时预算（`ResourceLimits`）
-
-| 配置项 | 覆盖阶段 | 超时错误码 | 裁决 `verdict` |
-| --- | --- | --- | --- |
-| `cache_fetch_timeout_s` | 下载 `.tar.gz`、`cache-get`、拉取 `.olean` 缓存与冷依赖源码 | `cache_fetch_timeout` | `error` |
-| `dep_compile_timeout_s` | Cache Miss 时冷补编官方主干 `external_dag` | `dep_compile_timeout` | `error` |
-| `compile_timeout_s` | 编译用户提交 `submission_dag` | `compile_timeout` | `rejected` |
-| `replay_timeout_s` | `leck match` 独立内核重放 | `replay_timeout` | `rejected` |
-| `job_timeout_s` | 整单总墙钟硬上限（`0` 表示前四段之和 `+ 60s`） | `job_timeout` | `error` |
-
-> `JobMetrics` 将 `dep_compile_ms`（冷依赖补编耗时）与 `compile_ms`（提交模块编译耗时）严格分开统计。
+| 组件 / 路径 | 现网真实配置 | 说明 |
+| --- | --- | --- |
+| **主 CI 宿主机** | `goldbach-main-ci`（XUPT 校园网，48C / 251 GiB RAM / 984G 单盘） | 通过 `ssh -J goldbach-web -p 2222 -i ~/.ssh/goldbach_ci_ed25519 root@127.0.0.1` 登录 |
+| **代码与配置目录** | `/opt/goldbach-ci-v4`、`/etc/goldbach-ci-v4`、`/var/lib/goldbach-ci-v4` | 与老版 `/opt/goldbach-ci`、`/etc/goldbach-ci` 完全物理隔离，零目录冲突 |
+| **已运行 systemd 服务** | `goldbach-ci-master`、`goldbach-ci-worker@std-1`、`goldbach-ci-worker@grh-1`、`goldbach-ci-v4-tunnel` | 全部 `active (enabled)`；旧版 `goldbach-xupt-tunnel` 未受影响 |
+| **Web ↔ Master 通道** | `goldbach-ci-v4-tunnel.service` (`-R 127.0.0.1:8780:127.0.0.1:8780 xupt-ci-tunnel@47.108.30.3`) | 主站 `goldbach-web` 本机直接访问 `http://127.0.0.1:8780/ci/v4/*`；本机看面板：`ssh -N -L 18780:127.0.0.1:8780 goldbach-web` |
+| **GitHub 归档认证** | GitHub App `#5932842` / Installation `#186036038` / `/etc/goldbach-ci/github-app.pem` | 目标仓 `CGandGameEngineLearner/goldbach-proofs` (`main`)，`contents:write` + `pull_requests:write` 已验通 |
+| **OSS 缓存布局** | Bucket `ai4s-artifacts-hz-69e8sdcn`（公网 `https://oss-cn-hangzhou.aliyuncs.com`） | 新产物：`maintenance/goldbach-main/ci-v4/artifacts/<ModPath>/{key}.{olean,leck.tar.gz}`；老缓存零拷贝透传：`maintenance/goldbach-main/cache-pool/v1/main/...` |
+| **工具链与基座** | `lean`: `/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean`<br>`leck`/`leck-worker`: `/opt/goldbach-ci-v4/bin/`<br>`base_dir`: `/var/lib/goldbach-ci-v4/base`（806 GRH + 9,135 Mathlib 硬链接） | 本机缓存已硬链接导入 4,695 个老 `.olean`（60.85 GiB，0 额外占盘）；`master.sqlite` 已入库 4,616 条老 OSS 索引（60.75 GiB） |
+| **校园网代理规则** | `master.env` 配 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` 供 GitHub 使用；`NO_PROXY` 排除本机与 OSS | 跑 `uv sync` 时走直连清华源（`update.sh` 已自动处理 `unset HTTP_PROXY`） |
 
 ---
 
-## 4. 开发与变更必跑检查清单
+## 4. 常用运维命令速查
 
-每次修改代码后，必须在 `elastic-ci/` 目录下验证以下全部检查均退出码 `0`：
+```bash
+# 按 Release Tag 或最新 main 一键滚动升级（自动处理 git 代理 + uv 直连 + check-config + 重启）
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh                      # 升级到最新 main（master + workers）
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2   # 升级/回滚到指定 tag
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh --role master        # 仅升级重启 Master（<1s 无感）
+
+# 扩容更多 Worker（例如老 CI 下线后在 48C/251G 宿主机扩到 std-2 ~ std-4、grh-2）
+set -a && source /etc/goldbach-ci-v4/master.env && set +a
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master issue-token \
+  --config /etc/goldbach-ci-v4/master.toml --worker-id std-2 --tier standard --trust trusted --days 365 \
+  | sed 's|^CI_MASTER_URL=.*|CI_MASTER_URL=http://127.0.0.1:8780|' \
+  > /etc/goldbach-ci-v4/workers/std-2.env
+chmod 600 /etc/goldbach-ci-v4/workers/std-2.env
+systemctl enable --now goldbach-ci-worker@std-2
+```
+
+---
+
+## 5. 开发与变更必跑检查清单
 
 ```bash
 # 1. 如修改了 ui/ 源码，先重建静态产物
 cd ui && npm run build && cd ..
 
-# 2. Python 静态检查
-uv run ruff check src tests
+# 2. 如修改了 pyproject.toml 依赖/版本号，更新 uv.lock
+uv lock
 
-# 3. 运行全量测试
+# 3. Python 静态检查 + 全量测试
+uv run ruff check src tests tools
 uv run pytest -v
 
-# 4. 如修改了 scripts/*.sh，确认文件为 LF 换行（无 CRLF）
+# 4. 确认 scripts/*.sh 为 LF 换行（无 CRLF）
 ```
-
----
-
-## 5. 跨仓联调同步清单
-
-修改以下内容时，必须同步核对文档与上下游仓库：
-
-- **改动 `/ci/v2/*` 或 Webhook 字段**：同步更新 [docs/web-api-spec.md](docs/web-api-spec.md) 并通知 `goldbach-web` 对接方。
-- **改动 `Policy v4` 限制或 `.tar.gz` 目录规范**：同步核对 `goldbach-proofs-cli` 静态预检与 `goldbach-web` 提交入口。
-- **改动 `leck` 调用参数或工具链版本（当前锁定 `leanprover/lean4:v4.36.0`）**：同步核对 `leck/` 与 `GBPF-DepRebuild/lean/lean-toolchain`。
-- **改动 `master.toml` / `worker.toml` 字段**：同步更新 `deploy/*.example`、[docs/deployment.md](docs/deployment.md) 与 [README.md](README.md)。
