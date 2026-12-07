@@ -1,0 +1,400 @@
+"""Dynamic in-degree DAG Lean 4 compiler with adaptive OOM backoff & progress preservation."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..shared.policy import relpath_from_module
+from ..shared.protocol import ResourceLimits
+from .sandbox import SandboxRunner
+
+# Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
+# On OOM, already-compiled .oleans are preserved and remaining modules resume at the next rung.
+DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
+    (4, 4),
+    (4, 2),
+    (2, 2),
+    (1, 2),
+    (1, 1),
+)
+
+
+def build_effective_ladder(
+    *,
+    max_parallel: int,
+    max_cpus: float,
+    raw_ladder: Sequence[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]:
+    """Clamp & deduplicate the OOM backoff ladder for the active tier/host, always ending with (1, 1)."""
+    cpu_cap = max(1, int(max_cpus) or 1)
+    job_cap = max(1, min(max_parallel, cpu_cap))
+    source = list(raw_ladder) if raw_ladder else list(DEFAULT_OOM_LADDER)
+    out: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for j, t in source:
+        rung = (max(1, min(int(j), job_cap)), max(1, min(int(t), cpu_cap)))
+        if rung not in seen:
+            seen.add(rung)
+            out.append(rung)
+    if (1, 1) not in seen:
+        out.append((1, 1))
+    return out
+
+
+@dataclass
+class CompiledModule:
+    module: str
+    olean_path: Path
+    wall_s: float
+    peak_mem_mb: float
+    olean_bytes: int
+
+
+@dataclass
+class DagCompileResult:
+    ok: bool
+    compiled: dict[str, CompiledModule] = field(default_factory=dict)
+    total_ms: int = 0
+    peak_mem_mb: float = 0.0
+    error_code: str | None = None
+    diagnostic: str = ""
+    backoff_steps: int = 0
+    final_profile: tuple[int, int] = (1, 1)
+
+
+class DagCompiler:
+    """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
+
+    Starts at high parallelism (default 4j 4t) and on cgroup/kernel OOM automatically preserves
+    every already-compiled module on disk, aborts sibling in-flight processes cleanly, and resumes
+    remaining modules down the ladder: 4j 4t -> 4j 2t -> 2j 2t -> 1j 2t -> 1j 1t. Only if 1j 1t
+    still hits OOM does it report an OOM failure.
+    """
+
+    def __init__(
+        self,
+        *,
+        sandbox: SandboxRunner,
+        lean_bin: str,
+        max_parallel: int = 4,
+        oom_ladder: Sequence[tuple[int, int]] | None = None,
+    ) -> None:
+        self.sandbox = sandbox
+        self.lean_bin = lean_bin
+        self.max_parallel = max(1, max_parallel)
+        self.oom_ladder: tuple[tuple[int, int], ...] = (
+            tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_OOM_LADDER
+        )
+
+    async def compile_dag(
+        self,
+        *,
+        dag: dict[str, list[str]],
+        src_root: Path,
+        out_root: Path,
+        base_olean_dirs: list[Path],
+        limits: ResourceLimits,
+        log_fn: Callable[[str], None],
+        progress_fn: Callable[[int, int, str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        skip_modules: set[str] | None = None,
+        is_dependency_phase: bool = False,
+        timeout_s: float | None = None,
+    ) -> DagCompileResult:
+        t_start = time.monotonic()
+        default_budget = limits.dep_compile_timeout_s if is_dependency_phase else limits.compile_timeout_s
+        effective_budget = default_budget if timeout_s is None else max(1.0, float(timeout_s))
+        deadline = t_start + effective_budget
+        skipped = set(skip_modules or ())
+        to_build = {m for m in dag if m not in skipped}
+        if not to_build:
+            return DagCompileResult(ok=True, total_ms=0)
+
+        # Build dynamic in-degree table restricted to `to_build`
+        in_degree: dict[str, int] = {}
+        dependents: dict[str, list[str]] = {m: [] for m in to_build}
+        for mod in to_build:
+            deps = [d for d in dag.get(mod, []) if d in to_build]
+            in_degree[mod] = len(deps)
+            for d in deps:
+                dependents[d].append(mod)
+
+        ready: list[str] = sorted(m for m, deg in in_degree.items() if deg == 0)
+        total = len(to_build)
+        done_count = 0
+        compiled: dict[str, CompiledModule] = {}
+        peak_mem_mb = 0.0
+
+        lean_path_parts = [str(out_root), *(str(d) for d in base_olean_dirs if d.exists())]
+        base_env = dict(os.environ)
+        base_env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
+
+        ladder = build_effective_ladder(
+            max_parallel=self.max_parallel,
+            max_cpus=limits.cpus,
+            raw_ladder=self.oom_ladder,
+        )
+        rung_idx = 0
+        backoff_steps = 0
+        final_profile: tuple[int, int] = ladder[0]
+
+        error_code: str | None = None
+        diagnostic = ""
+
+        while ready and error_code is None:
+            if cancel_event is not None and cancel_event.is_set():
+                error_code, diagnostic = "cancelled", "cancelled by master"
+                break
+
+            req_j, req_t = ladder[rung_idx]
+            remaining_count = total - done_count
+            eff_j = max(1, min(req_j, remaining_count))
+            eff_t = max(1, req_t)
+            final_profile = (eff_j, eff_t)
+            per_proc_mem_mb = max(512, limits.memory_mb // eff_j)
+            per_proc_cpus = min(limits.cpus, max(1.0, float(eff_t)))
+
+            step_env = dict(base_env)
+            step_env["LEAN_NUM_THREADS"] = str(eff_t)
+
+            step_cancel = asyncio.Event()
+            fwd_task: asyncio.Task[None] | None = None
+            if cancel_event is not None:
+                if cancel_event.is_set():
+                    error_code, diagnostic = "cancelled", "cancelled by master"
+                    break
+
+                async def _forward_cancel(src: asyncio.Event, dst: asyncio.Event) -> None:
+                    await src.wait()
+                    dst.set()
+
+                fwd_task = asyncio.create_task(_forward_cancel(cancel_event, step_cancel))
+
+            in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float]], str] = {}
+            oom_trigger: tuple[str, float, str] | None = None
+            requeue_mods: list[str] = []
+
+            async def build_one(
+                mod: str,
+                *,
+                _eff_t: int = eff_t,
+                _step_env: dict[str, str] = step_env,
+                _step_cancel: asyncio.Event = step_cancel,
+                _per_proc_cpus: float = per_proc_cpus,
+                _per_proc_mem_mb: int = per_proc_mem_mb,
+            ) -> tuple[str, CompiledModule | None, str | None, str, float]:
+                dyn_slots = max(1, min(eff_j, total - done_count))
+                dyn_mem_mb = max(512, limits.memory_mb // dyn_slots)
+                rel = relpath_from_module(mod).removeprefix("lean/")
+                src_file = src_root / rel
+                olean_file = out_root / Path(rel).with_suffix(".olean")
+                olean_file.parent.mkdir(parents=True, exist_ok=True)
+                cur = olean_file.parent
+                while cur != out_root.parent:
+                    try:
+                        cur.chmod(0o777)
+                    except OSError:
+                        break
+                    cur = cur.parent
+                remaining = max(1.0, deadline - time.monotonic())
+                cmd = [
+                    self.lean_bin,
+                    f"-j{_eff_t}",
+                    "--tstack=65536",
+                    f"--root={src_root}",
+                    "-DautoImplicit=false",
+                    "-DrelaxedAutoImplicit=false",
+                    "-o",
+                    str(olean_file),
+                    str(src_file),
+                ]
+                res = await self.sandbox.run(
+                    cmd,
+                    cwd=src_root,
+                    env=_step_env,
+                    limits=limits,
+                    timeout_s=remaining,
+                    readonly_paths=base_olean_dirs,
+                    readwrite_paths=[out_root, src_root],
+                    cancel_event=_step_cancel,
+                    cpus_override=_per_proc_cpus,
+                    memory_mb_override=dyn_mem_mb,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    olean_file.unlink(missing_ok=True)
+                    return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb
+                if res.oom_killed and not (_step_cancel.is_set() and res.cancelled):
+                    olean_file.unlink(missing_ok=True)
+                    code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
+                    return (
+                        mod,
+                        None,
+                        code,
+                        f"OOM compiling {mod} at {eff_j}j {_eff_t}t (exit {res.returncode})",
+                        res.peak_mem_mb,
+                    )
+                if res.cancelled or (_step_cancel.is_set() and res.returncode != 0):
+                    # Aborted cleanly because a sibling hit OOM and triggered concurrency step-down
+                    olean_file.unlink(missing_ok=True)
+                    return mod, None, "step_aborted", "", res.peak_mem_mb
+                if res.timed_out:
+                    olean_file.unlink(missing_ok=True)
+                    code = "dep_compile_timeout" if is_dependency_phase else "compile_timeout"
+                    log_fn(f"[FAIL] TIME {mod}  wall={res.wall_s:.2f}s  timeout ({code})")
+                    return mod, None, code, f"{code} on {mod} (budget={effective_budget:.0f}s)", res.peak_mem_mb
+                if res.returncode != 0 or not olean_file.is_file():
+                    olean_file.unlink(missing_ok=True)
+                    combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
+                    diag = (combined or f"lean exited {res.returncode}")[-2000:]
+                    log_fn(
+                        f"[FAIL] ERR  {mod}  wall={res.wall_s:.2f}s  "
+                        f"peak={res.peak_mem_mb / 1024:.2f}GiB  exit={res.returncode}\n{diag}"
+                    )
+                    return mod, None, "compile_error", f"lean compile failed on {mod}: {diag}", res.peak_mem_mb
+                size = olean_file.stat().st_size
+                cm = CompiledModule(
+                    module=mod,
+                    olean_path=olean_file,
+                    wall_s=res.wall_s,
+                    peak_mem_mb=res.peak_mem_mb,
+                    olean_bytes=size,
+                )
+                return mod, cm, None, "", res.peak_mem_mb
+
+            try:
+                while (ready or in_flight) and error_code is None and oom_trigger is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        error_code, diagnostic = "cancelled", "cancelled by master"
+                        step_cancel.set()
+                        break
+                    while ready and len(in_flight) < eff_j and error_code is None and oom_trigger is None:
+                        mod = ready.pop(0)
+                        task = asyncio.create_task(build_one(mod))
+                        in_flight[task] = mod
+                    if not in_flight:
+                        break
+                    done_set, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED)
+                    for task in done_set:
+                        in_flight.pop(task, None)
+                        mod, cm, err_code, err_diag, task_peak = task.result()
+                        if task_peak > peak_mem_mb:
+                            peak_mem_mb = task_peak
+                        if err_code is None:
+                            assert cm is not None
+                            done_count += 1
+                            compiled[mod] = cm
+                            phase_tag = "DEP" if is_dependency_phase else f"{done_count}/{total}"
+                            log_fn(
+                                f"[{phase_tag}] OK   {mod}  ({eff_j}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
+                                f"peak={cm.peak_mem_mb / 1024:.2f}GiB  olean={cm.olean_bytes / (1024 * 1024):.2f}MiB"
+                            )
+                            if progress_fn is not None:
+                                progress_fn(done_count, total, mod)
+                            for nxt in dependents.get(mod, []):
+                                in_degree[nxt] -= 1
+                                if in_degree[nxt] == 0:
+                                    ready.append(nxt)
+                        elif err_code in ("oom_killed", "dep_compile_oom"):
+                            requeue_mods.append(mod)
+                            if oom_trigger is None:
+                                oom_trigger = (mod, task_peak, err_diag)
+                            step_cancel.set()
+                        elif err_code == "step_aborted":
+                            requeue_mods.append(mod)
+                        else:
+                            error_code, diagnostic = err_code, err_diag
+                            step_cancel.set()
+
+                # Drain any remaining in-flight tasks cleanly (preserving any that finished OK before kill!)
+                if in_flight:
+                    step_cancel.set()
+                    drained = await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+                    for res_item in drained:
+                        if isinstance(res_item, BaseException):
+                            continue
+                        mod, cm, err_code, err_diag, task_peak = res_item
+                        if task_peak > peak_mem_mb:
+                            peak_mem_mb = task_peak
+                        if err_code is None and cm is not None and mod not in compiled:
+                            done_count += 1
+                            compiled[mod] = cm
+                            phase_tag = "DEP" if is_dependency_phase else f"{done_count}/{total}"
+                            log_fn(
+                                f"[{phase_tag}] OK   {mod}  ({eff_j}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
+                                f"peak={cm.peak_mem_mb / 1024:.2f}GiB  olean={cm.olean_bytes / (1024 * 1024):.2f}MiB"
+                            )
+                            if progress_fn is not None:
+                                progress_fn(done_count, total, mod)
+                            for nxt in dependents.get(mod, []):
+                                in_degree[nxt] -= 1
+                                if in_degree[nxt] == 0:
+                                    ready.append(nxt)
+                        elif err_code in ("oom_killed", "dep_compile_oom", "step_aborted"):
+                            requeue_mods.append(mod)
+                        elif err_code is not None and error_code is None:
+                            error_code, diagnostic = err_code, err_diag
+            finally:
+                if fwd_task is not None:
+                    fwd_task.cancel()
+                    try:
+                        await fwd_task
+                    except asyncio.CancelledError:
+                        pass
+
+            if error_code is not None:
+                break
+
+            if oom_trigger is not None:
+                # Re-queue all OOM'd and aborted modules deterministically
+                ready = sorted(set(ready) | {m for m in requeue_mods if m not in compiled})
+                oom_mod, oom_peak, oom_diag = oom_trigger
+                new_remaining = total - done_count
+                if new_remaining <= 0:
+                    break
+
+                # Advance to the next strictly distinct effective (jobs, threads) rung
+                next_idx: int | None = None
+                for cand in range(rung_idx + 1, len(ladder)):
+                    cj = max(1, min(ladder[cand][0], new_remaining))
+                    ct = max(1, ladder[cand][1])
+                    if (cj, ct) != (eff_j, eff_t):
+                        next_idx = cand
+                        break
+
+                if next_idx is None:
+                    code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
+                    log_fn(
+                        f"[FAIL] OOM  {oom_mod}  ({eff_j}j/{eff_t}t, final rung exhausted)  "
+                        f"peak={oom_peak / 1024:.2f}GiB"
+                    )
+                    error_code = code
+                    diagnostic = f"{oom_diag} (exhausted OOM backoff down to {eff_j}j {eff_t}t)"
+                    break
+
+                rung_idx = next_idx
+                backoff_steps += 1
+                next_eff_j = max(1, min(ladder[rung_idx][0], new_remaining))
+                next_eff_t = max(1, ladder[rung_idx][1])
+                next_mem = max(512, limits.memory_mb // next_eff_j)
+                log_fn(
+                    f"[OOM-BACKOFF] {oom_mod} hit OOM at {eff_j}j {eff_t}t (peak={oom_peak / 1024:.2f}GiB); "
+                    f"preserved {done_count}/{total} compiled modules, resuming with {next_eff_j}j {next_eff_t}t "
+                    f"(per-proc MemoryMax={next_mem}MiB)"
+                )
+
+        total_ms = int((time.monotonic() - t_start) * 1000)
+        return DagCompileResult(
+            ok=error_code is None,
+            compiled=compiled,
+            total_ms=total_ms,
+            peak_mem_mb=peak_mem_mb,
+            error_code=error_code,
+            diagnostic=diagnostic,
+            backoff_steps=backoff_steps,
+            final_profile=final_profile,
+        )

@@ -1,0 +1,1036 @@
+"""Goldbach CI v2 Worker Agent: outbound-only HTTP long-poll, heartbeat, log streaming & graceful drain."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import signal
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..shared.config import WorkerConfig
+from ..shared.hashing import compute_cache_key, md5_b64_file, sha256_bytes, sha256_file
+from ..shared.policy import extract_and_validate_tar_gz, is_grh_import, parse_imports_fast, relpath_from_module
+from ..shared.protocol import (
+    ActiveJobProgress,
+    ArtifactDescriptor,
+    ArtifactKind,
+    BaseSnapshotRef,
+    CacheGetRequest,
+    CacheGetResponse,
+    CacheKeyQuery,
+    CacheUploadedRequest,
+    JobKind,
+    JobLogAppendRequest,
+    JobMetrics,
+    JobPhase,
+    JobPhaseUpdateRequest,
+    JobResultRequest,
+    JobResultResponse,
+    ProofManifest,
+    UploadedItem,
+    Verdict,
+    WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse,
+    WorkerLeaseRequest,
+    WorkerLeaseResponse,
+)
+from .cache import SharedLocalCache
+from .compiler import DagCompiler
+from .leck_runner import LeckRunner, discover_base_olean_dirs, export_module_leck_bundle, install_leck_bundle
+from .sandbox import SandboxRunner
+from .sysinfo import sample_host_telemetry
+
+LOG = logging.getLogger("goldbach_ci.worker")
+
+
+class WorkerAgent:
+    def __init__(self, cfg: WorkerConfig, *, http_client: httpx.AsyncClient | None = None) -> None:
+        self.cfg = cfg
+        self.master_url = cfg.master_url.rstrip("/")
+        self.work_dir = Path(cfg.work_dir).resolve()
+        self.base_dir = Path(cfg.base_dir).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+        self.cache = SharedLocalCache(Path(cfg.cache_dir), max_gb=cfg.max_cache_gb)
+        self.sandbox = SandboxRunner(mode=cfg.sandbox, sandbox_user=cfg.sandbox_user)
+        self.compiler = DagCompiler(
+            sandbox=self.sandbox,
+            lean_bin=cfg.lean_bin,
+            max_parallel=cfg.max_parallel_modules,
+            oom_ladder=cfg.oom_backoff_ladder,
+        )
+        self.leck = LeckRunner(
+            sandbox=self.sandbox,
+            lean_bin=cfg.lean_bin,
+            leck_bin=cfg.leck_bin,
+            leck_worker_bin=cfg.leck_worker_bin,
+        )
+        self._external_client = http_client is not None
+        self._client = http_client or httpx.AsyncClient(
+            base_url=self.master_url,
+            headers={"Authorization": f"Bearer {cfg.worker_jwt}"},
+            timeout=httpx.Timeout(45.0, connect=10.0),
+        )
+        self._stop = asyncio.Event()
+        self._drain = False
+        self._current_job: ActiveJobProgress | None = None
+        self._current_cancel: asyncio.Event | None = None
+        self._current_log_file: Path | None = None
+        self._current_log_offset: int = 0
+        self._target_snapshot: BaseSnapshotRef | None = None
+        self._base_snapshot_id: str | None = self._read_local_snapshot_id()
+
+    def _read_local_snapshot_id(self) -> str | None:
+        marker = self.base_dir / "SNAPSHOT_ID"
+        return marker.read_text(encoding="ascii").strip() if marker.is_file() else None
+
+    def request_graceful_stop(self) -> None:
+        LOG.info("Graceful shutdown requested: will stop claiming new jobs and finish active job if any")
+        self._stop.set()
+
+    async def close(self) -> None:
+        if not self._external_client:
+            await self._client.aclose()
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.cfg.worker_jwt}"}
+
+    # ── main lifecycle ────────────────────────────────────────────────
+
+    async def run_forever(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self.request_graceful_stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        hb_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
+        try:
+            while not self._stop.is_set():
+                if self._drain:
+                    await self._sleep(2.0)
+                    continue
+                if self._target_snapshot and self._target_snapshot.snapshot_id != self._base_snapshot_id:
+                    await self._sync_base_snapshot(self._target_snapshot)
+                processed = await self.run_one_job(wait_s=self.cfg.lease_wait_s)
+                if not processed:
+                    await self._sleep(0.2)
+        finally:
+            self._stop.set()
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
+            await self.close()
+
+    async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
+        telem = sample_host_telemetry(self.work_dir)
+        req = WorkerHeartbeatRequest(
+            cpu_cores=telem.cpu_cores,
+            cpu_pct=telem.cpu_pct,
+            mem_used_mb=telem.mem_used_mb,
+            mem_total_mb=telem.mem_total_mb,
+            disk_free_gb=telem.disk_free_gb,
+            lean_version=self.cfg.expected_lean_version,
+            leck_version="0.3.6",
+            base_snapshot_id=self._base_snapshot_id,
+            active_jobs=[self._current_job] if self._current_job else [],
+        )
+        resp = await self._client.post(
+            "/api/worker/v1/heartbeat",
+            json=req.model_dump(mode="json"),
+            headers=self._auth_headers(),
+        )
+        if resp.status_code in (401, 403):
+            LOG.error("Worker JWT rejected by Master (HTTP %d): stopping worker", resp.status_code)
+            self._stop.set()
+            return None
+        resp.raise_for_status()
+        parsed = WorkerHeartbeatResponse.model_validate(resp.json())
+        self._drain = parsed.drain
+        self._target_snapshot = parsed.target_base_snapshot
+        if self._current_job and self._current_job.job_id in parsed.cancel_jobs:
+            LOG.warning("Master cancelled active job %s", self._current_job.job_id)
+            if self._current_cancel is not None:
+                self._current_cancel.set()
+        return parsed
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.send_heartbeat_once()
+            except Exception as exc:
+                LOG.warning("Heartbeat failed (will retry): %s", exc)
+            await self._sleep(self.cfg.heartbeat_interval_s)
+
+    async def run_one_job(self, *, wait_s: int = 20) -> bool:
+        """Long-poll for one job and execute it end-to-end. Returns True if a job ran."""
+        req = WorkerLeaseRequest(
+            base_snapshot_id=self._base_snapshot_id,
+            max_cpus=self.cfg.max_cpus,
+            max_memory_mb=self.cfg.max_memory_mb,
+        )
+        try:
+            resp = await self._client.post(
+                f"/api/worker/v1/jobs/lease?wait={max(0, min(wait_s, 30))}",
+                json=req.model_dump(mode="json"),
+                headers=self._auth_headers(),
+                timeout=max(35.0, wait_s + 15.0),
+            )
+        except Exception as exc:
+            LOG.warning("Lease request failed: %s", exc)
+            await self._sleep(2.0)
+            return False
+
+        if resp.status_code == 204:
+            return False
+        if resp.status_code in (401, 403):
+            LOG.error("Worker JWT rejected during lease (HTTP %d): stopping worker", resp.status_code)
+            self._stop.set()
+            return False
+        resp.raise_for_status()
+        lease = WorkerLeaseResponse.model_validate(resp.json())
+        await self._execute_leased_job(lease)
+        return True
+
+    async def _execute_leased_job(self, lease: WorkerLeaseResponse) -> None:
+        job_id = lease.job_id
+        cancel_event = asyncio.Event()
+        self._current_cancel = cancel_event
+        self._current_job = ActiveJobProgress(job_id=job_id, lease_token=lease.lease_token, stage="starting")
+
+        job_tmp = Path(tempfile.mkdtemp(prefix=f"job-{job_id[:20]}-", dir=self.work_dir))
+        try:
+            job_tmp.chmod(0o777)
+        except OSError:
+            pass
+        log_file = job_tmp / f"{job_id}.log"
+        log_file.write_text("", encoding="utf-8")
+        self._current_log_file = log_file
+        self._current_log_offset = 0
+
+        def log_line(msg: str) -> None:
+            line = f"{msg.rstrip()}\n"
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+
+        log_stop = asyncio.Event()
+        log_flusher = asyncio.create_task(self._log_flush_loop(job_id, lease.lease_token, log_file, log_stop))
+        t_all = time.monotonic()
+
+        try:
+            log_line(
+                f"=== Goldbach CI v4 Job {job_id} (kind={lease.kind.value}, tier={lease.tier}, module={lease.module}) ==="
+            )
+            if self.cfg.mock_executor:
+                result_req, local_artifact_paths = await self._run_mock_job(lease, job_tmp, log_line, cancel_event)
+            elif lease.kind == JobKind.CHECK_STATEMENT:
+                result_req, local_artifact_paths = await self._run_statement_job(lease, job_tmp, log_line, cancel_event)
+            elif lease.kind == JobKind.BUILD_BASE_SNAPSHOT:
+                result_req, local_artifact_paths = await self._run_base_snapshot_job(
+                    lease, job_tmp, log_line, cancel_event
+                )
+            else:
+                result_req, local_artifact_paths = await self._run_proof_job(lease, job_tmp, log_line, cancel_event)
+
+            result_req.metrics.total_ms = int((time.monotonic() - t_all) * 1000)
+            log_stop.set()
+            await log_flusher
+            await self._flush_log_once(job_id, lease.lease_token, log_file, eof=True)
+
+            # Submit verdict and get optional PUT grants for remote cache
+            res = await self._client.post(
+                f"/api/worker/v1/jobs/{job_id}/result",
+                json=result_req.model_dump(mode="json"),
+                headers=self._auth_headers(),
+            )
+            res.raise_for_status()
+            result_resp = JobResultResponse.model_validate(res.json())
+
+            if result_resp.upload_grants:
+                artifact_modules = {(a.cache_key, a.kind): a.module for a in result_req.new_artifacts}
+                await self._upload_cache_grants(
+                    job_id,
+                    lease.lease_token,
+                    result_resp.upload_grants,
+                    local_artifact_paths,
+                    artifact_modules,
+                )
+            self.cache.prune_lru()
+        except Exception as exc:
+            LOG.exception("Unhandled error in job %s", job_id)
+            log_line(f"[FATAL] {exc}")
+            log_stop.set()
+            await asyncio.gather(log_flusher, return_exceptions=True)
+            await self._flush_log_once(job_id, lease.lease_token, log_file, eof=True)
+            try:
+                err_req = JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="worker_exception",
+                    diagnostic=str(exc)[:4000],
+                    metrics=JobMetrics(total_ms=int((time.monotonic() - t_all) * 1000)),
+                )
+                await self._client.post(
+                    f"/api/worker/v1/jobs/{job_id}/result",
+                    json=err_req.model_dump(mode="json"),
+                    headers=self._auth_headers(),
+                )
+            except Exception:
+                pass
+        finally:
+            log_stop.set()
+            if not log_flusher.done():
+                log_flusher.cancel()
+                await asyncio.gather(log_flusher, return_exceptions=True)
+            self._current_job = None
+            self._current_cancel = None
+            self._current_log_file = None
+            shutil.rmtree(job_tmp, ignore_errors=True)
+
+    # ── concrete job executors ────────────────────────────────────────
+
+    async def _run_proof_job(
+        self,
+        lease: WorkerLeaseResponse,
+        job_tmp: Path,
+        log_line: Any,
+        cancel_event: asyncio.Event,
+    ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
+        metrics = JobMetrics(file_count=len(lease.submission_dag))
+        artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
+        limits = lease.resource_limits
+        job_deadline = time.monotonic() + limits.effective_job_timeout_s()
+
+        def stage_budget(stage_limit_s: int) -> float:
+            return max(0.0, min(float(stage_limit_s), job_deadline - time.monotonic()))
+
+        # 1. Download & unpack .tar.gz bundle + fetch remote cache/sources within cache_fetch_timeout_s
+        fetch_budget = stage_budget(limits.cache_fetch_timeout_s)
+        t_fetch = time.monotonic()
+        await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
+        assert lease.bundle_get_url is not None
+        try:
+            raw_archive = await asyncio.wait_for(self._download_bytes(lease.bundle_get_url), timeout=max(1.0, fetch_budget))
+        except TimeoutError:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            log_line(f"[FAIL] TIME bundle download exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cache_fetch_timeout",
+                    diagnostic=f"bundle download timed out (budget={limits.cache_fetch_timeout_s}s)",
+                    metrics=metrics,
+                ),
+                artifact_paths,
+            )
+
+        if lease.bundle_sha256 and sha256_bytes(raw_archive) != lease.bundle_sha256:
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="bundle_corrupted",
+                    diagnostic="downloaded bundle SHA-256 mismatch",
+                    metrics=metrics,
+                ),
+                artifact_paths,
+            )
+        files, viols = extract_and_validate_tar_gz(raw_archive)
+        if viols or not files:
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.REJECTED,
+                    error_code="bundle_unpack_error",
+                    diagnostic=viols[0].message if viols else "empty bundle",
+                    metrics=metrics,
+                ),
+                artifact_paths,
+            )
+
+        src_root = job_tmp / "src"
+        out_root = job_tmp / "out"
+        src_root.mkdir()
+        out_root.mkdir()
+        try:
+            src_root.chmod(0o777)
+            out_root.chmod(0o777)
+            (self.cache.root / "leck").mkdir(parents=True, exist_ok=True)
+            (self.cache.root / "leck").chmod(0o777)
+        except OSError:
+            pass
+        files_sha256: dict[str, str] = {}
+        for rel, content in files.items():
+            files_sha256[rel] = sha256_bytes(content)
+            sub_rel = rel.removeprefix("lean/")
+            dst = src_root / sub_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+
+        # 2. Compute external dependency cache keys & fetch from local/remote cache or cold source
+        await self._report_phase(lease, JobPhase.FETCHING_CACHE)
+        snap_id = self._base_snapshot_id or "none"
+        ext_keys = self._compute_dag_cache_keys(
+            lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
+        )
+
+        cached_ext_modules: set[str] = set()
+        remote_queries: list[CacheKeyQuery] = []
+        for mod, ckey in ext_keys.items():
+            hit = self.cache.get(ArtifactKind.OLEAN, ckey)
+            if hit is not None:
+                rel = relpath_from_module(mod).removeprefix("lean/")
+                self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
+                cached_ext_modules.add(mod)
+                metrics.cache_hits += 1
+                # Check side-by-side .leck.tar.gz next to .olean; install if present, else fetch from OSS
+                leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
+                if leck_hit is not None:
+                    install_leck_bundle(self.cache.root / "leck", leck_hit.read_bytes())
+                elif lease.remote_cache_enabled:
+                    remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
+            else:
+                remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
+
+        async def _fetch_remote_cache_and_sources() -> None:
+            if not remote_queries:
+                return
+            cg_resp = await self._client.post(
+                f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                json=CacheGetRequest(lease_token=lease.lease_token, items=remote_queries).model_dump(mode="json"),
+                headers=self._auth_headers(),
+            )
+            cg_resp.raise_for_status()
+            cg = CacheGetResponse.model_validate(cg_resp.json())
+
+            ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
+            for grant in cg.grants:
+                data = await self._download_bytes(grant.url)
+                if grant.sha256 and sha256_bytes(data) != grant.sha256:
+                    continue
+                if grant.kind == ArtifactKind.LECK_RECORD:
+                    if install_leck_bundle(self.cache.root / "leck", data):
+                        self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
+                    continue
+                stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
+                mod = ckey_to_mod.get(grant.cache_key)
+                if mod and grant.kind == ArtifactKind.OLEAN:
+                    rel = relpath_from_module(mod).removeprefix("lean/")
+                    self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
+                    cached_ext_modules.add(mod)
+                    metrics.cache_hits += 1
+
+            for src_grant in cg.missing_sources:
+                raw_src = await self._download_bytes(src_grant.url)
+                if sha256_bytes(raw_src) != src_grant.sha256:
+                    raise RuntimeError(f"source SHA-256 mismatch for {src_grant.module}")
+                sub_rel = src_grant.relpath.removeprefix("lean/")
+                dst = src_root / sub_rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(raw_src)
+                metrics.cache_misses += 1
+
+        remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
+        try:
+            await asyncio.wait_for(_fetch_remote_cache_and_sources(), timeout=remaining_fetch)
+        except TimeoutError:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cache_fetch_timeout",
+                    diagnostic=f"cache/source download timed out (budget={limits.cache_fetch_timeout_s}s)",
+                    metrics=metrics,
+                ),
+                artifact_paths,
+            )
+
+        metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+
+        # 3. Cold-compile missing official external dependencies (independent dep_compile_timeout_s!)
+        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        new_artifacts: list[ArtifactDescriptor] = []
+        if lease.external_dag and len(cached_ext_modules) < len(lease.external_dag):
+            missing_dep_count = len(lease.external_dag) - len(cached_ext_modules)
+            await self._report_phase(lease, JobPhase.COMPILING_DEPS, f"0/{missing_dep_count} official deps")
+            dep_budget = stage_budget(limits.dep_compile_timeout_s)
+            if dep_budget <= 0:
+                return (
+                    JobResultRequest(
+                        lease_token=lease.lease_token,
+                        verdict=Verdict.ERROR,
+                        error_code="job_timeout",
+                        diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling_deps",
+                        metrics=metrics,
+                    ),
+                    artifact_paths,
+                )
+            dep_res = await self.compiler.compile_dag(
+                dag=lease.external_dag,
+                src_root=src_root,
+                out_root=out_root,
+                base_olean_dirs=base_olean_dirs,
+                limits=limits,
+                log_fn=log_line,
+                progress_fn=lambda done, tot, mod: self._set_stage(
+                    JobPhase.COMPILING_DEPS.value, f"{done}/{tot} ({mod.rsplit('.', 1)[-1]})"
+                ),
+                cancel_event=cancel_event,
+                skip_modules=cached_ext_modules,
+                is_dependency_phase=True,
+                timeout_s=dep_budget,
+            )
+            metrics.dep_compile_ms = dep_res.total_ms
+            metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
+            for mod, cm in dep_res.compiled.items():
+                ckey = ext_keys[mod]
+                cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
+                new_artifacts.append(
+                    ArtifactDescriptor(
+                        cache_key=ckey,
+                        module=mod,
+                        kind=ArtifactKind.OLEAN,
+                        size_bytes=cm.olean_bytes,
+                        sha256=sha256_file(cached_p),
+                        md5_b64=md5_b64_file(cached_p),
+                        is_dep_rebuild=True,
+                    )
+                )
+                metrics.dep_rebuilt_count += 1
+            if not dep_res.ok:
+                return (
+                    JobResultRequest(
+                        lease_token=lease.lease_token,
+                        verdict=Verdict.ERROR,
+                        error_code=dep_res.error_code or "dep_compile_failed",
+                        diagnostic=dep_res.diagnostic,
+                        metrics=metrics,
+                        new_artifacts=new_artifacts,
+                    ),
+                    artifact_paths,
+                )
+
+        # 4. Compile submission DAG modules in parallel (independent compile_timeout_s!)
+        await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
+        compile_budget = stage_budget(limits.compile_timeout_s)
+        if compile_budget <= 0:
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="job_timeout",
+                    diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
+        sub_res = await self.compiler.compile_dag(
+            dag=lease.submission_dag,
+            src_root=src_root,
+            out_root=out_root,
+            base_olean_dirs=base_olean_dirs,
+            limits=limits,
+            log_fn=log_line,
+            progress_fn=lambda done, tot, mod: self._set_stage(
+                JobPhase.COMPILING.value, f"{done}/{tot} ({mod.rsplit('.', 1)[-1]})"
+            ),
+            cancel_event=cancel_event,
+            timeout_s=compile_budget,
+        )
+        metrics.compile_ms = sub_res.total_ms
+        metrics.peak_mem_mb = max(metrics.peak_mem_mb, sub_res.peak_mem_mb)
+        metrics.olean_total_mb = round(sum(c.olean_bytes for c in sub_res.compiled.values()) / (1024 * 1024), 2)
+        if not sub_res.ok:
+            verdict = Verdict.ERROR if sub_res.error_code == "cancelled" else Verdict.REJECTED
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=verdict,
+                    error_code=sub_res.error_code,
+                    diagnostic=sub_res.diagnostic,
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,  # Only rebuilt official deps; rejected submission discarded
+                ),
+                artifact_paths,
+            )
+
+        # Milestone report: Lean compilation succeeded -> notify Master immediately before Leck replay!
+        log_line(
+            f"[PHASE] COMPILED {len(sub_res.compiled)}/{len(lease.submission_dag)} modules "
+            f"in {sub_res.total_ms / 1000:.2f}s (peak={metrics.peak_mem_mb / 1024:.2f}GiB); entering Leck kernel replay"
+        )
+        await self._report_phase(
+            lease,
+            JobPhase.COMPILED,
+            f"compiled {len(sub_res.compiled)}/{len(lease.submission_dag)} modules in {sub_res.total_ms / 1000:.2f}s",
+            metrics=metrics,
+        )
+
+        # 5. Final kernel judgment via `leck match` CLI (independent replay_timeout_s!)
+        await self._report_phase(lease, JobPhase.REPLAYING, "leck kernel replay")
+        replay_budget = stage_budget(limits.replay_timeout_s)
+        if replay_budget <= 0:
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="job_timeout",
+                    diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before replaying",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
+        entry_rel = (lease.entry_file or relpath_from_module(lease.module)).removeprefix("lean/")
+        all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
+        uses_grh = lease.tier == "grh" or any(
+            is_grh_import(imp)
+            for p in src_root.rglob("*.lean")
+            for imp in parse_imports_fast(p.read_text(encoding="utf-8", errors="replace"))
+        )
+        leck_out = await self.leck.verify_submission(
+            kind=lease.kind.value,
+            module=lease.module,
+            entry_file=src_root / entry_rel,
+            statement_text=lease.frozen_statement,
+            work_dir=job_tmp,
+            out_root=out_root,
+            base_dir=self.base_dir,
+            leck_store_dir=self.cache.root / "leck",
+            files_sha256=files_sha256,
+            limits=limits,
+            log_fn=log_line,
+            compiled_modules=all_compiled_modules,
+            uses_grh=uses_grh,
+            cancel_event=cancel_event,
+            timeout_s=replay_budget,
+        )
+        metrics.leck_replay_ms = leck_out.replay_ms
+        metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
+
+        # 6. On ACCEPTED: publish ALL segmented submission .oleans + paired .leck.tar.gz into host shared cache & OSS
+        if leck_out.verdict == Verdict.ACCEPTED:
+            sub_src_hashes = {
+                mod: files_sha256[relpath_from_module(mod)]
+                for mod in lease.submission_dag
+                if relpath_from_module(mod) in files_sha256
+            }
+            all_dag = {**lease.external_dag, **lease.submission_dag}
+            all_hashes = {**lease.external_sources_sha256, **sub_src_hashes}
+            all_keys = self._compute_dag_cache_keys(all_dag, all_hashes, snap_id, self.cfg.expected_lean_version)
+            leck_store = self.cache.root / "leck"
+            for mod, cm in sub_res.compiled.items():
+                ckey = all_keys[mod]
+                cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
+                new_artifacts.append(
+                    ArtifactDescriptor(
+                        cache_key=ckey,
+                        module=mod,
+                        kind=ArtifactKind.OLEAN,
+                        size_bytes=cm.olean_bytes,
+                        sha256=sha256_file(cached_p),
+                        md5_b64=md5_b64_file(cached_p),
+                        is_dep_rebuild=False,
+                    )
+                )
+            # Export portable Leck record+object bundles for all verified modules (both external deps & submission)
+            for mod, ckey in all_keys.items():
+                leck_bundle = export_module_leck_bundle(leck_store, mod)
+                if leck_bundle is None:
+                    continue
+                leck_p = self.cache.put_bytes(ArtifactKind.LECK_RECORD, ckey, leck_bundle)
+                artifact_paths[(ckey, ArtifactKind.LECK_RECORD)] = leck_p
+                new_artifacts.append(
+                    ArtifactDescriptor(
+                        cache_key=ckey,
+                        module=mod,
+                        kind=ArtifactKind.LECK_RECORD,
+                        size_bytes=len(leck_bundle),
+                        sha256=sha256_file(leck_p),
+                        md5_b64=md5_b64_file(leck_p),
+                        is_dep_rebuild=(mod in lease.external_dag),
+                    )
+                )
+
+        return (
+            JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=leck_out.verdict,
+                error_code=leck_out.error_code,
+                diagnostic=leck_out.diagnostic,
+                manifest=leck_out.manifest,
+                metrics=metrics,
+                new_artifacts=new_artifacts,
+            ),
+            artifact_paths,
+        )
+
+    async def _run_statement_job(
+        self,
+        lease: WorkerLeaseResponse,
+        job_tmp: Path,
+        log_line: Any,
+        cancel_event: asyncio.Event,
+    ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
+        await self._report_phase(lease, JobPhase.CHECKING_STATEMENT)
+        out = await self.leck.check_statement(
+            statement_text=lease.frozen_statement,
+            statement_imports=lease.statement_imports,
+            work_dir=job_tmp,
+            base_dir=self.base_dir,
+            limits=lease.resource_limits,
+            log_fn=log_line,
+            cancel_event=cancel_event,
+        )
+        return (
+            JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=out.verdict,
+                error_code=out.error_code,
+                diagnostic=out.diagnostic,
+                metrics=JobMetrics(leck_replay_ms=out.replay_ms, peak_mem_mb=out.peak_mem_mb),
+            ),
+            {},
+        )
+
+    async def _run_base_snapshot_job(
+        self,
+        lease: WorkerLeaseResponse,
+        job_tmp: Path,
+        log_line: Any,
+        cancel_event: asyncio.Event,
+    ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
+        await self._report_phase(lease, JobPhase.BUILDING_BASE)
+        log_line(f"[BASE] build_base_snapshot requested for main_sha={lease.target_main_sha}")
+        return (
+            JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="base_builder_not_configured",
+                diagnostic="Configure local Lake project path to run `leck imports publish` for base snapshots",
+            ),
+            {},
+        )
+
+    async def _run_mock_job(
+        self,
+        lease: WorkerLeaseResponse,
+        job_tmp: Path,
+        log_line: Any,
+        cancel_event: asyncio.Event,
+    ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
+        """Deterministic lightweight executor for end-to-end tests without Lean/Mathlib installed."""
+        metrics = JobMetrics(file_count=len(lease.submission_dag))
+        artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
+        new_artifacts: list[ArtifactDescriptor] = []
+        files_sha256: dict[str, str] = {}
+        entry_sha = ""
+
+        if lease.bundle_get_url:
+            await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
+            raw_archive = await self._download_bytes(lease.bundle_get_url)
+            files, _ = extract_and_validate_tar_gz(raw_archive)
+            for rel, content in files.items():
+                files_sha256[rel] = sha256_bytes(content)
+            entry_rel = lease.entry_file or relpath_from_module(lease.module)
+            entry_sha = files_sha256.get(entry_rel, "")
+
+        # Exercise /cache-get even in mock mode when external_dag is non-empty
+        snap_id = self._base_snapshot_id or "mock-snap"
+        if lease.external_dag:
+            await self._report_phase(lease, JobPhase.FETCHING_CACHE)
+            ext_keys = self._compute_dag_cache_keys(
+                lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
+            )
+            queries = [
+                CacheKeyQuery(module=m, cache_key=ck, kind=ArtifactKind.OLEAN)
+                for m, ck in ext_keys.items()
+                if self.cache.get(ArtifactKind.OLEAN, ck) is None
+            ]
+            if queries:
+                cg_resp = await self._client.post(
+                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                    json=CacheGetRequest(lease_token=lease.lease_token, items=queries).model_dump(mode="json"),
+                    headers=self._auth_headers(),
+                )
+                cg_resp.raise_for_status()
+                cg = CacheGetResponse.model_validate(cg_resp.json())
+                for g in cg.grants:
+                    data = await self._download_bytes(g.url)
+                    self.cache.put_bytes(g.kind, g.cache_key, data)
+                    metrics.cache_hits += 1
+                if cg.missing_sources:
+                    await self._report_phase(lease, JobPhase.COMPILING_DEPS, f"0/{len(cg.missing_sources)} official deps")
+                for sg in cg.missing_sources:
+                    src = await self._download_bytes(sg.url)
+                    log_line(f"[DEP] Cold-built {sg.module} ({len(src)} B)")
+                    ck = ext_keys[sg.module]
+                    fake_olean = self.cache.put_bytes(ArtifactKind.OLEAN, ck, b"MOCK_OLEAN:" + src)
+                    artifact_paths[(ck, ArtifactKind.OLEAN)] = fake_olean
+                    new_artifacts.append(
+                        ArtifactDescriptor(
+                            cache_key=ck,
+                            module=sg.module,
+                            kind=ArtifactKind.OLEAN,
+                            size_bytes=fake_olean.stat().st_size,
+                            sha256=sha256_file(fake_olean),
+                            md5_b64=md5_b64_file(fake_olean),
+                            is_dep_rebuild=True,
+                        )
+                    )
+                    metrics.cache_misses += 1
+                    metrics.dep_rebuilt_count += 1
+                    metrics.dep_compile_ms += 10
+
+        if lease.submission_dag:
+            await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
+        for idx, mod in enumerate(lease.submission_dag, start=1):
+            if cancel_event.is_set():
+                return (
+                    JobResultRequest(
+                        lease_token=lease.lease_token,
+                        verdict=Verdict.ERROR,
+                        error_code="cancelled",
+                        diagnostic="cancelled during mock compile",
+                        metrics=metrics,
+                    ),
+                    artifact_paths,
+                )
+            self._set_stage(JobPhase.COMPILING.value, f"{idx}/{len(lease.submission_dag)}")
+            log_line(f"[{idx}/{len(lease.submission_dag)}] OK   {mod}  wall=0.01s  peak=0.10GiB  olean=0.01MiB")
+            metrics.compile_ms += 10
+            ck = compute_cache_key(
+                base_snapshot_id=snap_id,
+                lean_version_id=self.cfg.expected_lean_version,
+                module=mod,
+                source_sha256=files_sha256.get(relpath_from_module(mod), "0" * 64),
+                direct_import_keys=[],
+            )
+            fake_olean = self.cache.put_bytes(ArtifactKind.OLEAN, ck, f"MOCK_OLEAN:{mod}".encode())
+            artifact_paths[(ck, ArtifactKind.OLEAN)] = fake_olean
+            new_artifacts.append(
+                ArtifactDescriptor(
+                    cache_key=ck,
+                    module=mod,
+                    kind=ArtifactKind.OLEAN,
+                    size_bytes=fake_olean.stat().st_size,
+                    sha256=sha256_file(fake_olean),
+                    md5_b64=md5_b64_file(fake_olean),
+                )
+            )
+
+        if lease.kind != JobKind.CHECK_STATEMENT:
+            await self._report_phase(
+                lease,
+                JobPhase.COMPILED,
+                f"compiled {len(lease.submission_dag)}/{len(lease.submission_dag)} modules",
+                metrics=metrics,
+            )
+            await self._report_phase(lease, JobPhase.REPLAYING, "leck kernel replay (mock)")
+
+        manifest = (
+            ProofManifest(
+                module=lease.module,
+                theorem=lease.module,
+                axioms=["propext", "Classical.choice", "Quot.sound"],
+                rests_on=[],
+                defs=[],
+                entry_sha256=entry_sha or ("0" * 64),
+                files_sha256=files_sha256,
+            )
+            if lease.kind != JobKind.CHECK_STATEMENT
+            else None
+        )
+        log_line(f"[LECK] ACCEPTED {lease.module} (mock)")
+        return (
+            JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ACCEPTED,
+                manifest=manifest,
+                metrics=metrics,
+                new_artifacts=new_artifacts,
+            ),
+            artifact_paths,
+        )
+
+    # ── helpers ───────────────────────────────────────────────────────
+
+    def _set_stage(self, stage: str, progress: str = "") -> None:
+        if self._current_job is not None:
+            self._current_job.stage = stage
+            self._current_job.progress = progress
+
+    async def _report_phase(
+        self,
+        lease: WorkerLeaseResponse,
+        phase: JobPhase,
+        detail: str = "",
+        *,
+        metrics: JobMetrics | None = None,
+    ) -> None:
+        """Update local heartbeat state and immediately push phase transition to Master."""
+        self._set_stage(phase.value, detail)
+        req = JobPhaseUpdateRequest(
+            lease_token=lease.lease_token,
+            phase=phase,
+            detail=detail,
+            cache_fetch_ms=metrics.cache_fetch_ms if metrics else None,
+            dep_compile_ms=metrics.dep_compile_ms if metrics else None,
+            compile_ms=metrics.compile_ms if metrics else None,
+            peak_mem_mb=metrics.peak_mem_mb if metrics else None,
+        )
+        try:
+            resp = await self._client.post(
+                f"/api/worker/v1/jobs/{lease.job_id}/phase",
+                json=req.model_dump(mode="json"),
+                headers=self._auth_headers(),
+            )
+            if resp.status_code == 403 and self._current_cancel is not None:
+                LOG.warning("Master rejected phase update (stale/cancelled lease) for %s", lease.job_id)
+                self._current_cancel.set()
+        except Exception as exc:
+            LOG.warning("Phase update (%s -> %s) failed: %s", lease.job_id, phase.value, exc)
+
+    async def _download_bytes(self, url: str) -> bytes:
+        if url.startswith(self.master_url):
+            rel = url[len(self.master_url) :]
+            resp = await self._client.get(rel)
+        else:
+            async with httpx.AsyncClient(timeout=120.0) as ext:
+                resp = await ext.get(url)
+        resp.raise_for_status()
+        return resp.content
+
+    async def _upload_cache_grants(
+        self,
+        job_id: str,
+        lease_token: str,
+        grants: list[Any],
+        artifact_paths: dict[tuple[str, ArtifactKind], Path],
+        artifact_modules: dict[tuple[str, ArtifactKind], str] | None = None,
+    ) -> None:
+        uploaded: list[UploadedItem] = []
+        mod_map = artifact_modules or {}
+        for g in grants:
+            path = artifact_paths.get((g.cache_key, g.kind))
+            if path is None or not path.is_file():
+                continue
+            data = path.read_bytes()
+            if g.url.startswith(self.master_url):
+                rel = g.url[len(self.master_url) :]
+                resp = await self._client.put(rel, content=data, headers=g.headers)
+            else:
+                async with httpx.AsyncClient(timeout=300.0) as ext:
+                    resp = await ext.put(g.url, content=data, headers=g.headers)
+            if resp.status_code in (200, 201):
+                uploaded.append(
+                    UploadedItem(
+                        cache_key=g.cache_key,
+                        kind=g.kind,
+                        module=mod_map.get((g.cache_key, g.kind), ""),
+                        size_bytes=len(data),
+                        sha256=sha256_bytes(data),
+                    )
+                )
+        if uploaded:
+            await self._client.post(
+                f"/api/worker/v1/jobs/{job_id}/cache-uploaded",
+                json=CacheUploadedRequest(lease_token=lease_token, uploaded=uploaded).model_dump(mode="json"),
+                headers=self._auth_headers(),
+            )
+
+    async def _log_flush_loop(self, job_id: str, lease_token: str, log_file: Path, stop_ev: asyncio.Event) -> None:
+        while not stop_ev.is_set():
+            try:
+                await self._flush_log_once(job_id, lease_token, log_file, eof=False)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=self.cfg.log_flush_interval_s)
+            except TimeoutError:
+                pass
+
+    async def _flush_log_once(self, job_id: str, lease_token: str, log_file: Path, *, eof: bool) -> None:
+        if not log_file.is_file():
+            return
+        size = log_file.stat().st_size
+        if size <= self._current_log_offset and not eof:
+            return
+        with log_file.open("rb") as fh:
+            fh.seek(self._current_log_offset)
+            chunk_b = fh.read(200_000)
+        if not chunk_b and not eof:
+            return
+        req = JobLogAppendRequest(
+            lease_token=lease_token,
+            offset=self._current_log_offset,
+            chunk=chunk_b.decode("utf-8", errors="replace"),
+            eof=eof,
+        )
+        resp = await self._client.post(
+            f"/api/worker/v1/jobs/{job_id}/logs",
+            json=req.model_dump(mode="json"),
+            headers=self._auth_headers(),
+        )
+        if resp.status_code == 200:
+            self._current_log_offset = int(resp.json()["accepted_offset"])
+
+    async def _sync_base_snapshot(self, ref: BaseSnapshotRef) -> None:
+        if not ref.get_url:
+            return
+        LOG.info("Syncing new target base snapshot %s", ref.snapshot_id[:16])
+        try:
+            raw = await self._download_bytes(ref.get_url)
+            if sha256_bytes(raw) != ref.sha256:
+                LOG.error("Base snapshot SHA-256 mismatch for %s", ref.snapshot_id)
+                return
+            (self.base_dir / "SNAPSHOT_ID").write_text(ref.snapshot_id + "\n", encoding="ascii")
+            self._base_snapshot_id = ref.snapshot_id
+        except Exception as exc:
+            LOG.warning("Base snapshot sync failed: %s", exc)
+
+    @staticmethod
+    def _compute_dag_cache_keys(
+        dag: dict[str, list[str]],
+        src_hashes: dict[str, str],
+        base_snapshot_id: str,
+        lean_version: str,
+    ) -> dict[str, str]:
+        keys: dict[str, str] = {}
+
+        def resolve(mod: str) -> str:
+            if mod in keys:
+                return keys[mod]
+            dep_keys = [resolve(d) for d in dag.get(mod, []) if d in dag]
+            ck = compute_cache_key(
+                base_snapshot_id=base_snapshot_id,
+                lean_version_id=lean_version,
+                module=mod,
+                source_sha256=src_hashes.get(mod, "0" * 64),
+                direct_import_keys=dep_keys,
+            )
+            keys[mod] = ck
+            return ck
+
+        for m in sorted(dag):
+            resolve(m)
+        return keys
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except TimeoutError:
+            pass

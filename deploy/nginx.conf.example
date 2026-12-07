@@ -1,0 +1,23 @@
+# Goldbach CI v4 Master Nginx HTTPS 反代参考配置
+server {
+    listen 443 ssl http2;
+    server_name ci.goldbach.tech;
+
+    # ssl_certificate ...;
+    # ssl_certificate_key ...;
+
+    # 放行 10 MiB .tar.gz 提交及大对象传输（对齐 max_artifact_upload_mb = 1024）
+    client_max_body_size 1024M;
+    proxy_request_buffering off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # 长轮询 lease?wait=20 需要足够读取超时
+        proxy_read_timeout 65s;
+    }
+}

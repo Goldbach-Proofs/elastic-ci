@@ -1,5 +1,20 @@
+# Python / uv
+.venv/
 __pycache__/
-*.pyc
-.env
-*.pem
-*.key
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime & secrets
+.local/
+*.env
+!*.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Frontend node_modules (static bundle in src/goldbach_ci/master/static IS tracked)
+ui/node_modules/
+ui/.vite/

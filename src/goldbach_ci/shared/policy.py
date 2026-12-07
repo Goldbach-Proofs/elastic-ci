@@ -1,0 +1,543 @@
+"""Policy v4 static guardrail: archive safety, 128 KiB limit, forbidden tokens, and DAG closure."""
+
+from __future__ import annotations
+
+import io
+import re
+import tarfile
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+LEAN_TOOLCHAIN_LOCKED = "4.36.0"
+
+MAX_SINGLE_FILE_BYTES = 128 * 1024  # 128 KiB hard ceiling per .lean file
+MAX_BUNDLE_FILES = 64  # <= 64 .lean files per submission
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB total source
+MAX_BUNDLE_ARCHIVE_BYTES = 10 * 1024 * 1024  # 10 MiB compressed .tar.gz cap
+MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
+MAX_EXTERNAL_CLOSURE = 32  # <= 32 transitive external Conjectures.* modules
+
+SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
+ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures/([A-Z][A-Za-z0-9]*)/([A-Z][A-Za-z0-9]*)\.lean$")
+IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z0-9_.]+)$")
+ANY_IMPORT_WORD_RE = re.compile(r"\bimport\b")
+LEADING_ADD_RE = re.compile(r"^\s*add_\w+", re.MULTILINE)
+TIGHT_PERCENT_RE = re.compile(r"[A-Za-z0-9_]%|%[A-Za-z0-9_]")
+HASH_CMD_RE = re.compile(r"(?m)^\s*#[A-Za-z_]")
+SET_OPTION_LINE_RE = re.compile(r"^\s*set_option\b.*$", re.MULTILINE)
+ALLOWED_SET_OPTION_RE = re.compile(
+    r"^\s*set_option\s+(?:maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats)\s+\d+\s+in\s*$"
+)
+ATTRIBUTE_TOKEN_RE = re.compile(r"@\[([^\]]*)\]")
+
+FORBIDDEN_WORDS_RE = re.compile(
+    r"(?<!\.)\b(?:"
+    r"sorry|admit|axiom|opaque|unsafe|partial|implemented_by|extern"
+    r"|native_decide|bv_decide|ofReduce|reduceNat|reduceBool"
+    r"|macro|macro_rules|elab|syntax|declare_syntax_cat|notation|infix|infixl|infixr|prefix|postfix"
+    r"|attribute|initialize|run_cmd|run_meta"
+    r"|Lean|IO|Meta|Elab|Lake|System|FS|Process|EIO"
+    r")\b"
+)
+
+ALLOWED_BASE_IMPORT_PREFIXES = (
+    "Init",
+    "Std",
+    "Batteries",
+    "Mathlib",
+    "ResearchSupport",
+    "Main",
+    "Statements",
+    "Lib",
+    "New",
+)
+
+GRH_IMPORT_PREFIXES = ("Main", "Statements", "Lib", "New")
+
+
+def is_grh_import(mod: str) -> bool:
+    """Return True if `mod` belongs to the 803-module GRH foundation (Main/Statements/Lib.*/New.*)."""
+    head = mod.split(".", 1)[0]
+    return head in GRH_IMPORT_PREFIXES
+
+STATEMENT_FORBIDDEN_RE = re.compile(
+    r"(?:/\-|\-/|--|#[A-Za-z_][A-Za-z0-9_]*"
+    r"|(?<!\.)\b(?:sorry|admit|axiom|opaque|unsafe|partial|implemented_by|extern"
+    r"|elab|macro|macro_rules|syntax|command|initialize|set_option|open|import"
+    r"|namespace|section|end|theorem|lemma|def|example|structure|inductive"
+    r"|class|instance|variable|universe|attribute|noncomputable|mutual|export"
+    r"|private|protected|scoped|local|deriving|run_cmd|run_meta)\b)"
+)
+
+BIDI_OR_INVISIBLE = frozenset(
+    {
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    }
+)
+
+
+@dataclass(frozen=True)
+class GuardViolation:
+    file: str
+    code: str
+    message: str
+    line: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"file": self.file, "code": self.code, "message": self.message}
+        if self.line is not None:
+            out["line"] = self.line
+        return out
+
+
+@dataclass
+class GuardResult:
+    ok: bool
+    violations: list[GuardViolation]
+    entry_file: str = ""
+    entry_module: str = ""
+    files: dict[str, bytes] | None = None
+    submission_dag: dict[str, list[str]] | None = None
+    external_dag: dict[str, list[str]] | None = None
+    uses_grh: bool = False
+
+
+def module_from_relpath(relpath: str) -> str:
+    """Convert 'lean/Conjectures/Cuts/TaskX/M01.lean' -> 'Conjectures.Cuts.TaskX.M01'."""
+    stripped = relpath.removeprefix("lean/").removesuffix(".lean")
+    return stripped.replace("/", ".")
+
+
+def relpath_from_module(module: str) -> str:
+    return "lean/" + module.replace(".", "/") + ".lean"
+
+
+def is_base_import(mod: str) -> bool:
+    root = mod.split(".", 1)[0]
+    return root in ALLOWED_BASE_IMPORT_PREFIXES
+
+
+def validate_statement_text(statement: str) -> list[GuardViolation]:
+    violations: list[GuardViolation] = []
+    if not statement or not statement.strip():
+        violations.append(GuardViolation("<statement>", "empty_statement", "frozen_statement is empty"))
+        return violations
+    if len(statement.encode("utf-8")) > 8192:
+        violations.append(GuardViolation("<statement>", "statement_too_large", "frozen_statement exceeds 8192 bytes"))
+    if any(ch in BIDI_OR_INVISIBLE for ch in statement):
+        violations.append(GuardViolation("<statement>", "invisible_char", "bidi or invisible character detected"))
+    m = STATEMENT_FORBIDDEN_RE.search(statement)
+    if m:
+        violations.append(
+            GuardViolation("<statement>", "forbidden_statement_token", f"forbidden token in statement: {m.group(0)!r}")
+        )
+    return violations
+
+
+def extract_and_validate_tar_gz(raw_archive: bytes) -> tuple[dict[str, bytes], list[GuardViolation]]:
+    """Safely unpack a pure-.lean .tar.gz in memory with strict anti-bomb and path checks."""
+    violations: list[GuardViolation] = []
+    if len(raw_archive) > MAX_BUNDLE_ARCHIVE_BYTES:
+        return {}, [
+            GuardViolation("<archive>", "archive_too_large", f"archive exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
+        ]
+
+    files: dict[str, bytes] = {}
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_archive), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                raw_name = member.name.replace("\\", "/")
+                if raw_name.startswith("./"):
+                    raw_name = raw_name[2:]
+                raw_name = raw_name.rstrip("/")
+                if not raw_name or raw_name == ".":
+                    continue
+                if member.isdir():
+                    continue
+                if not member.isfile() or member.issym() or member.islnk():
+                    violations.append(
+                        GuardViolation(raw_name, "disallowed_entry_type", "only regular .lean files are allowed")
+                    )
+                    continue
+                p = PurePosixPath(raw_name)
+                if raw_name.startswith("/") or any(part in ("", ".", "..") for part in p.parts):
+                    violations.append(GuardViolation(raw_name, "unsafe_path", "absolute or traversal path rejected"))
+                    continue
+                if any(part.startswith(".") for part in p.parts):
+                    violations.append(
+                        GuardViolation(raw_name, "hidden_file", "hidden files or directories are forbidden")
+                    )
+                    continue
+                if not raw_name.endswith(".lean"):
+                    violations.append(GuardViolation(raw_name, "non_lean_file", "only .lean files may be included"))
+                    continue
+                if member.size > MAX_SINGLE_FILE_BYTES:
+                    violations.append(
+                        GuardViolation(
+                            raw_name,
+                            "file_too_large",
+                            f"file size {member.size} exceeds {MAX_SINGLE_FILE_BYTES} bytes (128 KiB)",
+                        )
+                    )
+                    continue
+                total_bytes += member.size
+                if total_bytes > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                    violations.append(
+                        GuardViolation(
+                            raw_name,
+                            "bundle_too_large",
+                            f"uncompressed source exceeds {MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes (8 MiB)",
+                        )
+                    )
+                    break
+                if raw_name in files:
+                    violations.append(GuardViolation(raw_name, "duplicate_entry", "duplicate file path in archive"))
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    violations.append(GuardViolation(raw_name, "unreadable_entry", "failed to read archive entry"))
+                    continue
+                blob = fobj.read(MAX_SINGLE_FILE_BYTES + 1)
+                if len(blob) > MAX_SINGLE_FILE_BYTES:
+                    violations.append(GuardViolation(raw_name, "file_too_large", "file stream exceeded 128 KiB"))
+                    continue
+                files[raw_name] = blob
+                if len(files) > MAX_BUNDLE_FILES:
+                    violations.append(
+                        GuardViolation("<archive>", "too_many_files", f"file count exceeds {MAX_BUNDLE_FILES}")
+                    )
+                    break
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        return {}, [GuardViolation("<archive>", "invalid_targz", f"failed to read .tar.gz: {exc}")]
+
+    if not files and not violations:
+        violations.append(GuardViolation("<archive>", "empty_archive", "archive contains no .lean files"))
+    return files, violations
+
+
+def scan_lean_file(relpath: str, blob: bytes) -> tuple[list[str], list[GuardViolation]]:
+    """Scan one .lean file for encoding, formatting, forbidden tokens, and top-level imports."""
+    violations: list[GuardViolation] = []
+    if b"\x00" in blob:
+        return [], [GuardViolation(relpath, "nul_byte", "NUL byte found in source")]
+    if blob.startswith(b"\xef\xbb\xbf"):
+        violations.append(GuardViolation(relpath, "utf8_bom", "UTF-8 BOM is forbidden"))
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [], [GuardViolation(relpath, "invalid_utf8", f"not valid UTF-8: {exc}")]
+
+    if "\r" in text:
+        violations.append(GuardViolation(relpath, "crlf_line_ending", "CRLF (\\r) is forbidden; use LF only"))
+    if any(ch in BIDI_OR_INVISIBLE for ch in text):
+        violations.append(GuardViolation(relpath, "invisible_char", "bidi or invisible character detected"))
+    if '"' in text:
+        violations.append(GuardViolation(relpath, "double_quote", "double quote '\"' is forbidden"))
+    if "«" in text or "»" in text:
+        violations.append(GuardViolation(relpath, "guillemet", "guillemet quotes «» are forbidden"))
+
+    # Parse imports strictly from top of file (allowing leading blank lines only).
+    lines = text.split("\n")
+    imports: list[str] = []
+    seen_imports: set[str] = set()
+    body_start_idx = 0
+    for idx, line in enumerate(lines):
+        if line == "":
+            continue
+        m = IMPORT_LINE_RE.match(line)
+        if m:
+            mod = m.group(1)
+            if mod not in seen_imports:
+                seen_imports.add(mod)
+                imports.append(mod)
+            body_start_idx = idx + 1
+            continue
+        body_start_idx = idx
+        break
+
+    body_text = "\n".join(lines[body_start_idx:])
+    m_imp = ANY_IMPORT_WORD_RE.search(body_text)
+    if m_imp:
+        line_no = body_start_idx + body_text[: m_imp.start()].count("\n") + 1
+        violations.append(
+            GuardViolation(relpath, "body_import", "'import' word is forbidden outside top import header", line=line_no)
+        )
+
+    m_forb = FORBIDDEN_WORDS_RE.search(body_text)
+    if m_forb:
+        line_no = body_start_idx + body_text[: m_forb.start()].count("\n") + 1
+        violations.append(
+            GuardViolation(
+                relpath, "forbidden_token", f"forbidden identifier/keyword: {m_forb.group(0)!r}", line=line_no
+            )
+        )
+
+    m_pct = TIGHT_PERCENT_RE.search(body_text)
+    if m_pct:
+        line_no = body_start_idx + body_text[: m_pct.start()].count("\n") + 1
+        violations.append(
+            GuardViolation(relpath, "tight_percent", "operator '%' must be surrounded by spaces", line=line_no)
+        )
+
+    m_hash = HASH_CMD_RE.search(body_text)
+    if m_hash:
+        line_no = body_start_idx + body_text[: m_hash.start()].count("\n") + 1
+        violations.append(GuardViolation(relpath, "hash_command", "# commands are forbidden", line=line_no))
+
+    m_add = LEADING_ADD_RE.search(body_text)
+    if m_add:
+        line_no = body_start_idx + body_text[: m_add.start()].count("\n") + 1
+        violations.append(
+            GuardViolation(relpath, "leading_add_ident", "line-leading 'add_*' identifier is forbidden", line=line_no)
+        )
+
+    for m_opt in SET_OPTION_LINE_RE.finditer(body_text):
+        line_str = m_opt.group(0)
+        if not ALLOWED_SET_OPTION_RE.match(line_str):
+            line_no = body_start_idx + body_text[: m_opt.start()].count("\n") + 1
+            violations.append(
+                GuardViolation(
+                    relpath, "disallowed_set_option", f"disallowed set_option: {line_str.strip()!r}", line=line_no
+                )
+            )
+
+    for m_attr in ATTRIBUTE_TOKEN_RE.finditer(body_text):
+        inner = m_attr.group(1).strip()
+        if inner not in ("simp", "local simp"):
+            line_no = body_start_idx + body_text[: m_attr.start()].count("\n") + 1
+            violations.append(
+                GuardViolation(
+                    relpath,
+                    "disallowed_attribute",
+                    f"only @[simp] / @[local simp] allowed, got @[{inner}]",
+                    line=line_no,
+                )
+            )
+
+    return imports, violations
+
+
+def parse_imports_fast(text: str) -> list[str]:
+    """Extract top-level import module names from an already-trusted main-branch .lean file."""
+    imports: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = IMPORT_LINE_RE.match(s)
+        if m:
+            imports.append(m.group(1))
+        elif s.startswith("import "):
+            parts = s.split()
+            if len(parts) >= 2:
+                imports.append(parts[1])
+        else:
+            break
+    return imports
+
+
+def validate_bundle(
+    raw_archive: bytes,
+    *,
+    expected_module: str,
+    expected_entry_file: str | None,
+    main_community_graph: dict[str, list[str]],
+) -> GuardResult:
+    """Run complete Master-side Policy v4 validation and compute submission_dag + external_dag."""
+    files, violations = extract_and_validate_tar_gz(raw_archive)
+    if violations:
+        return GuardResult(ok=False, violations=violations)
+
+    entry_file = expected_entry_file or relpath_from_module(expected_module)
+    if not ENTRY_RELPATH_RE.match(entry_file):
+        return GuardResult(
+            ok=False,
+            violations=[
+                GuardViolation(
+                    entry_file, "invalid_entry_path", "entry file does not match Conjectures/<Topic>/<Lemma>.lean"
+                )
+            ],
+        )
+    if module_from_relpath(entry_file) != expected_module:
+        return GuardResult(
+            ok=False,
+            violations=[
+                GuardViolation(
+                    entry_file, "module_path_mismatch", f"entry_file does not match module {expected_module}"
+                )
+            ],
+        )
+    if entry_file not in files:
+        return GuardResult(
+            ok=False,
+            violations=[GuardViolation(entry_file, "missing_entry_file", f"archive missing entry file {entry_file}")],
+        )
+
+    helper_prefix = entry_file.removesuffix(".lean") + "/"
+    module_to_path: dict[str, str] = {}
+    for relpath in sorted(files):
+        if relpath != entry_file:
+            if not relpath.startswith(helper_prefix):
+                violations.append(
+                    GuardViolation(relpath, "outside_helper_root", f"auxiliary file must reside under {helper_prefix}")
+                )
+                continue
+            tail = relpath[len(helper_prefix) :].removesuffix(".lean")
+            parts = tail.split("/")
+            # Depth counts subdir levels (excluding filename itself)
+            if len(parts) - 1 > MAX_SUBDIR_DEPTH:
+                violations.append(
+                    GuardViolation(
+                        relpath, "subdir_too_deep", f"subdirectory nesting exceeds {MAX_SUBDIR_DEPTH} levels"
+                    )
+                )
+            if any(not SEGMENT_RE.match(seg) for seg in parts):
+                violations.append(
+                    GuardViolation(
+                        relpath, "invalid_naming", "every directory/file segment must match [A-Z][A-Za-z0-9]*"
+                    )
+                )
+        mod = module_from_relpath(relpath)
+        module_to_path[mod] = relpath
+
+    if violations:
+        return GuardResult(ok=False, violations=violations)
+
+    # Scan each .lean file
+    raw_imports: dict[str, list[str]] = {}
+    for mod, relpath in sorted(module_to_path.items()):
+        imps, file_viols = scan_lean_file(relpath, files[relpath])
+        violations.extend(file_viols)
+        raw_imports[mod] = imps
+
+    if violations:
+        return GuardResult(ok=False, violations=violations)
+
+    # Build submission DAG & validate reachability / acyclicity / external closure
+    submission_mods = set(module_to_path.keys())
+    submission_dag: dict[str, list[str]] = {}
+    external_roots: list[str] = []
+    external_root_set: set[str] = set()
+
+    for mod, imps in raw_imports.items():
+        local_deps: list[str] = []
+        for imp in imps:
+            if imp in submission_mods:
+                local_deps.append(imp)
+            elif is_base_import(imp):
+                continue
+            elif imp.startswith("Conjectures."):
+                if imp not in main_community_graph:
+                    violations.append(
+                        GuardViolation(
+                            module_to_path[mod],
+                            "unknown_external_import",
+                            f"external module {imp!r} is not merged in main branch",
+                        )
+                    )
+                else:
+                    if imp not in external_root_set:
+                        external_root_set.add(imp)
+                        external_roots.append(imp)
+            else:
+                violations.append(
+                    GuardViolation(module_to_path[mod], "disallowed_import", f"import {imp!r} is not permitted")
+                )
+        submission_dag[mod] = local_deps
+
+    if violations:
+        return GuardResult(ok=False, violations=violations)
+
+    # DFS from entry_module to detect cycles and unreachable islands
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
+    reachable: set[str] = set()
+
+    def dfs_local(node: str, stack: list[str]) -> None:
+        st = state.get(node, 0)
+        if st == 1:
+            cycle_path = " -> ".join(stack[stack.index(node) :] + [node])
+            violations.append(
+                GuardViolation(module_to_path[node], "import_cycle", f"cyclic import detected: {cycle_path}")
+            )
+            return
+        if st == 2:
+            return
+        state[node] = 1
+        reachable.add(node)
+        for dep in submission_dag.get(node, []):
+            dfs_local(dep, stack + [node])
+        state[node] = 2
+
+    dfs_local(expected_module, [])
+    if violations:
+        return GuardResult(ok=False, violations=violations)
+
+    unreachable = sorted(submission_mods - reachable)
+    if unreachable:
+        for mod in unreachable:
+            violations.append(
+                GuardViolation(
+                    module_to_path[mod],
+                    "unreachable_module",
+                    f"module {mod} is not reachable from entry {expected_module}",
+                )
+            )
+        return GuardResult(ok=False, violations=violations)
+
+    # Compute transitive external community DAG (must be <= MAX_EXTERNAL_CLOSURE)
+    external_dag: dict[str, list[str]] = {}
+    ext_seen: set[str] = set()
+    ext_stack = list(external_roots)
+    uses_grh = any(is_grh_import(imp) for imps in raw_imports.values() for imp in imps)
+    while ext_stack:
+        cur = ext_stack.pop()
+        if cur in ext_seen:
+            continue
+        ext_seen.add(cur)
+        all_cur_imps = main_community_graph.get(cur, [])
+        if not uses_grh and any(is_grh_import(imp) for imp in all_cur_imps):
+            uses_grh = True
+        deps = [d for d in all_cur_imps if d.startswith("Conjectures.") and d in main_community_graph]
+        external_dag[cur] = deps
+        for d in deps:
+            if d not in ext_seen:
+                ext_stack.append(d)
+
+    if len(external_dag) > MAX_EXTERNAL_CLOSURE:
+        return GuardResult(
+            ok=False,
+            violations=[
+                GuardViolation(
+                    entry_file,
+                    "external_closure_exceeded",
+                    f"transitive external Conjectures.* closure is {len(external_dag)} > {MAX_EXTERNAL_CLOSURE}",
+                )
+            ],
+        )
+
+    return GuardResult(
+        ok=True,
+        violations=[],
+        entry_file=entry_file,
+        entry_module=expected_module,
+        files=files,
+        submission_dag=submission_dag,
+        external_dag=external_dag,
+        uses_grh=uses_grh,
+    )

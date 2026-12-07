@@ -1,8 +1,0 @@
-[Unit]
-Description=Goldbach task-scoped monitor timer
-[Timer]
-OnBootSec=10
-OnUnitInactiveSec=25
-AccuracySec=2
-[Install]
-WantedBy=timers.target

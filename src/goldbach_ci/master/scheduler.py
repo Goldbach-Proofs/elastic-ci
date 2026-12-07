@@ -1,0 +1,480 @@
+"""Master runtime coordinator: long-poll wakeups, lease reaper, outbox delivery, Git sync & alerts."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+from prometheus_client import Counter, Gauge, generate_latest
+
+from ..shared.config import MasterConfig
+from ..shared.hashing import sign_webhook_body
+from ..shared.protocol import (
+    ArchiveStatus,
+    ArtifactDescriptor,
+    ArtifactKind,
+    JobKind,
+    JobMetrics,
+    JobPhase,
+    JobStatus,
+    PresignedGrant,
+    ProofManifest,
+    ResourceLimits,
+    TrustLevel,
+    Verdict,
+    WebArchivedPayload,
+    WebJobEventPayload,
+)
+from .db import MasterStore, utc_now
+from .git_repo import ProofRepoManager
+from .storage import StorageBackend
+
+LOG = logging.getLogger("goldbach_ci.scheduler")
+
+PROM_JOBS_SUBMITTED = Counter("goldbach_ci_jobs_submitted_total", "Jobs accepted by static guard", ["tier", "kind"])
+PROM_JOBS_FINISHED = Counter("goldbach_ci_jobs_finished_total", "Jobs finalized", ["tier", "verdict"])
+PROM_WORKERS_ONLINE = Gauge("goldbach_ci_workers_online", "Online workers per tier", ["tier"])
+PROM_QUEUE_DEPTH = Gauge("goldbach_ci_queue_depth", "Queued jobs per tier", ["tier"])
+
+
+class MasterRuntime:
+    def __init__(
+        self,
+        cfg: MasterConfig,
+        store: MasterStore,
+        storage: StorageBackend,
+        repo: ProofRepoManager,
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.storage = storage
+        self.repo = repo
+        self._tier_events: dict[str, asyncio.Event] = {}
+        self._stop = asyncio.Event()
+        self._bg_tasks: list[asyncio.Task[Any]] = []
+        self._last_alert_ts: dict[str, float] = {}
+
+    def _event_for_tier(self, tier: str) -> asyncio.Event:
+        ev = self._tier_events.get(tier)
+        if ev is None:
+            ev = asyncio.Event()
+            self._tier_events[tier] = ev
+        return ev
+
+    def notify_tier(self, tier: str) -> None:
+        ev = self._tier_events.get(tier)
+        if ev is not None:
+            ev.set()
+
+    def notify_all_tiers(self) -> None:
+        for ev in self._tier_events.values():
+            ev.set()
+
+    async def start_background_loops(self) -> None:
+        self._stop.clear()
+        self._bg_tasks = [
+            asyncio.create_task(self._reaper_loop(), name="lease-reaper"),
+            asyncio.create_task(self._outbox_loop(), name="web-outbox"),
+            asyncio.create_task(self._hygiene_loop(), name="disk-hygiene"),
+        ]
+        if self.cfg.github_sync.enabled:
+            self._bg_tasks.append(asyncio.create_task(self._git_poll_loop(), name="git-poll"))
+            self._bg_tasks.append(asyncio.create_task(self._merge_train_loop(), name="merge-train"))
+        if self.cfg.alerts.enabled:
+            self._bg_tasks.append(asyncio.create_task(self._alert_loop(), name="alerts"))
+
+    async def stop_background_loops(self) -> None:
+        self._stop.set()
+        self.notify_all_tiers()
+        for t in self._bg_tasks:
+            t.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+
+    async def wait_for_lease(
+        self,
+        *,
+        worker_id: str,
+        tier: str,
+        base_snapshot_id: str | None,
+        wait_seconds: int,
+    ) -> dict[str, Any] | None:
+        """Long-poll for a queued job matching tier with instant asyncio.Event wakeup."""
+        clamped_wait = max(0, min(wait_seconds, 30))
+        deadline = time.monotonic() + clamped_wait
+        while not self._stop.is_set():
+            ev = self._event_for_tier(tier)
+            ev.clear()
+            row = self.store.lease_next_job(
+                worker_id=worker_id,
+                tier=tier,
+                base_snapshot_id=base_snapshot_id,
+                lease_timeout_s=self.cfg.lease_timeout_s,
+            )
+            if row is not None:
+                self.enqueue_job_event(row, "running")
+                return row
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except TimeoutError:
+                return None
+        return None
+
+    def effective_limits(self, tier: str, max_cpus: float | None, max_memory_mb: int | None) -> ResourceLimits:
+        base = self.cfg.tiers.get(tier) or next(iter(self.cfg.tiers.values()))
+        cpus = min(base.cpus, max_cpus) if max_cpus is not None else base.cpus
+        mem = min(base.memory_mb, max_memory_mb) if max_memory_mb is not None else base.memory_mb
+        return ResourceLimits(
+            cpus=max(0.25, cpus),
+            memory_mb=max(256, mem),
+            cache_fetch_timeout_s=base.cache_fetch_timeout_s,
+            dep_compile_timeout_s=base.dep_compile_timeout_s,
+            compile_timeout_s=base.compile_timeout_s,
+            replay_timeout_s=base.replay_timeout_s,
+            job_timeout_s=base.job_timeout_s,
+            fsize_mb=base.fsize_mb,
+        )
+
+    def enqueue_job_event(
+        self,
+        job_row: dict[str, Any],
+        event_type: str,
+        *,
+        partial_metrics: JobMetrics | None = None,
+    ) -> None:
+        if job_row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value:
+            return
+        cb_base = (job_row.get("callback_url") or self.cfg.web_callback_base_url or "").rstrip("/")
+        if not cb_base.startswith(("http://", "https://")):
+            return
+        target = f"{cb_base}/events"
+        manifest = ProofManifest.model_validate_json(job_row["manifest_json"]) if job_row.get("manifest_json") else None
+        detail = self.store.get_job_detail(job_row["job_id"])
+        raw_phase = job_row.get("phase") or JobPhase.QUEUED.value
+        from .db import parse_dt
+
+        payload = WebJobEventPayload(
+            event_id=uuid.uuid4().hex,
+            event_type=event_type,  # type: ignore[arg-type]
+            job_id=job_row["job_id"],
+            task_id=job_row["task_id"],
+            attempt=int(job_row["attempt"]),
+            status=JobStatus(job_row["status"]),
+            phase=JobPhase(raw_phase),
+            phase_detail=job_row.get("phase_detail") or "",
+            compiled_at=parse_dt(job_row.get("compiled_at")),
+            verdict=Verdict(job_row["verdict"]) if job_row.get("verdict") else None,
+            error_code=job_row.get("error_code"),
+            diagnostic=job_row.get("diagnostic") or "",
+            manifest=manifest,
+            metrics=partial_metrics or (detail.metrics if detail else None),
+            trust_level=TrustLevel.TRUSTED,
+            worker_id=job_row.get("worker_id"),
+            occurred_at=utc_now(),
+        )
+        self.store.enqueue_outbox(
+            job_id=job_row["job_id"],
+            event_type=event_type,
+            target_url=target,
+            payload_json=payload.model_dump_json(),
+        )
+
+    def enqueue_archived_event(self, job_row: dict[str, Any]) -> None:
+        cb_base = (job_row.get("callback_url") or self.cfg.web_callback_base_url or "").rstrip("/")
+        if not cb_base.startswith(("http://", "https://")):
+            return
+        target = f"{cb_base}/archived"
+        payload = WebArchivedPayload(
+            event_id=uuid.uuid4().hex,
+            job_id=job_row["job_id"],
+            task_id=job_row["task_id"],
+            module=job_row["module"],
+            archive_status=job_row["archive_status"],  # type: ignore[arg-type]
+            commit_sha=job_row.get("archive_commit_sha"),
+            pr_url=job_row.get("archive_pr_url"),
+            error=job_row.get("archive_error"),
+            archived_at=utc_now(),
+        )
+        self.store.enqueue_outbox(
+            job_id=job_row["job_id"],
+            event_type="archived",
+            target_url=target,
+            payload_json=payload.model_dump_json(),
+        )
+
+    def issue_upload_grants_for_result(
+        self,
+        *,
+        job_row: dict[str, Any],
+        verdict: Verdict,
+        artifacts: list[ArtifactDescriptor],
+        trust: TrustLevel = TrustLevel.TRUSTED,
+    ) -> list[PresignedGrant]:
+        is_base_job = job_row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value
+        if not is_base_job and not self.cfg.cache.remote_sync:
+            return []
+
+        max_bytes = self.cfg.cache.max_artifact_upload_mb * 1024 * 1024
+        grants: list[PresignedGrant] = []
+        for art in artifacts:
+            if art.kind != ArtifactKind.BASE_SNAPSHOT:
+                # Security boundary: only trusted workers may publish Leck replay records/objects
+                if art.kind in (ArtifactKind.LECK_RECORD, ArtifactKind.LECK_OBJECT) and trust != TrustLevel.TRUSTED:
+                    continue
+                # Only allow uploading if accepted OR it's a rebuilt official dependency
+                if verdict != Verdict.ACCEPTED and not art.is_dep_rebuild:
+                    continue
+                if art.size_bytes > max_bytes:
+                    continue
+                if self.store.lookup_cache_object(art.cache_key, art.kind) is not None:
+                    continue
+                storage_key = self.cache_storage_key(art.kind, art.cache_key, art.module)
+            else:
+                if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
+                    continue
+                storage_key = f"snapshots/base/{art.cache_key}.tar.zst"
+
+            grants.append(
+                self.storage.presign_put(
+                    storage_key,
+                    cache_key=art.cache_key,
+                    kind=art.kind,
+                    size_bytes=art.size_bytes,
+                    sha256=art.sha256,
+                    md5_b64=art.md5_b64,
+                    ttl_s=self.cfg.storage.presign_ttl_seconds,
+                )
+            )
+        return grants
+
+    @staticmethod
+    def _module_rel_dir(module: str) -> str:
+        parts = [p for p in module.strip().split(".") if p and p.replace("_", "").isalnum()]
+        return "/".join(parts)
+
+    @classmethod
+    def cache_storage_key(cls, kind: ArtifactKind, cache_key: str, module: str = "") -> str:
+        mod_dir = cls._module_rel_dir(module) if module else ""
+        if kind == ArtifactKind.OLEAN:
+            return f"artifacts/{mod_dir}/{cache_key}.olean" if mod_dir else f"cache/olean/{cache_key}.olean"
+        if kind == ArtifactKind.LECK_RECORD:
+            return f"artifacts/{mod_dir}/{cache_key}.leck.tar.gz" if mod_dir else f"cache/leck/records/{cache_key}.leck.tar.gz"
+        if kind == ArtifactKind.LECK_OBJECT:
+            return f"artifacts/{mod_dir}/{cache_key}.leck.obj" if mod_dir else f"cache/leck/objects/{cache_key}"
+        return f"snapshots/base/{cache_key}.tar.zst"
+
+    def trigger_base_snapshot_build(self, reason: str, target_main_sha: str | None = None) -> dict[str, Any]:
+        tier = self.cfg.grh_tier if self.cfg.grh_tier in self.cfg.tiers else next(iter(self.cfg.tiers))
+        sha = target_main_sha or self.store.get_kv("current_main_sha") or "HEAD"
+        job_id = f"base-snap-{sha[:12]}-{uuid.uuid4().hex[:8]}"
+        row, _ = self.store.create_job(
+            job_id=job_id,
+            task_id="internal:base-snapshot",
+            kind=JobKind.BUILD_BASE_SNAPSHOT,
+            tier=tier,
+            module="BaseSnapshot",
+            entry_file=None,
+            frozen_statement="",
+            statement_sha256="",
+            statement_imports=[],
+            submission_dag={},
+            external_dag={},
+            external_sources_sha256={},
+            submitter=f"system:{reason}",
+            submitter_github_id=None,
+            submitted_at=utc_now(),
+            model="",
+            harness="",
+            harness_version="",
+            callback_url=None,
+            bundle_key=None,
+            bundle_sha256=None,
+            file_count=0,
+            max_attempts=1,
+            target_main_sha=sha,
+        )
+        self.notify_tier(tier)
+        return row
+
+    def export_prometheus_metrics(self) -> bytes:
+        status = self.store.build_status(list(self.cfg.tiers.keys()))
+        for t in status.tiers:
+            PROM_WORKERS_ONLINE.labels(tier=t.tier).set(t.workers_online)
+            PROM_QUEUE_DEPTH.labels(tier=t.tier).set(t.jobs_queued)
+        return generate_latest()
+
+    # ── background loops ──────────────────────────────────────────────
+
+    async def _reaper_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                requeued, failed = self.store.reap_expired_leases(self.cfg.lease_timeout_s)
+                for j in requeued:
+                    LOG.warning("Requeued expired lease job %s (tier=%s)", j["job_id"], j["tier"])
+                    self.notify_tier(j["tier"])
+                for j in failed:
+                    LOG.error("Job %s failed permanently after expired worker leases", j["job_id"])
+                    self.enqueue_job_event(j, "completed")
+            except Exception:
+                LOG.exception("Lease reaper error")
+            await self._sleep(self.cfg.reaper_interval_s)
+
+    async def _outbox_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.flush_outbox_once()
+            except Exception:
+                LOG.exception("Web outbox error")
+            await self._sleep(2.0)
+
+    async def flush_outbox_once(self) -> int:
+        due = self.store.due_outbox_events(limit=20)
+        delivered = 0
+        if not due:
+            return 0
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for item in due:
+                raw_body = item["payload_json"].encode("utf-8")
+                ts = int(time.time())
+                sig = sign_webhook_body(self.cfg.web_callback_secret or "dev", ts, raw_body)
+                try:
+                    resp = await client.post(
+                        item["target_url"],
+                        content=raw_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Goldbach-CI-Timestamp": str(ts),
+                            "X-Goldbach-CI-Signature": sig,
+                        },
+                    )
+                    if 200 <= resp.status_code < 300:
+                        self.store.mark_outbox_delivered(int(item["id"]))
+                        delivered += 1
+                    else:
+                        self.store.mark_outbox_failed(
+                            int(item["id"]), int(item["attempts"]) + 1, f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        )
+                except Exception as exc:
+                    self.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, str(exc))
+        return delivered
+
+    async def _git_poll_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                sha, changed, base_changed = await asyncio.to_thread(self.repo.sync_and_scan)
+                if sha and changed:
+                    self.store.set_kv("current_main_sha", sha)
+                    if base_changed:
+                        LOG.info("Base layer changed at %s, queueing build_base_snapshot", sha[:12])
+                        self.trigger_base_snapshot_build("main-base-changed", target_main_sha=sha)
+            except Exception:
+                LOG.exception("Git poll error")
+            await self._sleep(self.cfg.github_sync.poll_interval_s)
+
+    async def _merge_train_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.run_merge_train_once()
+            except Exception:
+                LOG.exception("Merge train error")
+            await self._sleep(self.cfg.github_sync.merge_interval_s)
+
+    async def run_merge_train_once(self) -> int:
+        pending = self.store.list_pending_archives(limit=16)
+        if not pending:
+            return 0
+        payloads: list[tuple[dict[str, Any], bytes]] = []
+        for job in pending:
+            if not job.get("bundle_key"):
+                continue
+            try:
+                blob = await self.storage.get_bytes(job["bundle_key"])
+                payloads.append((job, blob))
+            except Exception as exc:
+                updated = self.store.mark_job_archived(
+                    job["job_id"], status=ArchiveStatus.CONFLICT, error=f"missing bundle: {exc}"
+                )
+                if updated:
+                    self.enqueue_archived_event(updated)
+        if not payloads:
+            return 0
+        outcomes = await self.repo.merge_batch(payloads)
+        archived_count = 0
+        for out in outcomes:
+            st = ArchiveStatus.ARCHIVED if out["status"] == "archived" else ArchiveStatus.CONFLICT
+            updated = self.store.mark_job_archived(
+                out["job_id"],
+                status=st,
+                commit_sha=out.get("commit_sha"),
+                pr_url=out.get("pr_url"),
+                error=out.get("error"),
+            )
+            if updated:
+                self.enqueue_archived_event(updated)
+            if st == ArchiveStatus.ARCHIVED:
+                archived_count += 1
+        if archived_count:
+            await asyncio.to_thread(self.repo.sync_and_scan)
+        return archived_count
+
+    async def _hygiene_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                cutoff = time.time() - self.cfg.log_retention_days * 86400
+                logs_dir = Path(self.cfg.logs_dir) / "jobs"
+                if logs_dir.is_dir():
+                    for f in logs_dir.glob("*.log"):
+                        if f.stat().st_mtime < cutoff:
+                            f.unlink(missing_ok=True)
+            except Exception:
+                LOG.exception("Disk hygiene error")
+            await self._sleep(3600)
+
+    async def _alert_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                status = self.store.build_status(list(self.cfg.tiers.keys()))
+                total_queued = sum(t.jobs_queued for t in status.tiers)
+                if total_queued >= self.cfg.alerts.queue_backlog_threshold:
+                    await self._send_alert(
+                        "queue_backlog", f"Goldbach CI queue backlog high: {total_queued} queued jobs"
+                    )
+            except Exception:
+                LOG.exception("Alert loop error")
+            await self._sleep(self.cfg.alerts.check_interval_s)
+
+    async def _send_alert(self, rule: str, text: str) -> None:
+        now = time.time()
+        if now - self._last_alert_ts.get(rule, 0) < self.cfg.alerts.cooldown_seconds:
+            return
+        self._last_alert_ts[rule] = now
+        if not self.cfg.alerts.webhook_url:
+            return
+        body: dict[str, Any]
+        if self.cfg.alerts.webhook_kind == "feishu":
+            body = {"msg_type": "text", "content": {"text": text}}
+        elif self.cfg.alerts.webhook_kind == "dingtalk":
+            body = {"msgtype": "text", "text": {"content": text}}
+        else:
+            body = {"rule": rule, "text": text, "at": datetime.now(UTC).isoformat()}
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(self.cfg.alerts.webhook_url, json=body)
+        except Exception as exc:
+            LOG.warning("Failed to send alert %s: %s", rule, exc)
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except TimeoutError:
+            pass

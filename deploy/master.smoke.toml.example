@@ -1,0 +1,56 @@
+# Goldbach CI v2 Master — 小机冒烟测试配置模板（standard 2C4G / grh 4C8G，带真 Mathlib + GRH，零 OSS）
+# 启动示例：
+#   set -a && source .local/master.env && set +a
+#   uv run goldbach-ci master run --config .local/master.smoke.toml --dev
+
+host = "127.0.0.1"
+port = 8780
+public_url = "http://127.0.0.1:8780"
+db_path = "/var/lib/goldbach-ci-smoke/master.sqlite"
+logs_dir = "/var/lib/goldbach-ci-smoke/logs"
+web_callback_base_url = ""
+
+lease_timeout_s = 60
+reaper_interval_s = 10
+max_attempts = 2
+grh_tier = "grh"
+
+[tiers.standard]
+cpus = 2
+memory_mb = 4096
+cache_fetch_timeout_s = 60
+dep_compile_timeout_s = 300
+compile_timeout_s = 300
+replay_timeout_s = 300
+job_timeout_s = 1020
+fsize_mb = 1024
+
+[tiers.grh]
+cpus = 4
+memory_mb = 8192
+cache_fetch_timeout_s = 120
+dep_compile_timeout_s = 600
+compile_timeout_s = 600
+replay_timeout_s = 600
+job_timeout_s = 2040
+fsize_mb = 1024
+
+[storage]
+backend = "local"
+local_dir = "/var/lib/goldbach-ci-smoke/storage"
+presign_ttl_seconds = 300
+
+[cache]
+# 单机零 OSS 冒烟：Master 不管 .olean 缓存，由同机所有 Worker 共享宿主机本地缓存目录
+remote_sync = false
+
+[github_sync]
+# 若要冒烟测试自动提 PR 合并，改为 enabled = true 并指向你的单仓测试 Fork + Fine-grained PAT
+enabled = false
+repo = ""
+remote_url = ""
+target_branch = "main"
+local_git_dir = "/var/lib/goldbach-ci-smoke/proof-repo.git"
+poll_interval_s = 30
+merge_interval_s = 30
+dry_run = false

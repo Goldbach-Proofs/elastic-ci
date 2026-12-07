@@ -1,0 +1,433 @@
+"""End-to-end integration tests: Web -> Master -> Worker -> Cache -> Logs -> Outbox -> Admin SPA."""
+
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+
+from goldbach_ci.master.app import create_app
+from goldbach_ci.master.db import MasterStore
+from goldbach_ci.master.git_repo import ProofRepoManager
+from goldbach_ci.master.jwt_auth import issue_worker_jwt
+from goldbach_ci.master.preflight import run_master_preflight
+from goldbach_ci.master.storage import LocalStorage
+from goldbach_ci.shared.config import MasterConfig, WorkerConfig
+from goldbach_ci.shared.hashing import sha256_bytes, sha256_text
+from goldbach_ci.shared.protocol import ResourceLimits, TrustLevel
+from goldbach_ci.worker.agent import WorkerAgent
+from goldbach_ci.worker.preflight import run_worker_preflight
+
+
+def make_targz(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def build_test_master(tmp_path: Path, *, remote_cache: bool = True):
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        web_callback_base_url="http://web-mock/web/ci-v2",
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token-1234",
+        web_ingest_token="web-ingest-token-1234",
+        web_callback_secret="web-callback-secret-1234",
+        lease_timeout_s=2,
+        tiers={
+            "standard": ResourceLimits(
+                cpus=1,
+                memory_mb=4096,
+                cache_fetch_timeout_s=30,
+                dep_compile_timeout_s=45,
+                compile_timeout_s=60,
+                replay_timeout_s=60,
+                job_timeout_s=240,
+            ),
+            "grh": ResourceLimits(
+                cpus=2,
+                memory_mb=8192,
+                cache_fetch_timeout_s=60,
+                dep_compile_timeout_s=90,
+                compile_timeout_s=120,
+                replay_timeout_s=120,
+            ),
+        },
+    )
+    cfg.storage.backend = "local"
+    cfg.storage.local_dir = str(tmp_path / "storage")
+    cfg.cache.remote_sync = remote_cache
+
+    store = MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
+    storage = LocalStorage(Path(cfg.storage.local_dir), cfg.public_url, cfg.jwt_secret)
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot(
+        "a" * 40,
+        {
+            "Conjectures.Goldbach.ExtLemma": b"import Init\ntheorem Conjectures.Goldbach.ExtLemma : True := trivial\n",
+        },
+    )
+    app = create_app(cfg, store=store, storage=storage, repo=repo, start_loops=False)
+    return cfg, store, storage, repo, app
+
+
+@pytest.mark.asyncio
+async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Path) -> None:
+    cfg, store, storage, _repo, app = build_test_master(tmp_path, remote_cache=True)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Admin issues a stateless JWT for std-1
+        tok_resp = await client.post(
+            "/api/admin/v1/tokens/issue",
+            headers={"Authorization": f"Bearer {cfg.admin_token}"},
+            json={"worker_id": "std-1", "tier": "standard", "trust": "trusted", "days": 30},
+        )
+        assert tok_resp.status_code == 200
+        worker_jwt = tok_resp.json()["jwt"]
+
+        # 2. Web submits a multi-file .tar.gz proof depending on an uncached main module ExtLemma
+        stmt = "∀ n : Nat, n = n"
+        archive = make_targz(
+            {
+                "lean/Conjectures/Cuts/TaskDemo/M01.lean": (
+                    b"import Conjectures.Goldbach.ExtLemma\ndef helper : Nat := 42\n"
+                ),
+                "lean/Conjectures/Cuts/TaskDemo.lean": (
+                    "import Conjectures.Cuts.TaskDemo.M01\ntheorem Conjectures.Cuts.TaskDemo : ∀ n : Nat, n = n := fun _ => rfl\n".encode()
+                ),
+            }
+        )
+        meta = {
+            "job_id": "job-e2e-001",
+            "task_id": "L-goldbach-cut-demo",
+            "kind": "verify_proof",
+            "tier": "standard",
+            "module": "Conjectures.Cuts.TaskDemo",
+            "entry_file": "lean/Conjectures/Cuts/TaskDemo.lean",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "bundle_sha256": sha256_bytes(archive),
+            "submitter": "alice",
+            "submitter_github_id": 12345678,
+            "submitted_at": datetime.now(UTC).isoformat(),
+            "model": "gemini-4-neon",
+            "harness": "t3-code",
+            "harness_version": "1.0",
+        }
+        sub_resp = await client.post(
+            "/ci/v2/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)},
+            files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
+        )
+        assert sub_resp.status_code == 202, sub_resp.text
+        body = sub_resp.json()
+        assert body["file_count"] == 2
+        assert body["external_imports"] == ["Conjectures.Goldbach.ExtLemma"]
+
+        # Idempotent re-submit returns 200 without duplicating
+        dup_resp = await client.post(
+            "/ci/v2/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)},
+            files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
+        )
+        assert dup_resp.status_code == 200
+
+        # 3. Worker sends heartbeat & runs one job in mock mode
+        wcfg = WorkerConfig(
+            master_url="http://testserver",
+            worker_jwt=worker_jwt,
+            work_dir=str(tmp_path / "w1_work"),
+            cache_dir=str(tmp_path / "w1_cache"),
+            base_dir=str(tmp_path / "w1_base"),
+            sandbox="subprocess",
+            mock_executor=True,
+        )
+        agent = WorkerAgent(wcfg, http_client=client)
+        hb = await agent.send_heartbeat_once()
+        assert hb is not None and not hb.drain
+
+        ran = await agent.run_one_job(wait_s=1)
+        assert ran is True
+
+        # 4. Verify job detail (via Web & Admin), phase/compiled_at, metrics, archive_status=pending, and streamed log
+        web_detail_resp = await client.get(
+            "/ci/v2/jobs/job-e2e-001",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+        )
+        assert web_detail_resp.status_code == 200
+        detail = web_detail_resp.json()
+        assert detail["status"] == "accepted"
+        assert detail["phase"] == "completed"
+        assert detail["compiled_at"] is not None
+        assert detail["verdict"] == "accepted"
+        assert detail["archive_status"] == "pending"
+        assert detail["metrics"]["dep_rebuilt_count"] == 1
+        assert detail["metrics"]["cache_misses"] == 1
+        assert detail["metrics"]["dep_compile_ms"] > 0
+        assert detail["metrics"]["compile_ms"] > 0
+
+        log_resp = await client.get(
+            "/ci/v2/jobs/job-e2e-001/log?offset=0",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+        )
+        assert log_resp.status_code == 200
+        log_data = log_resp.json()
+        assert log_data["finished"] is True
+        assert "Cold-built Conjectures.Goldbach.ExtLemma" in log_data["content"]
+        assert "ACCEPTED Conjectures.Cuts.TaskDemo" in log_data["content"]
+
+        # 5. Verify Outbox has exact state & milestone transitions: running -> phase(compiled) -> completed
+        outbox = store.due_outbox_events(limit=10)
+        assert [ev["event_type"] for ev in outbox] == ["running", "phase", "completed"]
+        phase_payload = json.loads(outbox[1]["payload_json"])
+        assert phase_payload["phase"] == "compiled"
+        assert phase_payload["compiled_at"] is not None
+        assert phase_payload["metrics"]["compile_ms"] > 0
+        assert phase_payload["metrics"]["dep_compile_ms"] > 0
+
+        # 6. Verify second worker on another cache dir hits remote cache (0 cold misses!)
+        tok2 = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-2", tier="standard", trust=TrustLevel.TRUSTED)
+        meta2 = dict(meta, job_id="job-e2e-002")
+        sub2 = await client.post(
+            "/ci/v2/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta2)},
+            files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
+        )
+        assert sub2.status_code == 202
+        wcfg2 = WorkerConfig(
+            master_url="http://testserver",
+            worker_jwt=tok2.jwt,
+            work_dir=str(tmp_path / "w2_work"),
+            cache_dir=str(tmp_path / "w2_cache"),
+            base_dir=str(tmp_path / "w2_base"),
+            sandbox="subprocess",
+            mock_executor=True,
+        )
+        agent2 = WorkerAgent(wcfg2, http_client=client)
+        assert await agent2.run_one_job(wait_s=1) is True
+        d2 = (
+            await client.get("/api/admin/v1/jobs/job-e2e-002", headers={"Authorization": f"Bearer {cfg.admin_token}"})
+        ).json()
+        assert d2["metrics"]["cache_hits"] == 1
+        assert d2["metrics"]["cache_misses"] == 0
+
+        # 7. Verify Vue SPA static serving & history fallback
+        spa = await client.get("/admin/jobs/job-e2e-001")
+        assert spa.status_code == 200
+        assert '<div id="app">' in spa.text
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) -> None:
+    cfg, store, _storage, _repo, app = build_test_master(tmp_path, remote_cache=False)
+    transport = httpx.ASGITransport(app=app)
+    std_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-1", tier="standard").jwt
+    grh_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="grh-1", tier="grh").jwt
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # GRH auto-routing test: submitter asks for standard, but bundle imports Main -> auto-routed to grh!
+        grh_stmt = "True"
+        grh_arc = make_targz({
+            "lean/Conjectures/Cuts/GrhAuto.lean": b"import Mathlib\nimport Main\ntheorem Conjectures.Cuts.GrhAuto : True := trivial\n"
+        })
+        grh_meta = {
+            "job_id": "job-grh-auto",
+            "task_id": "L-grh-auto",
+            "kind": "verify_proof",
+            "tier": "standard",
+            "module": "Conjectures.Cuts.GrhAuto",
+            "frozen_statement": grh_stmt,
+            "statement_sha256": sha256_text(grh_stmt),
+            "submitter": "bob",
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+        r_auto = await client.post(
+            "/ci/v2/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(grh_meta)},
+            files={"bundle": ("GrhAuto.tar.gz", grh_arc, "application/gzip")},
+        )
+        assert r_auto.status_code == 202
+        assert r_auto.json()["tier"] == "grh"
+        assert r_auto.json()["uses_grh"] is True
+        # Cancel job-grh-auto so the next grh lease picks job-grh-only deterministically
+        await client.post(
+            "/ci/v2/jobs/job-grh-auto/cancel",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            json={"reason": "done_checking_routing"},
+        )
+
+        stmt = "True"
+        meta = {
+            "job_id": "job-grh-only",
+            "task_id": "L-grh-1",
+            "kind": "check_statement",
+            "tier": "grh",
+            "module": "Conjectures.Cuts.GrhOne",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "submitter": "bob",
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+        r = await client.post(
+            "/ci/v2/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)},
+        )
+        assert r.status_code == 202
+
+        # Standard worker must NOT lease a grh job (204 No Content)
+        r_std = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0",
+            headers={"Authorization": f"Bearer {std_tok}"},
+            json={},
+        )
+        assert r_std.status_code == 204
+
+        # GRH worker leases it and gets per-stage timeout budgets
+        r_grh = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={},
+        )
+        assert r_grh.status_code == 200
+        leased_body = r_grh.json()
+        lease_token = leased_body["lease_token"]
+        assert leased_body["resource_limits"]["cache_fetch_timeout_s"] == 60
+        assert leased_body["resource_limits"]["dep_compile_timeout_s"] == 90
+        assert leased_body["resource_limits"]["compile_timeout_s"] == 120
+        assert leased_body["resource_limits"]["replay_timeout_s"] == 120
+
+        # Active lease can report phase updates; job detail reflects live phase immediately
+        ph_ok = await client.post(
+            "/api/worker/v1/jobs/job-grh-only/phase",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={"lease_token": lease_token, "phase": "compiling", "detail": "1/2 (M01)"},
+        )
+        assert ph_ok.status_code == 200
+        live_detail = (
+            await client.get("/ci/v2/jobs/job-grh-only", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
+        ).json()
+        assert live_detail["phase"] == "compiling"
+        assert live_detail["phase_detail"] == "1/2 (M01)"
+
+        # Simulate expired lease (> lease_timeout_s=2) -> reaper requeues it
+        with store._lock:
+            store._conn.execute(
+                "UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?", (time.time() - 5, "job-grh-only")
+            )
+            store._conn.commit()
+        requeued, failed = store.reap_expired_leases(cfg.lease_timeout_s)
+        assert len(requeued) == 1 and not failed
+
+        # Old stale lease_token is rejected on both /phase and /result (anti split-brain)
+        stale_ph = await client.post(
+            "/api/worker/v1/jobs/job-grh-only/phase",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={"lease_token": lease_token, "phase": "compiled"},
+        )
+        assert stale_ph.status_code == 403
+
+        stale_res = await client.post(
+            "/api/worker/v1/jobs/job-grh-only/result",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={"lease_token": lease_token, "verdict": "accepted"},
+        )
+        assert stale_res.status_code == 403
+
+        # Re-lease as attempt 2, then cancel via Web -> next heartbeat receives cancel_jobs
+        r_grh2 = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={},
+        )
+        assert r_grh2.status_code == 200
+        assert r_grh2.json()["attempt"] == 2
+        lease2 = r_grh2.json()["lease_token"]
+
+        c_resp = await client.post(
+            "/ci/v2/jobs/job-grh-only/cancel",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            json={"reason": "superseded"},
+        )
+        assert c_resp.status_code == 200 and c_resp.json()["cancelled"] is True
+
+        hb_resp = await client.post(
+            "/api/worker/v1/heartbeat",
+            headers={"Authorization": f"Bearer {grh_tok}"},
+            json={
+                "cpu_cores": 2,
+                "active_jobs": [{"job_id": "job-grh-only", "lease_token": lease2, "stage": "compiling"}],
+            },
+        )
+        assert hb_resp.status_code == 200
+        assert "job-grh-only" in hb_resp.json()["cancel_jobs"]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_preflight_checks_fail_fast_and_pass(tmp_path: Path) -> None:
+    empty_cfg = MasterConfig(db_path=str(tmp_path / "m.sqlite"), logs_dir=str(tmp_path / "logs"))
+    items = await run_master_preflight(empty_cfg, verify_remotes=False)
+    failed_names = {i.name for i in items if not i.ok and i.fatal}
+    assert {"CI_JWT_SECRET", "CI_ADMIN_TOKEN", "CI_WEB_TOKEN"}.issubset(failed_names)
+
+    # Single-token simplification: setting only web_token + ensure_runtime_secrets() passes preflight!
+    simple_cfg = MasterConfig(
+        db_path=str(tmp_path / "simple" / "m.sqlite"),
+        logs_dir=str(tmp_path / "simple" / "logs"),
+        web_token="single-web-token-123456",
+    )
+    simple_cfg.storage.local_dir = str(tmp_path / "simple" / "storage")
+    jwt_auto, admin_auto = simple_cfg.ensure_runtime_secrets()
+    assert jwt_auto is True and admin_auto is True
+    assert simple_cfg.web_ingest_token == "single-web-token-123456"
+    assert simple_cfg.web_callback_secret == "single-web-token-123456"
+    simple_items = await run_master_preflight(simple_cfg, verify_remotes=False)
+    assert all(i.ok or not i.fatal for i in simple_items)
+
+    # Second call reuses persisted .jwt_secret and .admin_token instead of regenerating
+    simple_cfg2 = MasterConfig(
+        db_path=str(tmp_path / "simple" / "m.sqlite"),
+        logs_dir=str(tmp_path / "simple" / "logs"),
+        web_token="single-web-token-123456",
+    )
+    jwt_auto2, admin_auto2 = simple_cfg2.ensure_runtime_secrets()
+    assert jwt_auto2 is False and admin_auto2 is False
+    assert simple_cfg2.jwt_secret == simple_cfg.jwt_secret
+    assert simple_cfg2.admin_token == simple_cfg.admin_token
+
+    valid_cfg, store, _, _, _ = build_test_master(tmp_path)
+    items_ok = await run_master_preflight(valid_cfg, verify_remotes=False)
+    assert all(i.ok or not i.fatal for i in items_ok)
+    store.close()
+
+    wcfg = WorkerConfig(
+        master_url="http://127.0.0.1:8780",
+        worker_jwt=issue_worker_jwt(secret=valid_cfg.jwt_secret, worker_id="std-1", tier="standard").jwt,
+        work_dir=str(tmp_path / "ww"),
+        cache_dir=str(tmp_path / "wc"),
+        base_dir=str(tmp_path / "wb"),
+        min_free_disk_gb=0.01,
+        sandbox="subprocess",
+        mock_executor=True,
+    )
+    w_items = await run_worker_preflight(wcfg, check_master=False)
+    assert all(i.ok or not i.fatal for i in w_items)
