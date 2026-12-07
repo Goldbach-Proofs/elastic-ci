@@ -287,3 +287,36 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
     tail_calls = [c for c in sandbox.calls if c["src"] in ("T1", "T2", "T3", "T4")]
     assert len(tail_calls) == 4
     assert all(c["threads"] == 4 and c["memory_mb_override"] == 12288 for c in tail_calls)
+
+
+def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    from goldbach_ci.shared.hashing import md5_b64_file, sha256_and_md5_b64_file, sha256_file
+    from goldbach_ci.worker.leck_runner import export_module_leck_bundle_to_file, install_leck_bundle
+
+    store = tmp_path / "store"
+    (store / "records").mkdir(parents=True)
+    (store / "objects").mkdir(parents=True)
+    obj_data = b"leck-object-payload-" * 5000
+    obj_sha = hashlib.sha256(obj_data).hexdigest()
+    (store / "objects" / obj_sha).write_bytes(obj_data)
+    rec_key = hashlib.sha256(b"rec-1").hexdigest()
+    (store / "records" / f"{rec_key}.leck").write_text(
+        json.dumps({"module": "Conjectures.Test.Big", "object": obj_sha}),
+        encoding="utf-8",
+    )
+
+    dst = tmp_path / "out" / "big.leck.tar.gz"
+    size = export_module_leck_bundle_to_file(store, "Conjectures.Test.Big", dst, compresslevel=1)
+    assert size is not None and size > 0 and dst.stat().st_size == size
+
+    sha_both, md5_both = sha256_and_md5_b64_file(dst)
+    assert sha_both == sha256_file(dst)
+    assert md5_both == md5_b64_file(dst)
+
+    target_store = tmp_path / "target_store"
+    assert install_leck_bundle(target_store, dst.read_bytes()) is True
+    assert (target_store / "objects" / obj_sha).read_bytes() == obj_data
+    assert (target_store / "records" / f"{rec_key}.leck").is_file()

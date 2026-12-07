@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 
 from ..shared.config import WorkerConfig
-from ..shared.hashing import compute_cache_key, md5_b64_file, sha256_bytes, sha256_file
+from ..shared.hashing import compute_cache_key, md5_b64_file, sha256_and_md5_b64_file, sha256_bytes, sha256_file
 from ..shared.policy import extract_and_validate_tar_gz, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import (
     ActiveJobProgress,
@@ -42,7 +42,12 @@ from ..shared.protocol import (
 )
 from .cache import SharedLocalCache
 from .compiler import DagCompiler
-from .leck_runner import LeckRunner, discover_base_olean_dirs, export_module_leck_bundle, install_leck_bundle
+from .leck_runner import (
+    LeckRunner,
+    discover_base_olean_dirs,
+    export_module_leck_bundle_to_file,
+    install_leck_bundle,
+)
 from .sandbox import SandboxRunner
 from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 
@@ -283,7 +288,7 @@ class WorkerAgent:
                     local_artifact_paths,
                     artifact_modules,
                 )
-            self.cache.prune_lru()
+            await asyncio.to_thread(self.cache.prune_lru)
         except Exception as exc:
             LOG.exception("Unhandled error in job %s", job_id)
             log_line(f"[FATAL] {exc}")
@@ -513,21 +518,32 @@ class WorkerAgent:
             )
             metrics.dep_compile_ms = dep_res.total_ms
             metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
-            for mod, cm in dep_res.compiled.items():
-                ckey = ext_keys[mod]
-                cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
-                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
-                new_artifacts.append(
-                    ArtifactDescriptor(
-                        cache_key=ckey,
-                        module=mod,
-                        kind=ArtifactKind.OLEAN,
-                        size_bytes=cm.olean_bytes,
-                        sha256=sha256_file(cached_p),
-                        md5_b64=md5_b64_file(cached_p),
-                        is_dep_rebuild=True,
+            def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
+                published: list[tuple[str, Path, ArtifactDescriptor]] = []
+                for mod, cm in dep_res.compiled.items():
+                    ckey = ext_keys[mod]
+                    cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                    sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                    published.append(
+                        (
+                            ckey,
+                            cached_p,
+                            ArtifactDescriptor(
+                                cache_key=ckey,
+                                module=mod,
+                                kind=ArtifactKind.OLEAN,
+                                size_bytes=cm.olean_bytes,
+                                sha256=sha_hex,
+                                md5_b64=md5_b64,
+                                is_dep_rebuild=True,
+                            ),
+                        )
                     )
-                )
+                return published
+
+            for ckey, cached_p, desc in await asyncio.to_thread(_publish_dep_artifacts):
+                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
+                new_artifacts.append(desc)
                 metrics.dep_rebuilt_count += 1
             if not dep_res.ok:
                 return (
@@ -642,6 +658,8 @@ class WorkerAgent:
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
 
         # 6. On ACCEPTED: publish ALL segmented submission .oleans + paired .leck.tar.gz into host shared cache & OSS
+        # Run all disk copying, hashing, and streaming gzip packaging in a worker thread so the asyncio
+        # event loop (heartbeats & lease renewals) stays 100% responsive even on multi-GiB proof bundles.
         if leck_out.verdict == Verdict.ACCEPTED:
             sub_src_hashes = {
                 mod: files_sha256[relpath_from_module(mod)]
@@ -652,39 +670,54 @@ class WorkerAgent:
             all_hashes = {**lease.external_sources_sha256, **sub_src_hashes}
             all_keys = self._compute_dag_cache_keys(all_dag, all_hashes, snap_id, self.cfg.expected_lean_version)
             leck_store = self.cache.root / "leck"
-            for mod, cm in sub_res.compiled.items():
-                ckey = all_keys[mod]
-                cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
-                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
-                new_artifacts.append(
-                    ArtifactDescriptor(
-                        cache_key=ckey,
-                        module=mod,
-                        kind=ArtifactKind.OLEAN,
-                        size_bytes=cm.olean_bytes,
-                        sha256=sha256_file(cached_p),
-                        md5_b64=md5_b64_file(cached_p),
-                        is_dep_rebuild=False,
+
+            def _publish_accepted_artifacts() -> list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]]:
+                published: list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]] = []
+                for mod, cm in sub_res.compiled.items():
+                    ckey = all_keys[mod]
+                    cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                    sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                    published.append(
+                        (
+                            (ckey, ArtifactKind.OLEAN),
+                            cached_p,
+                            ArtifactDescriptor(
+                                cache_key=ckey,
+                                module=mod,
+                                kind=ArtifactKind.OLEAN,
+                                size_bytes=cm.olean_bytes,
+                                sha256=sha_hex,
+                                md5_b64=md5_b64,
+                                is_dep_rebuild=False,
+                            ),
+                        )
                     )
-                )
-            # Export portable Leck record+object bundles for all verified modules (both external deps & submission)
-            for mod, ckey in all_keys.items():
-                leck_bundle = export_module_leck_bundle(leck_store, mod)
-                if leck_bundle is None:
-                    continue
-                leck_p = self.cache.put_bytes(ArtifactKind.LECK_RECORD, ckey, leck_bundle)
-                artifact_paths[(ckey, ArtifactKind.LECK_RECORD)] = leck_p
-                new_artifacts.append(
-                    ArtifactDescriptor(
-                        cache_key=ckey,
-                        module=mod,
-                        kind=ArtifactKind.LECK_RECORD,
-                        size_bytes=len(leck_bundle),
-                        sha256=sha256_file(leck_p),
-                        md5_b64=md5_b64_file(leck_p),
-                        is_dep_rebuild=(mod in lease.external_dag),
+                for mod, ckey in all_keys.items():
+                    leck_dst = self.cache.path_for(ArtifactKind.LECK_RECORD, ckey)
+                    size = export_module_leck_bundle_to_file(leck_store, mod, leck_dst, compresslevel=1)
+                    if size is None:
+                        continue
+                    sha_hex, md5_b64 = sha256_and_md5_b64_file(leck_dst)
+                    published.append(
+                        (
+                            (ckey, ArtifactKind.LECK_RECORD),
+                            leck_dst,
+                            ArtifactDescriptor(
+                                cache_key=ckey,
+                                module=mod,
+                                kind=ArtifactKind.LECK_RECORD,
+                                size_bytes=size,
+                                sha256=sha_hex,
+                                md5_b64=md5_b64,
+                                is_dep_rebuild=(mod in lease.external_dag),
+                            ),
+                        )
                     )
-                )
+                return published
+
+            for key_pair, art_path, desc in await asyncio.to_thread(_publish_accepted_artifacts):
+                artifact_paths[key_pair] = art_path
+                new_artifacts.append(desc)
 
         return (
             JobResultRequest(
@@ -955,27 +988,41 @@ class WorkerAgent:
     ) -> None:
         uploaded: list[UploadedItem] = []
         mod_map = artifact_modules or {}
-        for g in grants:
-            path = artifact_paths.get((g.cache_key, g.kind))
-            if path is None or not path.is_file():
-                continue
-            data = path.read_bytes()
-            rel = self._master_relative_storage_path(g.url)
-            if rel is not None:
-                resp = await self._client.put(rel, content=data, headers=g.headers)
-            else:
-                async with httpx.AsyncClient(timeout=300.0) as ext:
-                    resp = await ext.put(g.url, content=data, headers=g.headers)
-            if resp.status_code in (200, 201):
-                uploaded.append(
-                    UploadedItem(
-                        cache_key=g.cache_key,
-                        kind=g.kind,
-                        module=mod_map.get((g.cache_key, g.kind), ""),
-                        size_bytes=len(data),
-                        sha256=sha256_bytes(data),
+
+        async def _stream_file(p: Path):
+            def _read_next(fh: Any) -> bytes:
+                return fh.read(1024 * 1024)
+
+            with p.open("rb") as fh:
+                while True:
+                    chunk = await asyncio.to_thread(_read_next, fh)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        async with httpx.AsyncClient(timeout=600.0) as ext:
+            for g in grants:
+                path = artifact_paths.get((g.cache_key, g.kind))
+                if path is None or not path.is_file():
+                    continue
+                size_bytes = path.stat().st_size
+                sha_hex = await asyncio.to_thread(sha256_file, path)
+                headers = {**g.headers, "Content-Length": str(size_bytes)}
+                rel = self._master_relative_storage_path(g.url)
+                if rel is not None:
+                    resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
+                else:
+                    resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
+                if resp.status_code in (200, 201):
+                    uploaded.append(
+                        UploadedItem(
+                            cache_key=g.cache_key,
+                            kind=g.kind,
+                            module=mod_map.get((g.cache_key, g.kind), ""),
+                            size_bytes=size_bytes,
+                            sha256=sha_hex,
+                        )
                     )
-                )
         if uploaded:
             await self._client.post(
                 f"/api/worker/v1/jobs/{job_id}/cache-uploaded",
