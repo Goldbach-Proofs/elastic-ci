@@ -208,6 +208,47 @@ class ProofRepoManager:
             proc.wait(timeout=15)
         return graph, hashes
 
+    def read_all_local_sources(self) -> dict[str, bytes]:
+        """Batch-read all `lean/Conjectures/**/*.lean` blobs from local bare git without network fetch."""
+        sources: dict[str, bytes] = {}
+        if not (self.git_dir / "HEAD").is_file():
+            return sources
+        branch = self.cfg.target_branch
+        try:
+            rev = self._run_git(["rev-parse", f"refs/heads/{branch}^{{commit}}"]).decode().strip()
+            raw = self._run_git(["ls-tree", "-r", "-z", rev, "--", "lean/Conjectures"])
+        except RuntimeError:
+            return sources
+        entries: list[tuple[str, bytes]] = []
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            header, name_b = entry.split(b"\t", 1)
+            if header.startswith(b"100") and name_b.endswith(b".lean"):
+                entries.append((os.fsdecode(name_b), header.split()[2]))
+        if not entries:
+            return sources
+        proc = subprocess.Popen(
+            ["git", "--git-dir", str(self.git_dir), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            for rel, blob_id in entries:
+                proc.stdin.write(blob_id + b"\n")
+                proc.stdin.flush()
+                meta_line = proc.stdout.readline().split()
+                if len(meta_line) < 3 or meta_line[1] != b"blob":
+                    continue
+                data = proc.stdout.read(int(meta_line[2]))
+                proc.stdout.read(1)
+                sources[module_from_relpath(rel)] = data
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=15)
+        return sources
+
     def read_module_source(self, module: str) -> tuple[str, bytes, str] | None:
         """Read authoritative .lean bytes from static blobs or bare git. Returns (relpath, bytes, sha256)."""
         rel = relpath_from_module(module)
