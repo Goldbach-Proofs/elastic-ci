@@ -16,7 +16,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 from lean_dep_cache import OUTSIDE_IMPORT, compile_cached, context as cache_context, key as cache_key
-from lean_dep_cache import proof_base_revision, store_cached
+from lean_dep_cache import native_build_id, store_cached
 from verdict_manifest import MODULE, PROOF_MODULE, build_manifest, module_path, trusted_source
 
 PROOF_CPUS = 4
@@ -228,11 +228,7 @@ def verify(file, work, project, toolchain, ownership_check, *, on_container=None
         build_id = f"goldbach-olean-v2:{IMAGE}:{cpus}".encode()
     else:
         cache = native_cache
-        build_id = f"goldbach-olean-native-v1:{cpus}:".encode()
-        if cache is not None:
-            with (toolchain / "bin/lean").open("rb") as stream:
-                build_id += hashlib.file_digest(stream, "sha256").digest()
-            build_id += proof_base_revision(project.parent).read_bytes()
+        build_id = native_build_id(toolchain, cpus) if cache is not None else b""
     context = cache_context(project, work, build_id) if cache else None
     keys = {}
     for name in dependencies:

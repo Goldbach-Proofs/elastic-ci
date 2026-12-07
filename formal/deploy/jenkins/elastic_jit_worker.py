@@ -116,13 +116,17 @@ def execute(raw):
             with sqlite3.connect(SLOT/'receipts.sqlite') as db:
                 db.execute('CREATE TABLE IF NOT EXISTS intake(job TEXT,shadow INTEGER,started INTEGER,sync REAL,PRIMARY KEY(job,shadow))')
                 db.execute('INSERT OR IGNORE INTO intake VALUES (?,?,?,?)',(str(request['job']),int(bool(request.get('shadow'))),int(time.time()),sync_seconds))
-            from goldbach_cache_pool import dependency_keys
-            profile=f"goldbach-olean-native-v1:{len(os.sched_getaffinity(0))}:".encode()+bytes.fromhex(jit.file_hash(TC/'bin/lean'))+(stage/'PROOF_MERGE_REVISION').read_bytes()
+            from lean_dep_cache import dependency_keys, native_build_id
+            profile=native_build_id(TC,len(os.sched_getaffinity(0)))
             candidates=[SLOT/'cache'/(k+'.olean') for k in dependency_keys(stage,work,profile).values()]
             missing_before=[p for p in candidates if not p.exists()]
             result=overflow_worker.handle(jit.encoded(inner),stage,TC,OWN,SLOT/'native.lock',native=True,
                                           native_cache=SLOT/'cache',certificate_path=leaf)
-            if result['status']!='accepted':return dict(common,status=result['status'])
+            if result['status']!='accepted':
+                reply=dict(common,status=result['status'])
+                if result['status']=='rejected' and result.get('reason'):
+                    reply['reason']=str(result['reason'])[:500]
+                return reply
             ctx=jit.binding(request['job'],attempt,common['request_sha256'],work,l0,actual)
             message=root/'message';message.write_bytes(cert.signed_bytes(ctx,NODE,leaf))
             signature=subprocess.check_output(['openssl','pkeyutl','-sign','-rawin','-inkey',str(KEY),'-in',str(message)],timeout=5)

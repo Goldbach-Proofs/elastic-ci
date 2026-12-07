@@ -7,7 +7,7 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 
-ELASTIC_MEMORY_BYTES = 15_247_130_624  # 14.2 GiB, rounded down to 4 KiB.
+ELASTIC_MEMORY_BYTES = 16 * 1024**3  # 16 GiB, aligned with main CI (--memory 16g).
 ELASTIC_PRESSURE_BYTES = 13 * 1024**3
 ELASTIC_SWAP_BYTES = 5 * 1024**3
 CPU_TOPOLOGY = Path("/sys/devices/system/cpu")
@@ -107,7 +107,7 @@ class NativeSandbox:
                             break
                         except subprocess.TimeoutExpired:
                             if host_used_bytes() >= ELASTIC_MEMORY_BYTES:
-                                raise NativeOutOfMemory("Host reached the 14.2 GiB limit")
+                                raise NativeHostPressure("Host reached the 16 GiB memory ceiling")
                 except BaseException:
                     self._systemctl("stop", unit)
                     process.kill()

@@ -20,7 +20,13 @@ from pathlib import Path
 
 import verify_proof
 from elastic_native import NativeHostPressure, NativeOutOfMemory, distinct_core_cpus, host_under_pressure
-from lean_dep_cache import COMMUNITY_CACHE_LIMIT, proof_base_revision, prune_community
+from lean_dep_cache import (
+    COMMUNITY_CACHE_LIMIT,
+    dependency_keys,
+    native_build_id,
+    proof_base_revision,
+    prune_community,
+)
 from verdict_manifest import GRH_MODULE, MODULE, PROOF_MODULE, module_path
 
 
@@ -31,7 +37,6 @@ MAX_PROOF = 2 * 1024 * 1024
 ELASTIC_MAX_PROOF = 512 * 1024
 MAX_RESULT = 512 * 1024
 ELASTIC_PROOF_CPUS = 8
-ELASTIC_RETRY_CPUS = 2
 ELASTIC_CASE_SECONDS = 120 * 60
 ELASTIC_CLEANUP_SECONDS = 60
 CI_PHASE_MULTIPLIER = 3
@@ -45,7 +50,7 @@ CI_GRH_KPROOF_EXPORT_SECONDS = 600
 CONTROLLER = Path(__file__).resolve().parent
 UNSTARTED = {"busy", "baseline_mismatch", "unsupported_task"}
 RETRYABLE = UNSTARTED | {"resource_limit", "infrastructure_error"}
-RESOURCE_FAILURES = ("REJECTED (memory):", "REJECTED (timeout):")
+RESOURCE_FAILURES = ("REJECTED (timeout):",)
 
 
 def encoded(value):
@@ -116,10 +121,6 @@ def handle(raw, base, toolchain, ownership_check, lock_path, *, memory_gib=16, n
             info = native_cache.stat()
             if native_cache.is_symlink() or not native_cache.is_dir() or info.st_uid != 0 or info.st_mode & 0o022:
                 return {**receipt, "status": "infrastructure_error"}
-            if not prune_community(native_cache):
-                return {**receipt, "status": "resource_limit", "reason": "Elastic cache disk is below its free-space floor"}
-        if native and shutil.disk_usage(tempfile.gettempdir()).free < COMMUNITY_CACHE_LIMIT:
-            return {**receipt, "status": "resource_limit", "reason": "Elastic job disk is below its free-space floor"}
         with tempfile.TemporaryDirectory(prefix="goldbach-overflow-") as directory:
             work = Path(directory)
             for name in PREPARED_FILES:
@@ -156,7 +157,14 @@ def handle(raw, base, toolchain, ownership_check, lock_path, *, memory_gib=16, n
                     logging.warning("CPU topology is unavailable; using the available logical CPUs", exc_info=True)
             available_cpus = cpu_affinity or logical_cpus
             primary_cpus = len(available_cpus) if available_cpus else ELASTIC_PROOF_CPUS
-            retry_cpus = min(ELASTIC_RETRY_CPUS, max(1, primary_cpus - 1))
+            protected_keys = ()
+            if native_cache is not None:
+                with suppress(OSError, ValueError):
+                    protected_keys = tuple(dependency_keys(base, work, native_build_id(toolchain, primary_cpus)).values())
+                if not prune_community(native_cache, protected=protected_keys):
+                    return {**receipt, "status": "resource_limit", "reason": "Elastic cache disk is below its free-space floor"}
+            if native and shutil.disk_usage(tempfile.gettempdir()).free < COMMUNITY_CACHE_LIMIT:
+                return {**receipt, "status": "resource_limit", "reason": "Elastic job disk is below its free-space floor"}
 
             def track_container(name, started):
                 if started:
@@ -182,21 +190,16 @@ def handle(raw, base, toolchain, ownership_check, lock_path, *, memory_gib=16, n
                         from goldbach_cache_pool import prime
 
                         prime(native_cache, work, base, toolchain, primary_cpus, payload["cache_plan"])
-                    try:
-                        manifest = verify_attempt(work, primary_cpus, native_deadline=deadline,
-                                                  native_cache=native_cache)
-                    except NativeOutOfMemory:
-                        with tempfile.TemporaryDirectory(prefix="goldbach-overflow-retry-") as retry:
-                            replay = Path(retry)
-                            for name in PREPARED_FILES:
-                                shutil.copyfile(work / name, replay / name)
-                            manifest = verify_attempt(replay, retry_cpus, native_deadline=deadline,
-                                                      native_cache=native_cache)
+                    manifest = verify_attempt(work, primary_cpus, native_deadline=deadline,
+                                              native_cache=native_cache)
                 else:
                     manifest = verify_attempt(work, ELASTIC_PROOF_CPUS, job_deadline=deadline)
             except NativeOutOfMemory:
-                threads = "one thread" if retry_cpus == 1 else "two threads"
-                return {**receipt, "status": "resource_limit", "reason": f"Elastic replay exceeded its memory limit at {threads}"}
+                return {
+                    **receipt,
+                    "status": "rejected",
+                    "reason": f"REJECTED (memory): Lean compilation exceeded the {memory_gib} GiB memory limit",
+                }
             except NativeHostPressure:
                 return {**receipt, "status": "resource_limit", "reason": "Host memory pressure paused elastic replay"}
             except verify_proof.ProofRejected as exc:
@@ -218,7 +221,7 @@ def handle(raw, base, toolchain, ownership_check, lock_path, *, memory_gib=16, n
             finally:
                 if native_cache is not None:
                     try:
-                        prune_community(native_cache)
+                        prune_community(native_cache, protected=protected_keys)
                     except OSError:
                         logging.warning("Unable to trim the elastic community cache", exc_info=True)
             return {**receipt, "status": "accepted", "manifest": manifest}

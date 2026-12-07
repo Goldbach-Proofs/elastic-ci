@@ -14,11 +14,18 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from lean_dep_cache import COMMUNITY_CACHE_LIMIT, context, key, proof_base_revision, prune_community
+from lean_dep_cache import (
+    COMMUNITY_CACHE_LIMIT,
+    context,
+    dependency_keys,
+    key,
+    native_build_id,
+    prune_community,
+)
 
 BUCKET = os.environ["GOLDBACH_OSS_BUCKET"]
 ENDPOINT = os.environ["GOLDBACH_OSS_INTERNAL_ENDPOINT"]
@@ -112,20 +119,6 @@ def hash_file(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def dependency_keys(base, work, build_id):
-    from verdict_manifest import PROOF_MODULE, module_path
-
-    project = base / "lean"
-    digest = context(project, work, build_id)
-    dependencies = {}
-    for name in (work / "outside-build-order.txt").read_text().splitlines():
-        if not PROOF_MODULE.fullmatch(name) or name in dependencies:
-            raise ValueError("Invalid prepared community dependency")
-        source = (project / module_path(name)).read_bytes()
-        dependencies[name] = key(digest, name, source, dependencies)
-    return dependencies
-
-
 def main_build_id(image, threads):
     if not re.fullmatch(r"[a-zA-Z0-9._/:-]+@sha256:[0-9a-f]{64}", image) or threads not in (6, 16):
         raise ValueError("Unknown authoritative Lean cache profile")
@@ -161,7 +154,7 @@ def plan(device_state, signer, base, work, toolchain, *, image, threads):
 
 
 def prime(cache, work, base, toolchain, cpus, offer):
-    """Recompute trusted native aliases, fetch missing objects and leave cold work buildable."""
+    """Recompute trusted native aliases, fetch missing .olean objects and protect active inputs."""
     stats = {"local": 0, "remote": 0, "miss": 0, "errors": 0}
     started = time.monotonic()
     try:
@@ -169,8 +162,7 @@ def prime(cache, work, base, toolchain, cpus, offer):
         if offer["schema"] != 1 or offer["lean_sha256"] != lean.hex() or len(offer["objects"]) > PLAN_LIMIT_OBJECTS:
             raise ValueError("Cache plan toolchain or schema mismatch")
         main = dependency_keys(base, work, main_build_id(offer["image"], offer["threads"]))
-        build_id = f"goldbach-olean-native-v1:{cpus}:".encode() + lean + proof_base_revision(base).read_bytes()
-        native = dependency_keys(base, work, build_id)
+        native = dependency_keys(base, work, native_build_id(toolchain, cpus))
         aliases = {main[name]: native[name] for name in main}
         choices = {}
         for item in offer["objects"]:
@@ -184,11 +176,7 @@ def prime(cache, work, base, toolchain, cpus, offer):
         LOG.warning("Ignoring unusable cache plan (%s)", type(error).__name__)
         return {**stats, "errors": 1}
 
-    # Dependency certificates remain keyed by their authoritative build profile.
-    resident = cache / "kproof"
-    resident.mkdir(mode=0o700, exist_ok=True)
-    if resident.is_symlink() or not resident.is_dir():
-        raise ValueError("Invalid resident certificate cache directory")
+    protected = set(native.values())
     space = os.statvfs(cache)
     budget = min(PLAN_LIMIT_BYTES, max(0, space.f_bavail * space.f_frsize - COMMUNITY_CACHE_LIMIT))
     fetches = []
@@ -196,16 +184,13 @@ def prime(cache, work, base, toolchain, cpus, offer):
         filename = native_key + ".olean"
         existing = cache / filename
         if existing.is_file() and not existing.is_symlink():
+            with suppress(OSError):
+                os.utime(existing)
             stats["local"] += 1
         elif (main_key, "olean") in choices:
             fetches.append((cache, filename, choices[main_key, "olean"]))
         else:
             stats["miss"] += 1
-        if (main_key, "kproof") in choices:
-            filename = main_key + ".kproof"
-            item = choices[main_key, "kproof"]
-            if item["record"]["size"] <= RESIDENT_OBJECT_BYTES and not (resident / filename).is_file():
-                fetches.append((resident, filename, item))
 
     try:
         accepted = []
@@ -213,7 +198,7 @@ def prime(cache, work, base, toolchain, cpus, offer):
             if budget >= item["record"]["size"]:
                 budget -= item["record"]["size"]
                 accepted.append((target, filename, item))
-            elif target == cache:
+            else:
                 stats["miss"] += 1
 
         def fetch(job):
@@ -224,10 +209,9 @@ def prime(cache, work, base, toolchain, cpus, offer):
                 return target, "errors"
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for target, outcome in pool.map(fetch, accepted):
-                if target == cache or outcome == "errors":
-                    stats[outcome] += 1
-        prune_community(cache)
+            for _, outcome in pool.map(fetch, accepted):
+                stats[outcome] += 1
+        prune_community(cache, protected=protected)
     finally:
         LOG.info("Goldbach dependency cache prefetch %s", json.dumps({**stats,
                  "elapsed_seconds": round(time.monotonic() - started, 3)}))

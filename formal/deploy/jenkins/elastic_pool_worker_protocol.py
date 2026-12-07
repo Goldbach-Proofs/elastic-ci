@@ -67,6 +67,8 @@ def main():
         result=overflow_worker.handle(raw,base,TOOLCHAIN,SLOT/'controller/build-ownership.sh',LOCK,
                                       native=True,native_cache=SLOT/'cache',certificate_path=leaf)
         output={k:result[k] for k in ('job','attempt','request_sha256','status')}
+        if result['status']=='rejected' and result.get('reason'):
+            output['reason']=str(result['reason'])[:500]
         if result['status']=='accepted':
             assert leaf.is_file()
             message=work/'signed-message'

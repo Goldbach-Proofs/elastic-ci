@@ -7,7 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from elastic_native import NativeOutOfMemory, distinct_core_cpus
+from elastic_native import (
+    ELASTIC_MEMORY_BYTES,
+    NativeHostPressure,
+    NativeOutOfMemory,
+    NativeSandbox,
+    distinct_core_cpus,
+)
 from overflow_worker import PREPARED_FILES, dispatch, encoded, handle
 from verify_proof import ProofRejected, verify as verify_source
 
@@ -72,7 +78,7 @@ class OverflowWorkerTests(unittest.TestCase):
         self.assertEqual(verify.call_args.kwargs["kernel_seconds"], 13500)
         self.assertEqual(verify.call_args.kwargs["kproof_export_seconds"], 1800)
 
-    def test_native_worker_retries_confirmed_oom_once_in_a_fresh_workspace(self):
+    def test_native_worker_rejects_confirmed_oom_without_two_core_retry(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         files = dict.fromkeys(PREPARED_FILES, b"")
         files.update({"proof.lean": b"example : True := trivial\n",
@@ -83,45 +89,97 @@ class OverflowWorkerTests(unittest.TestCase):
 
         def oom(_file, work, *_args, cpus, native_deadline, **_kwargs):
             self.assertEqual((work / "proof.lean").read_bytes(), files["proof.lean"])
-            self.assertFalse((work / "partial").exists())
-            (work / "partial").touch()
             attempts.append((work, cpus, native_deadline))
             raise NativeOutOfMemory()
 
+        fake_usage = type("Usage", (), {"total": 100 * 1024**3, "used": 0, "free": 50 * 1024**3})()
+
         with (patch("overflow_worker.baseline", return_value="matching"),
               patch("overflow_worker.host_under_pressure", return_value=False),
+              patch("overflow_worker.shutil.disk_usage", return_value=fake_usage),
               patch("overflow_worker.os.sched_getaffinity", return_value=range(8), create=True),
               patch("overflow_worker.verify_proof.verify", side_effect=oom)):
-            self.assertEqual(handle(payload, root, root, root, root / "worker.lock", native=True)["status"],
-                             "resource_limit")
-        self.assertEqual([attempt[1] for attempt in attempts], [8, 2])
-        self.assertNotEqual(attempts[0][0], attempts[1][0])
-        self.assertEqual(attempts[0][2], attempts[1][2])
+            receipt = handle(payload, root, root, root, root / "worker.lock", native=True)
+        self.assertEqual(receipt["status"], "rejected")
+        self.assertTrue(receipt["reason"].startswith("REJECTED (memory):"))
+        self.assertIn("16 GiB", receipt["reason"])
+        self.assertEqual([attempt[1] for attempt in attempts], [8])
 
         attempts.clear()
         with (patch("overflow_worker.baseline", return_value="matching"),
               patch("overflow_worker.host_under_pressure", return_value=False),
-              patch("overflow_worker.os.sched_getaffinity", return_value=range(4), create=True),
-              patch("overflow_worker.verify_proof.verify", side_effect=oom)):
-            self.assertEqual(handle(payload, root, root, root, root / "worker.lock", native=True)["status"],
-                             "resource_limit")
-        self.assertEqual([attempt[1] for attempt in attempts], [4, 2])
-
-        attempts.clear()
-
-        def pinned_oom(*args, native_cpu_affinity, **kwargs):
-            self.assertEqual(native_cpu_affinity, (0, 2)[:kwargs["cpus"]])
-            return oom(*args, **kwargs)
-
-        with (patch("overflow_worker.baseline", return_value="matching"),
-              patch("overflow_worker.host_under_pressure", return_value=False),
+              patch("overflow_worker.shutil.disk_usage", return_value=fake_usage),
               patch("overflow_worker.os.sched_getaffinity", return_value=range(4), create=True),
               patch("overflow_worker.distinct_core_cpus", return_value=(0, 2)),
-              patch("overflow_worker.verify_proof.verify", side_effect=pinned_oom)):
-            self.assertEqual(handle(payload, root, root, root, root / "worker.lock", native=True,
-                                    one_thread_per_core=True)["status"], "resource_limit")
-        self.assertEqual([attempt[1] for attempt in attempts], [2, 1])
-        self.assertEqual(attempts[0][2], attempts[1][2])
+              patch("overflow_worker.verify_proof.verify", side_effect=oom)):
+            receipt = handle(payload, root, root, root, root / "worker.lock", native=True,
+                             one_thread_per_core=True)
+        self.assertEqual(receipt["status"], "rejected")
+        self.assertEqual([attempt[1] for attempt in attempts], [2])
+
+        # Host memory pressure remains retryable (resource_limit), never terminal rejected.
+        with (patch("overflow_worker.baseline", return_value="matching"),
+              patch("overflow_worker.host_under_pressure", return_value=False),
+              patch("overflow_worker.shutil.disk_usage", return_value=fake_usage),
+              patch("overflow_worker.os.sched_getaffinity", return_value=range(8), create=True),
+              patch("overflow_worker.verify_proof.verify", side_effect=NativeHostPressure("host pressure"))):
+            receipt = handle(payload, root, root, root, root / "worker.lock", native=True)
+        self.assertEqual(receipt["status"], "resource_limit")
+
+        # Memory ProofRejected is terminal; timeout ProofRejected remains resource_limit.
+        with (patch("overflow_worker.baseline", return_value="matching"),
+              patch("overflow_worker.verify_proof.verify",
+                    side_effect=ProofRejected("REJECTED (memory): Lean compilation exceeded the 16 GiB memory or time limit"))):
+            self.assertEqual(handle(payload, root, root, root, root / "worker.lock")["status"], "rejected")
+        with (patch("overflow_worker.baseline", return_value="matching"),
+              patch("overflow_worker.verify_proof.verify",
+                    side_effect=ProofRejected("REJECTED (timeout): Lean compilation exceeded the 60-minute time limit"))):
+            self.assertEqual(handle(payload, root, root, root, root / "worker.lock")["status"], "resource_limit")
+
+    def test_native_sandbox_distinguishes_host_pressure_from_cgroup_oom(self):
+        self.assertEqual(ELASTIC_MEMORY_BYTES, 16 * 1024**3)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sandbox = NativeSandbox(root, root, root, root, root, root, "/project", 8, deadline=10**12)
+        self.assertIn(f"MemoryMax={16 * 1024**3}", sandbox.command)
+
+        class FakeProc:
+            returncode = 137
+
+            def __init__(self, side_effects):
+                self._effects = list(side_effects)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def communicate(self, timeout=None):
+                if self._effects:
+                    nxt = self._effects.pop(0)
+                    if isinstance(nxt, BaseException):
+                        raise nxt
+                    return nxt
+                return ("", "")
+
+            def kill(self):
+                pass
+
+        # Host reaching 16 GiB raises retryable NativeHostPressure, NOT terminal NativeOutOfMemory.
+        with (patch("elastic_native.host_under_pressure", return_value=False),
+              patch("elastic_native.host_used_bytes", return_value=ELASTIC_MEMORY_BYTES),
+              patch("elastic_native.subprocess.Popen",
+                    return_value=FakeProc([subprocess.TimeoutExpired("cmd", 1)])),
+              patch.object(NativeSandbox, "_systemctl", return_value="")):
+            with self.assertRaises(NativeHostPressure):
+                sandbox.run("/toolchain/bin/lean", [], 60)
+
+        # Confirmed systemd cgroup oom-kill raises terminal NativeOutOfMemory.
+        with (patch("elastic_native.host_under_pressure", return_value=False),
+              patch("elastic_native.subprocess.Popen", return_value=FakeProc([("", "")])),
+              patch.object(NativeSandbox, "_systemctl", side_effect=["oom-kill", ""])):
+            with self.assertRaises(NativeOutOfMemory):
+                sandbox.run("/toolchain/bin/lean", [], 60)
 
     def test_source_replay_passes_each_limit_to_the_sandbox(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
