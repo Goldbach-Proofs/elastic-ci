@@ -191,14 +191,12 @@ async def test_import_legacy_mirror_cache_matches_and_registers(tmp_path: Path) 
     (lean_root / "lake-manifest.json").write_text('{"version":"1.1.0"}\n', encoding="utf-8")
     (lean_root / "lakefile.toml").write_text('name = "goldbach"\n', encoding="utf-8")
     (base_lib / "ResearchSupport" / "Defs.olean").write_bytes(b"defs-olean")
-    (base_lib / "Mathlib.olean").write_bytes(b"mathlib-olean")
 
     src_a = b"import Mathlib\nimport ResearchSupport.Defs\ntheorem a : True := trivial\n"
     src_b = b"import Conjectures.CITest.A\ntheorem b : True := a\n"
 
-    image = "docker.m.daocloud.io/jenkins/jenkins@sha256:testimage"
-    bid = f"goldbach-olean-v2:{image}:16".encode()
-    ctx = compute_legacy_context(lean_root, bid, ["Mathlib", "ResearchSupport.Defs"])
+    # Match live production v3 key formula (build_id = b"goldbach-olean-v3", project-only base scope)
+    ctx = compute_legacy_context(lean_root, b"goldbach-olean-v3", ["ResearchSupport.Defs"])
     lkey_a = compute_legacy_dep_key(ctx, "Conjectures.CITest.A", src_a, {})
     lkey_b = compute_legacy_dep_key(ctx, "Conjectures.CITest.B", src_b, {"Conjectures.CITest.A": lkey_a})
 
@@ -230,8 +228,6 @@ async def test_import_legacy_mirror_cache_matches_and_registers(tmp_path: Path) 
             "Conjectures.CITest.B": src_b,
             "Conjectures.CITest.Unmatched": b"import Mathlib\ntheorem u : True := trivial\n",
         },
-        legacy_images=(image,),
-        legacy_threads=(16,),
     )
     assert stats.total_modules == 3
     assert stats.matched == 2
@@ -249,8 +245,6 @@ async def test_import_legacy_mirror_cache_matches_and_registers(tmp_path: Path) 
             "Conjectures.CITest.A": src_a,
             "Conjectures.CITest.B": src_b,
         },
-        legacy_images=(image,),
-        legacy_threads=(16,),
     )
     assert stats2.matched == 2
     assert stats2.registered == 0
@@ -278,12 +272,11 @@ async def test_local_side_by_side_leck_cache_and_legacy_dir_hardlink_reuse(tmp_p
     (lean_root / "lake-manifest.json").write_text('{"version":"1.1.0"}\n', encoding="utf-8")
     (lean_root / "lakefile.toml").write_text('name = "goldbach"\n', encoding="utf-8")
     (base_lib / "ResearchSupport" / "Defs.olean").write_bytes(b"defs-olean")
-    (base_lib / "Mathlib.olean").write_bytes(b"mathlib-olean")
 
     src_a = b"import Mathlib\nimport ResearchSupport.Defs\ntheorem a : True := trivial\n"
     image = "docker.m.daocloud.io/jenkins/jenkins@sha256:testimage"
     bid = f"goldbach-olean-v2:{image}:6".encode()
-    ctx = compute_legacy_context(lean_root, bid, ["Mathlib", "ResearchSupport.Defs"])
+    ctx = compute_legacy_context(lean_root, bid, ["ResearchSupport.Defs"])
     lkey_a = compute_legacy_dep_key(ctx, "Conjectures.CITest.LocalHit", src_a, {})
 
     legacy_dir = tmp_path / "legacy-deps"

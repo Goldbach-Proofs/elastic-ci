@@ -2,15 +2,20 @@
 # 复制到 /etc/goldbach-ci-v4/worker.toml
 
 work_dir = "/var/lib/goldbach-ci-v4/work"
-# 同机多个 Worker 指向同一个共享缓存目录，编译好的 .olean 0ms 互相复用
+# 同机多个 Worker 指向同一个共享缓存目录，编译好的 .olean/.leck.tar.gz 0ms 互相复用
 cache_dir = "/var/lib/goldbach-ci-v4/cache"
 base_dir = "/var/lib/goldbach-ci-v4/base"
-max_cache_gb = 100.0
-min_free_disk_gb = 5.0
+# 预留 >= 250 GiB 容纳硬链接复用的老缓存与增量产物（避免首次 LRU 淘汰预热缓存）
+max_cache_gb = 250.0
+min_free_disk_gb = 10.0
 
 # Linux 生产默认用 systemd-run cgroup v2 硬墙；本地 Windows/无 systemd 开发调试改为 "subprocess"
 sandbox = "systemd"
 sandbox_user = "goldbach-sandbox"
+# 若复用主 CI 现成工具链，可填绝对路径，例如：
+# lean_bin = "/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean"
+# leck_bin = "/opt/goldbach-ci/checker-releases/leck-036-bc079c289-pr8178/bundle/leck"
+# leck_worker_bin = "/opt/goldbach-ci/checker-releases/leck-036-bc079c289-pr8178/bundle/leck-worker"
 lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"

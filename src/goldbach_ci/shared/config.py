@@ -19,12 +19,12 @@ class StorageConfig(BaseModel):
     # OSS fields (required when backend == "oss")
     oss_bucket: str = ""
     oss_region: str = "cn-hangzhou"
-    oss_endpoint: str = "https://oss-cn-hangzhou-internal.aliyuncs.com"
+    oss_endpoint: str = "https://oss-cn-hangzhou.aliyuncs.com"
     oss_prefix: str = "maintenance/goldbach-main/ci-v4"
     oss_use_ecs_role: bool = False
     oss_access_key_id: str = ""
     oss_access_key_secret: str = ""
-    presign_ttl_seconds: int = 300
+    presign_ttl_seconds: int = 1800
 
 
 class CacheConfig(BaseModel):
@@ -229,7 +229,7 @@ class WorkerConfig(BaseModel):
     work_dir: str = "/var/lib/goldbach-ci-v4/work"
     cache_dir: str = "/var/lib/goldbach-ci-v4/cache"
     base_dir: str = "/var/lib/goldbach-ci-v4/base"
-    max_cache_gb: float = 100.0
+    max_cache_gb: float = 250.0
     min_free_disk_gb: float = 5.0
 
     # Execution & sandbox

@@ -43,10 +43,10 @@ fsize_mb = 1024
 backend = "oss"
 oss_bucket = "ai4s-artifacts-hz-69e8sdcn"
 oss_region = "cn-hangzhou"
-# 杭州生产机群走内网 Endpoint 免公网流量费；外网测试改为 https://oss-cn-hangzhou.aliyuncs.com
-oss_endpoint = "https://oss-cn-hangzhou-internal.aliyuncs.com"
+# 主 CI 位于校园网/非阿里云机房，默认走公网 Endpoint；仅在阿里云杭州同地域 ECS 时改为 https://oss-cn-hangzhou-internal.aliyuncs.com
+oss_endpoint = "https://oss-cn-hangzhou.aliyuncs.com"
 oss_prefix = "maintenance/goldbach-main/ci-v4"
-presign_ttl_seconds = 300
+presign_ttl_seconds = 1800
 
 [cache]
 remote_sync = true
@@ -54,8 +54,8 @@ max_artifact_upload_mb = 1024
 
 [github_sync]
 enabled = true
-repo = "Goldbach-Proofs/GBPF-DepRebuild"
-remote_url = "https://github.com/Goldbach-Proofs/GBPF-DepRebuild.git"
+repo = "CGandGameEngineLearner/goldbach-proofs"
+remote_url = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
 target_branch = "main"
 local_git_dir = "/var/lib/goldbach-ci-v4/proof-repo.git"
 poll_interval_s = 60
