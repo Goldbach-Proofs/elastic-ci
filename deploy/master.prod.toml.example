@@ -58,6 +58,10 @@ repo = "CGandGameEngineLearner/goldbach-proofs"
 remote_url = "https://github.com/CGandGameEngineLearner/goldbach-proofs.git"
 target_branch = "main"
 local_git_dir = "/var/lib/goldbach-ci-v4/proof-repo.git"
+# GitHub App 私钥认证（直接复用现网 /etc/goldbach-ci/github-app.pem，自动换取短时 installation token）
+app_id = 5932842
+installation_id = 186036038
+private_key_path = "/etc/goldbach-ci/github-app.pem"
 poll_interval_s = 60
 merge_interval_s = 120
 dry_run = false

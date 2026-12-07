@@ -70,7 +70,7 @@ goldbach-ci worker check               --config /etc/goldbach-ci-v4/worker.toml
 goldbach-ci worker run                 --config /etc/goldbach-ci-v4/worker.toml [--skip-preflight]
 ```
 
-> 敏感密钥（`CI_WEB_TOKEN`、`CI_ADMIN_TOKEN`、`CI_WORKER_JWT`、`OSS_ACCESS_KEY_*`、`GITHUB_TOKEN`）**严禁写入 TOML 或命令行参数**，统一通过 `chmod 600` 的 `.env` 文件与 systemd `EnvironmentFile=` 注入。`CI_JWT_SECRET` 默认由 Master 首次启动自动生成并持久化在 `<db_dir>/.jwt_secret`。
+> 敏感密钥（`CI_WEB_TOKEN`、`CI_ADMIN_TOKEN`、`CI_WORKER_JWT`、`OSS_ACCESS_KEY_*`）**严禁写入 TOML 或命令行参数**，统一通过 `chmod 600` 的 `.env` 文件与 systemd `EnvironmentFile=` 注入；GitHub 归档认证直接复用 GitHub App 私钥 `.pem` 文件（`chmod 600`）。`CI_JWT_SECRET` 默认由 Master 首次启动自动生成并持久化在 `<db_dir>/.jwt_secret`。
 
 ---
 

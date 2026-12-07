@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,100 @@ from ..shared.policy import extract_and_validate_tar_gz, module_from_relpath, pa
 
 LOG = logging.getLogger("goldbach_ci.git_repo")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+
+
+def _b64url(raw: bytes) -> bytes:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+
+class GitHubAppAuth:
+    """Repository-scoped GitHub App RS256 JWT -> short-lived installation token authenticator."""
+
+    def __init__(self, *, app_id: int, installation_id: int, private_key_path: Path, repo: str) -> None:
+        self.app_id = app_id
+        self.installation_id = installation_id
+        self.private_key_path = private_key_path
+        self.repo = repo
+        self._lock = threading.RLock()
+        self._token: str | None = None
+        self._expires_at: float = 0.0
+
+    def make_app_jwt(self) -> str:
+        now = int(time.time())
+        header = _b64url(b'{"alg":"RS256","typ":"JWT"}')
+        claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 480, "iss": str(self.app_id)}).encode("ascii"))
+        signing_input = header + b"." + claims
+        signature = subprocess.check_output(
+            ["openssl", "dgst", "-sha256", "-sign", str(self.private_key_path)],
+            input=signing_input,
+            timeout=10,
+        )
+        return (signing_input + b"." + _b64url(signature)).decode("ascii")
+
+    def _repo_short_name(self) -> str:
+        return self.repo.split("/", 1)[-1]
+
+    def get_installation_token(self) -> str:
+        with self._lock:
+            if self._token and time.time() + 60 < self._expires_at:
+                return self._token
+            app_jwt = self.make_app_jwt()
+            headers = {
+                "Authorization": f"Bearer {app_jwt}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "goldbach-ci-v4",
+            }
+            url = f"https://api.github.com/app/installations/{self.installation_id}/access_tokens"
+            payload_full = {
+                "repositories": [self._repo_short_name()],
+                "permissions": {"contents": "write", "pull_requests": "write"},
+            }
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(url, headers=headers, json=payload_full)
+                if resp.status_code == 422:
+                    payload_min = {
+                        "repositories": [self._repo_short_name()],
+                        "permissions": {"contents": "write", "pull_requests": "read"},
+                    }
+                    resp = client.post(url, headers=headers, json=payload_min)
+                resp.raise_for_status()
+                data = resp.json()
+            self._token = str(data["token"])
+            self._expires_at = datetime.fromisoformat(str(data["expires_at"]).replace("Z", "+00:00")).timestamp()
+            return self._token
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._token = None
+            self._expires_at = 0.0
+
+    async def probe_write_access(self, branch: str) -> tuple[bool, str]:
+        try:
+            app_jwt = await asyncio.to_thread(self.make_app_jwt)
+            headers = {
+                "Authorization": f"Bearer {app_jwt}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "goldbach-ci-v4",
+            }
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                inst_resp = await client.get(
+                    f"https://api.github.com/app/installations/{self.installation_id}",
+                    headers=headers,
+                )
+            if inst_resp.status_code != 200:
+                return False, f"GitHub App installation {self.installation_id} returned HTTP {inst_resp.status_code}"
+            perms = inst_resp.json().get("permissions") or {}
+            if perms.get("contents") != "write":
+                return False, f"GitHub App lacks contents:write on {self.repo} (got {perms})"
+            await asyncio.to_thread(self.get_installation_token)
+            pr_perm = perms.get("pull_requests", "none")
+            return (
+                True,
+                f"GitHub App #{self.app_id} verified on {self.repo} "
+                f"(target={branch}, contents=write, pull_requests={pr_perm})",
+            )
+        except Exception as exc:
+            return False, f"GitHub App probe failed for {self.repo}: {exc}"
 
 
 @dataclass
@@ -42,6 +138,21 @@ class ProofRepoManager:
         self._git_lock = threading.RLock()
         self._snapshot = MainGraphSnapshot(main_sha=None, community_graph={}, module_sha256={})
         self._uid_cache: dict[str, int] = {}
+        self._app_auth: GitHubAppAuth | None = (
+            GitHubAppAuth(
+                app_id=cfg.app_id,
+                installation_id=cfg.installation_id,
+                private_key_path=Path(cfg.private_key_path),
+                repo=cfg.repo,
+            )
+            if (cfg.app_id > 0 and cfg.installation_id > 0 and cfg.private_key_path and cfg.repo)
+            else None
+        )
+
+    def _get_auth_token(self) -> str | None:
+        if self._app_auth is None:
+            return None
+        return self._app_auth.get_installation_token()
 
     @property
     def snapshot(self) -> MainGraphSnapshot:
@@ -67,8 +178,9 @@ class ProofRepoManager:
     ) -> bytes:
         full_env = dict(os.environ)
         full_env["GIT_TERMINAL_PROMPT"] = "0"
-        if self.cfg.github_token and self.cfg.remote_url.startswith("https://"):
-            basic = base64.b64encode(f"x-access-token:{self.cfg.github_token}".encode()).decode("ascii")
+        tok = self._get_auth_token() if self.cfg.remote_url.startswith("https://") else None
+        if tok:
+            basic = base64.b64encode(f"x-access-token:{tok}".encode()).decode("ascii")
             full_env["GIT_CONFIG_COUNT"] = "1"
             full_env["GIT_CONFIG_KEY_0"] = "http.extraheader"
             full_env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
@@ -88,8 +200,8 @@ class ProofRepoManager:
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             # Never leak credentials in error logs
-            if self.cfg.github_token:
-                err = err.replace(self.cfg.github_token, "***")
+            if tok:
+                err = err.replace(tok, "***")
             raise RuntimeError(f"git {' '.join(args[:3])} failed (rc={proc.returncode}): {err}")
         return proc.stdout
 
@@ -272,9 +384,10 @@ class ProofRepoManager:
             return None
         if clean in self._uid_cache:
             return self._uid_cache[clean]
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "goldbach-ci-v2"}
-        if self.cfg.github_token:
-            headers["Authorization"] = f"Bearer {self.cfg.github_token}"
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "goldbach-ci-v4"}
+        tok = await asyncio.to_thread(self._get_auth_token)
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(f"https://api.github.com/users/{clean}", headers=headers)
@@ -303,7 +416,7 @@ class ProofRepoManager:
         results: list[dict[str, Any]] = []
         branch = self.cfg.target_branch
         remote = self._auth_remote_url()
-        batch_branch = f"ci-v2/merge-train-{int(time.time())}"
+        batch_branch = f"ci-v4/merge-train-{int(time.time())}"
 
         with tempfile.TemporaryDirectory(prefix="gb-train-") as tmp:
             work = Path(tmp) / "repo"
@@ -440,15 +553,16 @@ class ProofRepoManager:
         head_branch: str,
         base_branch: str,
     ) -> tuple[str | None, int | None, str | None]:
-        if not self.cfg.repo or not self.cfg.github_token:
+        tok = await asyncio.to_thread(self._get_auth_token)
+        if not self.cfg.repo or not tok:
             return None, None, None
         headers = {
-            "Authorization": f"Bearer {self.cfg.github_token}",
+            "Authorization": f"Bearer {tok}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": "goldbach-ci-v2",
+            "User-Agent": "goldbach-ci-v4",
         }
         rows = [
-            "## Goldbach CI v2 Automated Proof Merge Train",
+            "## Goldbach CI v4 Automated Proof Merge Train",
             "",
             f"Batch branch `{head_branch}` ({len(committed)} verified proof(s)).",
             "",
