@@ -925,9 +925,19 @@ class WorkerAgent:
         except Exception as exc:
             LOG.warning("Phase update (%s -> %s) failed: %s", lease.job_id, phase.value, exc)
 
-    async def _download_bytes(self, url: str) -> bytes:
+    def _master_relative_storage_path(self, url: str) -> str | None:
         if url.startswith(self.master_url):
-            rel = url[len(self.master_url) :]
+            return url[len(self.master_url) :]
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(url)
+        if parsed.path.startswith("/api/storage/v1/obj/"):
+            return f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+        return None
+
+    async def _download_bytes(self, url: str) -> bytes:
+        rel = self._master_relative_storage_path(url)
+        if rel is not None:
             resp = await self._client.get(rel)
         else:
             async with httpx.AsyncClient(timeout=120.0) as ext:
@@ -950,8 +960,8 @@ class WorkerAgent:
             if path is None or not path.is_file():
                 continue
             data = path.read_bytes()
-            if g.url.startswith(self.master_url):
-                rel = g.url[len(self.master_url) :]
+            rel = self._master_relative_storage_path(g.url)
+            if rel is not None:
                 resp = await self._client.put(rel, content=data, headers=g.headers)
             else:
                 async with httpx.AsyncClient(timeout=300.0) as ext:

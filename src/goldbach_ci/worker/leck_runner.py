@@ -226,6 +226,15 @@ class LeckRunner:
         lean_path_parts = [str(out_root), *(str(d) for d in base_dirs)]
 
         env = dict(os.environ)
+        lean_path_obj = Path(self.lean_bin)
+        ro_paths = [base_dir]
+        if lean_path_obj.parent != Path(".") and str(lean_path_obj.parent):
+            lean_bin_dir = str(lean_path_obj.parent)
+            cur_path = env.get("PATH", "")
+            parts_p = [p for p in cur_path.split(os.pathsep) if p]
+            if lean_bin_dir not in parts_p:
+                env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+            ro_paths.append(lean_path_obj.parent)
         env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
         env["LECK_WORKER"] = self.leck_worker_bin
         env["LEAN_NUM_THREADS"] = "1"
@@ -308,7 +317,7 @@ class LeckRunner:
             env=env,
             limits=limits,
             timeout_s=effective_timeout,
-            readonly_paths=[base_dir],
+            readonly_paths=ro_paths,
             readwrite_paths=[work_dir, leck_store_dir],
             cancel_event=cancel_event,
         )
