@@ -133,6 +133,38 @@ def test_rejects_unmerged_external_import_and_oversized_closure() -> None:
     assert any(v.code == "external_closure_exceeded" for v in res2.violations)
 
 
+def test_accepts_underscores_and_nested_entry_paths() -> None:
+    archive = make_targz(
+        {
+            "lean/Conjectures/Goldbach/Track_A/Sub_Lemma/Helper_01.lean": b"def h : Nat := 1\n",
+            "lean/Conjectures/Goldbach/Track_A/Sub_Lemma.lean": (
+                b"import Conjectures.Goldbach.Track_A.Sub_Lemma.Helper_01\n"
+                b"theorem Conjectures.Goldbach.Track_A.Sub_Lemma : True := trivial\n"
+            ),
+        }
+    )
+    res = validate_bundle(
+        archive,
+        expected_module="Conjectures.Goldbach.Track_A.Sub_Lemma",
+        expected_entry_file="lean/Conjectures/Goldbach/Track_A/Sub_Lemma.lean",
+        main_community_graph={},
+    )
+    assert res.ok, res.violations
+
+    # Still rejects 7-segment entry paths (exceeds web policy {2,6})
+    too_many = make_targz(
+        {"lean/Conjectures/A/B/C/D/E/F/G.lean": b"theorem t : True := trivial\n"}
+    )
+    res_bad = validate_bundle(
+        too_many,
+        expected_module="Conjectures.A.B.C.D.E.F.G",
+        expected_entry_file="lean/Conjectures/A/B/C/D/E/F/G.lean",
+        main_community_graph={},
+    )
+    assert not res_bad.ok
+    assert any(v.code == "invalid_entry_path" for v in res_bad.violations)
+
+
 def test_rejects_bad_naming_and_deep_nesting() -> None:
     bad_name = make_targz(
         {
