@@ -38,7 +38,7 @@ fsize_mb = 1024
 [storage]
 backend = "local"
 local_dir = "/var/lib/goldbach-ci-smoke/storage"
-presign_ttl_seconds = 300
+presign_ttl_seconds = 1800
 
 [cache]
 # 单机零 OSS 冒烟：Master 不管 .olean 缓存，由同机所有 Worker 共享宿主机本地缓存目录

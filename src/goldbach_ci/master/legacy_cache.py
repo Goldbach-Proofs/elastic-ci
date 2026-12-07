@@ -7,6 +7,9 @@ Supports two zero-recompilation, strictly read-only reuse paths (usable independ
 2. `local_legacy_dir` (`/var/cache/goldbach-lean-deps`) + `target_local_cache` (`/var/lib/goldbach-ci-v4/cache`):
    matches local `{legacy_key_64}.olean` files and hardlinks (zero extra disk, fallback copy across filesystems,
    or `--copy-local` for independent copies) into `target_local_cache/olean/{v4_key}.olean` for instant 0ms hits.
+
+Matches both v3 (`b"goldbach-olean-v3"`) and legacy v2 (`b"goldbach-olean-v2:{image}:{threads}"`) cache keys
+against project-owned base `.olean`s under `<lean_root>/.lake/build/lib/lean` (excluding Mathlib/Std).
 """
 
 from __future__ import annotations
@@ -34,11 +37,11 @@ from .storage import OssStorage, StorageBackend
 LOG = logging.getLogger("goldbach_ci.legacy_cache")
 
 LOCK_FILES = ("lean-toolchain", "lake-manifest.json", "lakefile.toml")
-OUTSIDE_IMPORT_RE = re.compile(rb"^import (Conjectures\.[A-Za-z0-9_.]+)[ \t]*\r?$", re.MULTILINE)
+OUTSIDE_IMPORT_RE = re.compile(rb"(?:^|\A\xef\xbb\xbf)import (Conjectures\.[A-Za-z0-9_.]+)[ \t]*\r?$", re.MULTILINE)
 DEFAULT_LEGACY_IMAGES = (
     "docker.m.daocloud.io/jenkins/jenkins@sha256:4d85f6cf5a8939647921564952d12a5a761f32a3bc520c2f4e5c3cafa7ea660f",
 )
-DEFAULT_LEGACY_THREADS = (6, 16)
+DEFAULT_LEGACY_THREADS = (6, 4, 16)
 
 
 @dataclass
@@ -88,41 +91,54 @@ def load_mirror_olean_index(mirror_db: Path) -> dict[str, dict[str, Any]]:
     return index
 
 
-def _resolve_base_olean(lean_root: Path, module: str) -> Path | None:
-    rel = Path(*module.split(".")).with_suffix(".olean")
-    direct = lean_root / ".lake" / "build" / "lib" / "lean" / rel
-    if direct.is_file():
-        return direct
-    pkgs = lean_root / ".lake" / "packages"
-    if pkgs.is_dir():
-        for pkg_lib in sorted(pkgs.glob("*/.lake/build/lib/lean")):
-            cand = pkg_lib / rel
-            if cand.is_file():
-                return cand
-    return None
+def _load_project_base_digests(lean_root: Path) -> dict[str, bytes]:
+    """Hash all project-owned `.olean` files under `<lean_root>/.lake/build/lib/lean` once."""
+    lib = lean_root / ".lake" / "build" / "lib" / "lean"
+    digests: dict[str, bytes] = {}
+    if not lib.is_dir():
+        return digests
+    for p in sorted(lib.rglob("*.olean")):
+        mod = ".".join(p.relative_to(lib).with_suffix("").parts)
+        digests[mod] = bytes.fromhex(sha256_file(p))
+    return digests
 
 
-def compute_legacy_context(lean_root: Path, build_id: bytes, base_modules: list[str]) -> bytes:
-    """Exact mirror of `lean_dep_cache.context(project, work, build_id)`."""
+def compute_legacy_context(
+    lean_root: Path,
+    build_id: bytes,
+    base_modules: list[str],
+    *,
+    base_digests: dict[str, bytes] | None = None,
+    lock_digests: tuple[bytes, ...] | None = None,
+) -> bytes:
+    """Exact mirror of `lean_dep_cache.PinnedInputs.digest(build_id, scope)`."""
     digest = hashlib.sha256(build_id)
-    for fname in LOCK_FILES:
-        p = lean_root / fname
-        if not p.is_file():
-            raise FileNotFoundError(f"Missing lock file for legacy cache context: {p}")
-        digest.update(hashlib.sha256(p.read_bytes()).digest())
+    if lock_digests is not None:
+        for ld in lock_digests:
+            digest.update(ld)
+    else:
+        for fname in LOCK_FILES:
+            p = lean_root / fname
+            if not p.is_file():
+                raise FileNotFoundError(f"Missing lock file for legacy cache context: {p}")
+            digest.update(hashlib.sha256(p.read_bytes()).digest())
+    lib = lean_root / ".lake" / "build" / "lib" / "lean"
     for mod in sorted(set(base_modules)):
-        art = _resolve_base_olean(lean_root, mod)
-        if art is None:
-            raise FileNotFoundError(f"Missing base .olean for {mod} under {lean_root}")
+        if base_digests is not None and mod in base_digests:
+            mod_hash = base_digests[mod]
+        else:
+            art = lib.joinpath(*mod.split(".")).with_suffix(".olean")
+            if not art.is_file():
+                raise FileNotFoundError(f"Missing project base .olean for {mod} under {lib}")
+            mod_hash = bytes.fromhex(sha256_file(art))
         digest.update(mod.encode("utf-8") + b"\0")
-        digest.update(bytes.fromhex(sha256_file(art)))
+        digest.update(mod_hash)
     return digest.digest()
 
 
 def compute_legacy_dep_key(context_digest: bytes, module: str, source: bytes, earlier_keys: dict[str, str]) -> str:
     """Exact mirror of `lean_dep_cache.key(context_digest, module, source, earlier_keys)`."""
-    digest = hashlib.sha256(context_digest + module.encode("utf-8") + b"\0")
-    digest.update(hashlib.sha256(source).digest())
+    digest = hashlib.sha256(context_digest + module.encode("utf-8") + b"\0" + hashlib.sha256(source).digest())
     for dep_b in OUTSIDE_IMPORT_RE.findall(source):
         dep_name = dep_b.decode("ascii")
         digest.update(bytes.fromhex(earlier_keys[dep_name]))
@@ -178,26 +194,30 @@ async def import_legacy_mirror_cache(
         stats.unmatched = len(community_sources)
         return stats
 
-    # Build community dependency graph & base-import lists per module
+    # Pre-load lock files and project-owned base .olean hashes once
+    lock_digests = tuple(hashlib.sha256((lean_root / fname).read_bytes()).digest() for fname in LOCK_FILES)
+    base_digests = _load_project_base_digests(lean_root)
+
+    # Build community dependency graph & project-owned base imports (strictly excluding Mathlib/Std)
     comm_deps: dict[str, list[str]] = {}
-    base_imps: dict[str, set[str]] = {}
+    proj_imps: dict[str, set[str]] = {}
     for mod, raw in community_sources.items():
         imps = parse_imports_fast(raw.decode("utf-8", errors="replace"))
         comm_deps[mod] = [i for i in imps if i in community_sources]
-        base_imps[mod] = {i for i in imps if not i.startswith("Conjectures.")}
+        proj_imps[mod] = {i for i in imps if i in base_digests}
 
     try:
         topo = list(TopologicalSorter(comm_deps).static_order())
     except CycleError:
         topo = sorted(community_sources)
 
-    # Transitive base imports per module (for accurate legacy context digest)
-    trans_base: dict[str, set[str]] = {}
+    # Transitive project base imports per module (mirrors outside-pinned-imports.json)
+    trans_proj: dict[str, set[str]] = {}
     for mod in topo:
-        bset = set(base_imps[mod]) | {"ResearchSupport.Defs"}
+        bset = set(proj_imps[mod])
         for dep in comm_deps[mod]:
-            bset |= trans_base.get(dep, set())
-        trans_base[mod] = bset
+            bset |= trans_proj.get(dep, set())
+        trans_proj[mod] = bset
 
     # Compute CI v4 deterministic cache keys
     v4_keys: dict[str, str] = {}
@@ -211,49 +231,50 @@ async def import_legacy_mirror_cache(
             direct_import_keys=dep_keys,
         )
 
-    # Memoize legacy context digests keyed by (image, threads, frozenset(base_mods))
-    ctx_cache: dict[tuple[str, int, frozenset[str]], bytes | None] = {}
+    # Ordered list of legacy build IDs, newest v3 first
+    profiles: list[bytes] = [b"goldbach-olean-v3"]
+    for img in legacy_images:
+        for th in legacy_threads:
+            profiles.append(f"goldbach-olean-v2:{img}:{th}".encode())
 
-    def _get_ctx(image: str, threads: int, mods: set[str]) -> bytes | None:
-        ck = (image, threads, frozenset(mods))
+    ctx_cache: dict[tuple[bytes, frozenset[str]], bytes] = {}
+
+    def _get_ctx(bid: bytes, scope: frozenset[str]) -> bytes:
+        ck = (bid, scope)
         if ck not in ctx_cache:
-            bid = f"goldbach-olean-v2:{image}:{threads}".encode()
-            try:
-                ctx_cache[ck] = compute_legacy_context(lean_root, bid, sorted(mods))
-            except FileNotFoundError:
-                ctx_cache[ck] = None
+            ctx_cache[ck] = compute_legacy_context(
+                lean_root,
+                bid,
+                sorted(scope),
+                base_digests=base_digests,
+                lock_digests=lock_digests,
+            )
         return ctx_cache[ck]
 
-    # Try each (image, threads) profile in topological order
-    legacy_keys_by_profile: dict[tuple[str, int], dict[str, str]] = {
-        (img, th): {} for img in legacy_images for th in legacy_threads
-    }
-
+    legacy_keys_by_profile: dict[bytes, dict[str, str]] = {bid: {} for bid in profiles}
     target_olean_dir = (target_local_cache.resolve() / "olean") if target_local_cache is not None else None
 
     for mod in topo:
         raw = community_sources[mod]
         matched_rec: dict[str, Any] | None = None
         matched_local: Path | None = None
-        for img in legacy_images:
-            for th in legacy_threads:
-                prof_map = legacy_keys_by_profile[(img, th)]
-                if any(d not in prof_map for d in comm_deps[mod]):
-                    continue
-                ctx = _get_ctx(img, th, trans_base[mod])
-                if ctx is None:
-                    continue
-                try:
-                    lkey = compute_legacy_dep_key(ctx, mod, raw, prof_map)
-                except KeyError:
-                    continue
-                prof_map[mod] = lkey
-                if matched_rec is None and lkey in mirror_index:
-                    matched_rec = mirror_index[lkey]
-                if matched_local is None and has_local and local_legacy_dir is not None:
-                    cand = local_legacy_dir / f"{lkey}.olean"
-                    if cand.is_file():
-                        matched_local = cand
+        scope = frozenset(trans_proj[mod])
+        for bid in profiles:
+            prof_map = legacy_keys_by_profile[bid]
+            if any(d not in prof_map for d in comm_deps[mod]):
+                continue
+            ctx = _get_ctx(bid, scope)
+            try:
+                lkey = compute_legacy_dep_key(ctx, mod, raw, prof_map)
+            except KeyError:
+                continue
+            prof_map[mod] = lkey
+            if matched_rec is None and lkey in mirror_index:
+                matched_rec = mirror_index[lkey]
+            if matched_local is None and has_local and local_legacy_dir is not None:
+                cand = local_legacy_dir / f"{lkey}.olean"
+                if cand.is_file():
+                    matched_local = cand
 
         if matched_rec is None and matched_local is None:
             stats.unmatched += 1

@@ -159,22 +159,30 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
             base_lean = Path(args.base_dir) / "lean"
-            src_root_lean = Path(args.sources_dir) if args.sources_dir else base_lean
-            if (src_root_lean / "lean" / "Conjectures").is_dir():
-                src_root_lean = src_root_lean / "lean"
-            conjectures_dir = src_root_lean / "Conjectures"
             sources: dict[str, bytes] = {}
-            if conjectures_dir.is_dir():
-                for p in sorted(conjectures_dir.rglob("*.lean")):
-                    rel = "lean/" + p.relative_to(src_root_lean).as_posix()
-                    sources[module_from_relpath(rel)] = p.read_bytes()
+            if args.sources_dir:
+                src_root_lean = Path(args.sources_dir)
+                if (src_root_lean / "lean" / "Conjectures").is_dir():
+                    src_root_lean = src_root_lean / "lean"
+                conjectures_dir = src_root_lean / "Conjectures"
+                if conjectures_dir.is_dir():
+                    for p in sorted(conjectures_dir.rglob("*.lean")):
+                        rel = "lean/" + p.relative_to(src_root_lean).as_posix()
+                        sources[module_from_relpath(rel)] = p.read_bytes()
             elif cfg.github_sync.enabled and Path(cfg.github_sync.local_git_dir, "HEAD").is_file():
+                # Prefer live synced proof-repo.git (contains newest merged modules)
                 repo = ProofRepoManager(cfg.github_sync)
                 repo.sync_main_graph()
                 for mod in repo.snapshot.community_graph:
                     item = repo.read_module_source(mod)
                     if item is not None:
                         sources[mod] = item[1]
+            else:
+                conjectures_dir = base_lean / "Conjectures"
+                if conjectures_dir.is_dir():
+                    for p in sorted(conjectures_dir.rglob("*.lean")):
+                        rel = "lean/" + p.relative_to(base_lean).as_posix()
+                        sources[module_from_relpath(rel)] = p.read_bytes()
 
             store = MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
             storage = build_storage(cfg) if cfg.storage.backend == "oss" else None

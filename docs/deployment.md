@@ -87,7 +87,7 @@ sudo chmod 600 /etc/goldbach-ci-v4/master.env
 - `web_callback_base_url`：Web 接收回调地址（如 `https://www.goldbach.tech/web/ci-v4`）
 - `[storage]`：`backend = "oss"`、`oss_bucket`、`oss_endpoint`（杭州同地域优先内网 Endpoint）、`oss_prefix = "maintenance/goldbach-main/ci-v4"`
 - `[cache]`：`remote_sync = true`、`max_artifact_upload_mb = 1024`
-- `[github_sync]`：`enabled = true`、`repo = "Goldbach-Proofs/GBPF-DepRebuild"`、`target_branch = "main"`、`dry_run = false`
+- `[github_sync]`：`enabled = true`、`repo = "CGandGameEngineLearner/goldbach-proofs"`、`target_branch = "main"`、`dry_run = false`
 
 **四段独立超时预算与资源配额（默认已对齐现网生产 CI 与 Web 公告）**：
 
