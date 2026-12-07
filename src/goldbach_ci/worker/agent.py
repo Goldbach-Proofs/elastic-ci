@@ -44,7 +44,7 @@ from .cache import SharedLocalCache
 from .compiler import DagCompiler
 from .leck_runner import LeckRunner, discover_base_olean_dirs, export_module_leck_bundle, install_leck_bundle
 from .sandbox import SandboxRunner
-from .sysinfo import sample_host_telemetry
+from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 
 LOG = logging.getLogger("goldbach_ci.worker")
 
@@ -81,6 +81,7 @@ class WorkerAgent:
         self._stop = asyncio.Event()
         self._drain = False
         self._current_job: ActiveJobProgress | None = None
+        self._current_job_peak_mem_mb: float = 0.0
         self._current_cancel: asyncio.Event | None = None
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
@@ -131,12 +132,31 @@ class WorkerAgent:
 
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
         telem = sample_host_telemetry(self.work_dir)
+        self_telem = sample_self_process_telemetry()
+        sb_cpu_cores, sb_mem_mb, sb_peak_mb, sb_count = self.sandbox.get_live_usage()
+        worker_cpu_cores = round(self_telem.cpu_cores + sb_cpu_cores, 2)
+        worker_mem_mb = round(self_telem.mem_mb + sb_mem_mb, 1)
+        if self._current_job is not None:
+            self._current_job_peak_mem_mb = round(
+                max(self._current_job_peak_mem_mb, sb_peak_mb, worker_mem_mb), 1
+            )
+            self._current_job.peak_mem_mb = self._current_job_peak_mem_mb
+            worker_peak_mem_mb = self._current_job_peak_mem_mb
+        else:
+            worker_peak_mem_mb = worker_mem_mb
         req = WorkerHeartbeatRequest(
+            hostname=telem.hostname,
             cpu_cores=telem.cpu_cores,
             cpu_pct=telem.cpu_pct,
             mem_used_mb=telem.mem_used_mb,
             mem_total_mb=telem.mem_total_mb,
             disk_free_gb=telem.disk_free_gb,
+            worker_cpu_cores=worker_cpu_cores,
+            worker_mem_mb=worker_mem_mb,
+            worker_peak_mem_mb=worker_peak_mem_mb,
+            active_sandboxes=sb_count,
+            worker_cpu_limit=self.cfg.max_cpus,
+            worker_mem_limit_mb=self.cfg.max_memory_mb,
             lean_version=self.cfg.expected_lean_version,
             leck_version="0.3.6",
             base_snapshot_id=self._base_snapshot_id,
@@ -203,6 +223,7 @@ class WorkerAgent:
         job_id = lease.job_id
         cancel_event = asyncio.Event()
         self._current_cancel = cancel_event
+        self._current_job_peak_mem_mb = 0.0
         self._current_job = ActiveJobProgress(job_id=job_id, lease_token=lease.lease_token, stage="starting")
 
         job_tmp = Path(tempfile.mkdtemp(prefix=f"job-{job_id[:20]}-", dir=self.work_dir))

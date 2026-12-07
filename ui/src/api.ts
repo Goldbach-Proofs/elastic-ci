@@ -30,11 +30,25 @@ export interface StageLatencySummary {
   peak_mem_p95_mb: number | null;
 }
 
+export interface HostTelemetryView {
+  hostname: string;
+  workers_online: number;
+  workers_busy: number;
+  tiers: string[];
+  cpu_cores: number;
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  disk_free_gb: number;
+  sampled_at: string;
+}
+
 export interface PublicStatus {
   service_version: string;
   current_main_sha: string | null;
   target_base_snapshot_id: string | null;
   tiers: TierSummary[];
+  hosts: HostTelemetryView[];
   jobs_24h_total: number;
   jobs_24h_accepted: number;
   jobs_24h_rejected: number;
@@ -59,6 +73,7 @@ export interface AdminOverview extends PublicStatus {
 
 export interface WorkerView {
   worker_id: string;
+  hostname: string;
   trust: "trusted" | "untrusted";
   tier: string;
   jti: string;
@@ -72,6 +87,12 @@ export interface WorkerView {
   mem_used_mb: number;
   mem_total_mb: number;
   disk_free_gb: number;
+  worker_cpu_cores: number;
+  worker_cpu_limit: number;
+  worker_mem_mb: number;
+  worker_peak_mem_mb: number;
+  worker_mem_limit_mb: number;
+  active_sandboxes: number;
   active_job_id: string | null;
   active_stage: string;
   active_progress: string;
