@@ -15,7 +15,7 @@ from .protocol import ResourceLimits
 
 class StorageConfig(BaseModel):
     backend: Literal["local", "oss"] = "local"
-    local_dir: str = "/var/lib/goldbach-ci/storage"
+    local_dir: str = "/var/lib/goldbach-ci-v4/storage"
     # OSS fields (required when backend == "oss")
     oss_bucket: str = ""
     oss_region: str = "cn-hangzhou"
@@ -37,7 +37,7 @@ class GitHubSyncConfig(BaseModel):
     repo: str = ""
     remote_url: str = ""
     target_branch: str = "main"
-    local_git_dir: str = "/var/lib/goldbach-ci/proof-repo.git"
+    local_git_dir: str = "/var/lib/goldbach-ci-v4/proof-repo.git"
     poll_interval_s: int = 60
     merge_interval_s: int = 120
     dry_run: bool = False
@@ -66,8 +66,8 @@ class MasterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8780
     public_url: str = "http://127.0.0.1:8780"
-    db_path: str = "/var/lib/goldbach-ci/master.sqlite"
-    logs_dir: str = "/var/lib/goldbach-ci/logs"
+    db_path: str = "/var/lib/goldbach-ci-v4/master.sqlite"
+    logs_dir: str = "/var/lib/goldbach-ci-v4/logs"
     web_callback_base_url: str = ""
     lease_timeout_s: int = 60
     reaper_interval_s: int = 15
@@ -226,9 +226,9 @@ class WorkerConfig(BaseModel):
     master_url: str = "http://127.0.0.1:8780"
     worker_jwt: str = ""
 
-    work_dir: str = "/var/lib/goldbach-ci/work"
-    cache_dir: str = "/var/lib/goldbach-ci/cache"
-    base_dir: str = "/var/lib/goldbach-ci/base"
+    work_dir: str = "/var/lib/goldbach-ci-v4/work"
+    cache_dir: str = "/var/lib/goldbach-ci-v4/cache"
+    base_dir: str = "/var/lib/goldbach-ci-v4/base"
     max_cache_gb: float = 100.0
     min_free_disk_gb: float = 5.0
 

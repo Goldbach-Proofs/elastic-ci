@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/goldbach-ci/app
-EnvironmentFile=/etc/goldbach-ci/workers/%i.env
-ExecStart=/opt/goldbach-ci/app/.venv/bin/goldbach-ci worker run --config /etc/goldbach-ci/worker.toml
+WorkingDirectory=/opt/goldbach-ci-v4
+EnvironmentFile=/etc/goldbach-ci-v4/workers/%i.env
+ExecStart=/opt/goldbach-ci-v4/.venv/bin/goldbach-ci worker run --config /etc/goldbach-ci-v4/worker.toml
 Restart=always
 RestartSec=5
 OOMScoreAdjust=-500

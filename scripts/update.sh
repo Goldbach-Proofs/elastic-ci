@@ -12,7 +12,7 @@ uv sync --frozen
 
 if systemctl list-unit-files | grep -q '^goldbach-ci-master\.service'; then
   echo "[update] Checking Master config..."
-  .venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci/master.toml
+  .venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci-v4/master.toml
   echo "[update] Restarting Master (<1s, active workers unaffected)..."
   sudo systemctl restart goldbach-ci-master
 fi

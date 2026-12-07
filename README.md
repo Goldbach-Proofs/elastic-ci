@@ -15,7 +15,7 @@
   - DAG 编译默认以 **`4j 4t`** 起步，按剩余可并发模块动态平分 cgroup v2 `MemoryMax`；任一模块 OOM 时**保留已编完模块进度**，自动顺梯降级 **`4j 4t → 4j 2t → 2j 2t → 1j 2t → 1j 1t`** 续编，仅在 `1j 1t` 仍 OOM 时才返回 `REJECTED (oom_killed)`。
 - **`.olean` + `.leck.tar.gz` 同名并排缓存（本地 + OSS）与老缓存零拷贝复用**：
   - OSS 按 repo 路径 + 缓存键存放 `maintenance/goldbach-main/ci-v4/artifacts/<Module/Path>/{cache_key}.olean` 与 `{cache_key}.leck.tar.gz`（Leck 产物读写严格限定 `trusted` Worker）。
-  - Worker 本地共享缓存同样并排存放 `/var/lib/goldbach-ci/cache/olean/{cache_key}.{olean,leck.tar.gz}`，与 Leck 活动目录 `cache/leck/{records,objects}` 严格隔离。
+  - Worker 本地共享缓存同样并排存放 `/var/lib/goldbach-ci-v4/cache/olean/{cache_key}.{olean,leck.tar.gz}`，与 Leck 活动目录 `cache/leck/{records,objects}` 严格隔离。
   - 提供一次性只读导入命令 `goldbach-ci master import-legacy-cache`，可直接从旧 CI `mirror.sqlite` 零拷贝挂载存量 OSS `.olean`，并将本机 `/var/cache/goldbach-lean-deps` 硬链接复用到新缓存目录（零重编、零额外占盘）。
 - **四段独立超时预算 + 总硬限兜底（对齐现网生产 CI）**：`cache_fetch_timeout_s`、`dep_compile_timeout_s`（上线预热期默认 `3600s`，稳定后可收回 `1800s`）、`compile_timeout_s`（`3600s`）、`replay_timeout_s`（`standard 2400s / grh 4500s`）各自独立计费，再加 `job_timeout_s` 兜底，`fsize_mb` / `max_artifact_upload_mb` 统一放宽至 `1024 MiB`。
 - **零 Node.js 生产部署**：Vue 3 管理面板（支持服务端分页、搜索、弹窗详情、实时日志与节点管理）已预编译至 `src/goldbach_ci/master/static/`，生产服务器只需 Python + `uv`。
@@ -54,20 +54,20 @@ uv run pytest -v
 
 ```bash
 # Master
-goldbach-ci master check-config        --config /etc/goldbach-ci/master.toml [--no-remote]
-goldbach-ci master run                 --config /etc/goldbach-ci/master.toml [--dev]
-goldbach-ci master issue-token         --config /etc/goldbach-ci/master.toml \
+goldbach-ci master check-config        --config /etc/goldbach-ci-v4/master.toml [--no-remote]
+goldbach-ci master run                 --config /etc/goldbach-ci-v4/master.toml [--dev]
+goldbach-ci master issue-token         --config /etc/goldbach-ci-v4/master.toml \
                                        --worker-id std-1 --tier standard --trust trusted --days 180
-goldbach-ci master import-legacy-cache --config /etc/goldbach-ci/master.toml \
-                                       --base-dir /var/lib/goldbach-ci/base \
+goldbach-ci master import-legacy-cache --config /etc/goldbach-ci-v4/master.toml \
+                                       --base-dir /var/lib/goldbach-ci-v4/base \
                                        --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
                                        --local-legacy-dir /var/cache/goldbach-lean-deps \
-                                       --target-local-cache /var/lib/goldbach-ci/cache \
+                                       --target-local-cache /var/lib/goldbach-ci-v4/cache \
                                        [--dry-run] [--oss-copy] [--copy-local]
 
 # Worker
-goldbach-ci worker check               --config /etc/goldbach-ci/worker.toml
-goldbach-ci worker run                 --config /etc/goldbach-ci/worker.toml [--skip-preflight]
+goldbach-ci worker check               --config /etc/goldbach-ci-v4/worker.toml
+goldbach-ci worker run                 --config /etc/goldbach-ci-v4/worker.toml [--skip-preflight]
 ```
 
 > 敏感密钥（`CI_WEB_TOKEN`、`CI_ADMIN_TOKEN`、`CI_WORKER_JWT`、`OSS_ACCESS_KEY_*`、`GITHUB_TOKEN`）**严禁写入 TOML 或命令行参数**，统一通过 `chmod 600` 的 `.env` 文件与 systemd `EnvironmentFile=` 注入。`CI_JWT_SECRET` 默认由 Master 首次启动自动生成并持久化在 `<db_dir>/.jwt_secret`。
@@ -80,28 +80,28 @@ goldbach-ci worker run                 --config /etc/goldbach-ci/worker.toml [--
 
 ```bash
 # 1. 拉取主干并初始化运行环境、goldbach-sandbox 用户与共享目录
-sudo mkdir -p /opt/goldbach-ci
-sudo git clone https://github.com/Goldbach-Proofs/elastic-ci.git /opt/goldbach-ci/app
-cd /opt/goldbach-ci/app
+sudo mkdir -p /opt/goldbach-ci-v4
+sudo git clone https://github.com/Goldbach-Proofs/elastic-ci.git /opt/goldbach-ci-v4
+cd /opt/goldbach-ci-v4
 sudo bash scripts/bootstrap.sh all
 
 # 2. 复制并填写生产配置与密钥（chmod 600）
-sudo cp deploy/master.prod.toml.example /etc/goldbach-ci/master.toml
-sudo cp deploy/master.env.example       /etc/goldbach-ci/master.env
-sudo cp deploy/worker.toml.example      /etc/goldbach-ci/worker.toml
-sudo chmod 600 /etc/goldbach-ci/master.env
+sudo cp deploy/master.prod.toml.example /etc/goldbach-ci-v4/master.toml
+sudo cp deploy/master.env.example       /etc/goldbach-ci-v4/master.env
+sudo cp deploy/worker.toml.example      /etc/goldbach-ci-v4/worker.toml
+sudo chmod 600 /etc/goldbach-ci-v4/master.env
 
 # 3. 预检 Master 配置（验证 DB、OSS、GitHub PAT 全链路）
-set -a && source /etc/goldbach-ci/master.env && set +a
-.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci/master.toml
+set -a && source /etc/goldbach-ci-v4/master.env && set +a
+.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci-v4/master.toml
 
 # 4. （从 v3 升级时推荐）一次性只读导入老版本 OSS 索引与本机 .olean 缓存（先 --dry-run 确认命中率）
 .venv/bin/goldbach-ci master import-legacy-cache \
-  --config /etc/goldbach-ci/master.toml \
-  --base-dir /var/lib/goldbach-ci/base \
+  --config /etc/goldbach-ci-v4/master.toml \
+  --base-dir /var/lib/goldbach-ci-v4/base \
   --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
   --local-legacy-dir /var/cache/goldbach-lean-deps \
-  --target-local-cache /var/lib/goldbach-ci/cache \
+  --target-local-cache /var/lib/goldbach-ci-v4/cache \
   --dry-run
 
 # 5. 安装 systemd 单元、签发 Worker JWT 并拉起服务
@@ -109,17 +109,17 @@ sudo cp deploy/systemd/*.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now goldbach-ci-master
 
-.venv/bin/goldbach-ci master issue-token --config /etc/goldbach-ci/master.toml \
+.venv/bin/goldbach-ci master issue-token --config /etc/goldbach-ci-v4/master.toml \
   --worker-id std-1 --tier standard --trust trusted --days 180 \
-  | sudo tee /etc/goldbach-ci/workers/std-1.env >/dev/null
-.venv/bin/goldbach-ci master issue-token --config /etc/goldbach-ci/master.toml \
+  | sudo tee /etc/goldbach-ci-v4/workers/std-1.env >/dev/null
+.venv/bin/goldbach-ci master issue-token --config /etc/goldbach-ci-v4/master.toml \
   --worker-id grh-1 --tier grh --trust trusted --days 180 \
-  | sudo tee /etc/goldbach-ci/workers/grh-1.env >/dev/null
-sudo chmod 600 /etc/goldbach-ci/workers/*.env
+  | sudo tee /etc/goldbach-ci-v4/workers/grh-1.env >/dev/null
+sudo chmod 600 /etc/goldbach-ci-v4/workers/*.env
 sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 # 6. 日常滚动升级
-sudo bash /opt/goldbach-ci/app/scripts/update.sh
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh
 ```
 
 ---
