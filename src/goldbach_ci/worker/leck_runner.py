@@ -96,13 +96,74 @@ def export_module_leck_bundle(leck_store_dir: Path, module: str) -> bytes | None
     obj_bytes = obj_path.read_bytes()
 
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
         for arcname, raw in ((f"records/{rec_path.name}", rec_bytes), (f"objects/{obj_sha}", obj_bytes)):
             ti = tarfile.TarInfo(name=arcname)
             ti.size = len(raw)
             ti.mtime = 0
             tf.addfile(ti, io.BytesIO(raw))
     return buf.getvalue()
+
+
+def export_module_leck_bundle_to_file(
+    leck_store_dir: Path,
+    module: str,
+    dst_path: Path,
+    *,
+    compresslevel: int = 1,
+) -> int | None:
+    """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
+    records_dir = leck_store_dir / "records"
+    objects_dir = leck_store_dir / "objects"
+    if not records_dir.is_dir() or not objects_dir.is_dir():
+        return None
+    best_rec: tuple[float, Path, dict] | None = None
+    for rec_path in records_dir.glob("*.leck"):
+        try:
+            data = json.loads(rec_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("module") != module:
+            continue
+        obj_sha = str(data.get("object") or "")
+        if not _HEX64_RE.fullmatch(obj_sha):
+            continue
+        obj_path = objects_dir / obj_sha
+        if not obj_path.is_file():
+            continue
+        mtime = rec_path.stat().st_mtime
+        if best_rec is None or mtime > best_rec[0]:
+            best_rec = (mtime, rec_path, data)
+    if best_rec is None:
+        return None
+    _, rec_path, data = best_rec
+    obj_sha = str(data["object"])
+    obj_path = objects_dir / obj_sha
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dst_path.parent, prefix=".leck-pkg-")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    def _normalize(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+        ti.mtime = 0
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ""
+        ti.gname = ""
+        ti.mode = 0o644
+        return ti
+
+    try:
+        with tarfile.open(tmp_path, mode="w:gz", compresslevel=compresslevel) as tf:
+            tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
+            tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o444)
+        size = tmp_path.stat().st_size
+        os.replace(tmp_path, dst_path)
+        return size
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _ensure_leck_store_dirs(leck_store_dir: Path) -> tuple[Path, Path]:

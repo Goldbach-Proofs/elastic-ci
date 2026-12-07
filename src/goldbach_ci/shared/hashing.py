@@ -36,6 +36,17 @@ def md5_b64_file(path: Path) -> str:
     return base64.b64encode(h.digest()).decode("ascii")
 
 
+def sha256_and_md5_b64_file(path: Path) -> tuple[str, str]:
+    """Compute SHA-256 hex and base64 MD5 in a single 1 MiB streaming pass."""
+    h_sha = hashlib.sha256()
+    h_md5 = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h_sha.update(chunk)
+            h_md5.update(chunk)
+    return h_sha.hexdigest(), base64.b64encode(h_md5.digest()).decode("ascii")
+
+
 def compute_cache_key(
     *,
     base_snapshot_id: str,
