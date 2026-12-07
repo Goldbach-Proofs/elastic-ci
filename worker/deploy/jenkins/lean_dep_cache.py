@@ -35,6 +35,15 @@ def native_build_id(toolchain, cpus):
     return f"goldbach-olean-native-v2:{cpus}:".encode() + lean_digest
 
 
+def kproof_content_key(toolchain, module, source):
+    """Toolchain-bound content key for controller-verified .kproof reuse across imports."""
+    with (Path(toolchain) / "bin/lean").open("rb") as stream:
+        lean_digest = hashlib.file_digest(stream, "sha256").digest()
+    digest = hashlib.sha256(b"goldbach-kproof-v1:" + lean_digest + b"\0" + module.encode() + b"\0")
+    digest.update(hashlib.sha256(source).digest())
+    return digest.hexdigest()
+
+
 def dependency_keys(base, work, build_id):
     from verdict_manifest import PROOF_MODULE, module_path
 

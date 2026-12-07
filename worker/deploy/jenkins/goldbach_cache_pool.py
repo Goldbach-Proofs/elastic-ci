@@ -31,6 +31,8 @@ BUCKET = os.environ["GOLDBACH_OSS_BUCKET"]
 ENDPOINT = os.environ["GOLDBACH_OSS_INTERNAL_ENDPOINT"]
 HOST = f"{BUCKET}.{urlsplit(ENDPOINT).hostname}"
 PREFIX = "maintenance/goldbach-main/cache-pool/v1/main"
+STAGING_PREFIX = "maintenance/goldbach-main/cache-pool/v1/staging"
+WORKER = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 FILENAME = re.compile(r"([a-f0-9]{64})\.(olean|kproof)")
 SHA = re.compile(r"[a-f0-9]{64}")
 MAX_OBJECT_BYTES = 512 * 1024**2
@@ -50,10 +52,26 @@ def object_key(name, digest):
     return f"{PREFIX}/{match[1]}/{digest}.{match[2]}"
 
 
+def staging_object_key(worker, name, digest):
+    match = FILENAME.fullmatch(name)
+    if not WORKER.fullmatch(worker or "") or not match or not SHA.fullmatch(digest):
+        raise ValueError("Invalid Goldbach staging cache identity")
+    return f"{STAGING_PREFIX}/{worker}/{match[1]}/{digest}.{match[2]}"
+
+
 def validate_record(record):
     if (type(record["size"]) is not int or not 0 < record["size"] <= MAX_OBJECT_BYTES
             or record["key"] != object_key(record["name"], record["sha256"])):
         raise ValueError("Invalid Goldbach cache descriptor")
+
+
+def validate_staging_record(record, *, worker=None):
+    owner = record.get("worker")
+    if worker is not None and owner != worker:
+        raise ValueError("Goldbach staging descriptor worker mismatch")
+    if (type(record.get("size")) is not int or not 0 < record["size"] <= MAX_OBJECT_BYTES
+            or record.get("key") != staging_object_key(owner, record.get("name", ""), record.get("sha256", ""))):
+        raise ValueError("Invalid Goldbach staging cache descriptor")
 
 
 def private_peer():
@@ -63,9 +81,12 @@ def private_peer():
     return min(addresses)
 
 
-def transfer(method, path, record, grant, *, seconds=28):
+def transfer(method, path, record, grant, *, seconds=28, staging=False):
     """Pin DNS before connecting. Pass temporary authorization on curl stdin."""
-    validate_record(record)
+    if staging:
+        validate_staging_record(record)
+    else:
+        validate_record(record)
     url = urlsplit(grant["url"])
     if (url.scheme, url.netloc, url.path, url.fragment) != ("https", HOST, "/" + record["key"], ""):
         raise ValueError("Unexpected Hangzhou OSS transfer endpoint or key")
@@ -153,17 +174,57 @@ def plan(device_state, signer, base, work, toolchain, *, image, threads):
                         for record, grant in zip(records, grants, strict=True)]}
 
 
+def plan_native(device_state, signer, base, work, toolchain, *, cpus):
+    """Issue a short-lived grant directly by native cache keys (schema 2, .olean only)."""
+    if type(cpus) is not int or not 1 <= cpus <= 64:
+        raise ValueError("Invalid native Lean CPU count")
+    requested = dependency_keys(base, work, native_build_id(toolchain, cpus))
+    records = []
+    total = 0
+    with closing(sqlite3.connect((device_state / "mirror.sqlite").as_uri() + "?mode=ro", uri=True,
+                                 timeout=3)) as db:
+        has_native = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_artifacts'"
+        ).fetchone() is not None
+        if has_native:
+            for cache_key in requested.values():
+                name = f"{cache_key}.olean"
+                row = db.execute("SELECT receipt FROM native_artifacts WHERE name = ?", (name,)).fetchone()
+                if row is None:
+                    continue
+                record = json.loads(row[0])
+                validate_record(record)
+                if len(records) >= PLAN_LIMIT_OBJECTS or total + record["size"] > PLAN_LIMIT_BYTES:
+                    continue
+                total += record["size"]
+                records.append(record)
+    grants = signer.request("cache-get-batch", PREFIX, records=records) if records else []
+    return {
+        "schema": 2,
+        "cpus": cpus,
+        "lean_sha256": hash_file(toolchain / "bin/lean").hex(),
+        "objects": [{"record": record, "grant": grant}
+                    for record, grant in zip(records, grants, strict=True)],
+    }
+
+
 def prime(cache, work, base, toolchain, cpus, offer):
-    """Recompute trusted native aliases, fetch missing .olean objects and protect active inputs."""
+    """Fetch missing .olean objects (schema 1 aliased or schema 2 native-keyed) and protect active inputs."""
     stats = {"local": 0, "remote": 0, "miss": 0, "errors": 0}
     started = time.monotonic()
     try:
         lean = hash_file(toolchain / "bin/lean")
-        if offer["schema"] != 1 or offer["lean_sha256"] != lean.hex() or len(offer["objects"]) > PLAN_LIMIT_OBJECTS:
+        schema = offer["schema"]
+        if schema not in (1, 2) or offer["lean_sha256"] != lean.hex() or len(offer["objects"]) > PLAN_LIMIT_OBJECTS:
             raise ValueError("Cache plan toolchain or schema mismatch")
-        main = dependency_keys(base, work, main_build_id(offer["image"], offer["threads"]))
         native = dependency_keys(base, work, native_build_id(toolchain, cpus))
-        aliases = {main[name]: native[name] for name in main}
+        if schema == 1:
+            main = dependency_keys(base, work, main_build_id(offer["image"], offer["threads"]))
+            aliases = {main[name]: native[name] for name in main}
+        else:
+            if offer.get("cpus") != cpus:
+                raise ValueError("Native cache plan CPU count mismatch")
+            aliases = {native_key: native_key for native_key in native.values()}
         choices = {}
         for item in offer["objects"]:
             record = item["record"]
@@ -171,6 +232,8 @@ def prime(cache, work, base, toolchain, cpus, offer):
             identity, kind = FILENAME.fullmatch(record["name"]).groups()
             if identity not in aliases or (identity, kind) in choices:
                 raise ValueError("Cache grant does not match the prepared dependency closure")
+            if schema == 2 and kind != "olean":
+                raise ValueError("Native cache plan only accepts .olean objects")
             choices[identity, kind] = item
     except (OSError, ValueError, TypeError, KeyError) as error:
         LOG.warning("Ignoring unusable cache plan (%s)", type(error).__name__)
@@ -180,15 +243,15 @@ def prime(cache, work, base, toolchain, cpus, offer):
     space = os.statvfs(cache)
     budget = min(PLAN_LIMIT_BYTES, max(0, space.f_bavail * space.f_frsize - COMMUNITY_CACHE_LIMIT))
     fetches = []
-    for main_key, native_key in aliases.items():
+    for offer_key, native_key in aliases.items():
         filename = native_key + ".olean"
         existing = cache / filename
         if existing.is_file() and not existing.is_symlink():
             with suppress(OSError):
                 os.utime(existing)
             stats["local"] += 1
-        elif (main_key, "olean") in choices:
-            fetches.append((cache, filename, choices[main_key, "olean"]))
+        elif (offer_key, "olean") in choices:
+            fetches.append((cache, filename, choices[offer_key, "olean"]))
         else:
             stats["miss"] += 1
 
@@ -223,7 +286,81 @@ def catalogue(path):
     db.execute("""CREATE TABLE IF NOT EXISTS artifacts(
         name TEXT PRIMARY KEY, stamp TEXT NOT NULL, receipt TEXT NOT NULL
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_artifacts(
+        name TEXT PRIMARY KEY, stamp TEXT NOT NULL, receipt TEXT NOT NULL
+    )""")
     return db
+
+
+def stage_upload(cache, signer, worker, items, *, seconds=28):
+    """Upload worker-built artifacts to the untrusted staging prefix for post-replay promotion."""
+    if not WORKER.fullmatch(worker or ""):
+        raise ValueError("Invalid worker identity for cache staging")
+    from publish_proof_base import archive_checksums
+
+    receipts = []
+    for item in items:
+        if isinstance(item, tuple):
+            name, path = item
+        else:
+            name, path = item, Path(cache) / item
+        path = Path(path)
+        if not FILENAME.fullmatch(name) or path.is_symlink() or not path.is_file():
+            continue
+        size, digest, md5 = archive_checksums(path)
+        if not 0 < size <= MAX_OBJECT_BYTES:
+            continue
+        record = {
+            "worker": worker,
+            "name": name,
+            "size": size,
+            "sha256": digest,
+            "key": staging_object_key(worker, name, digest),
+        }
+        reply = signer.request("worker-cache-put", record["key"], record=record, md5=md5)
+        if "url" in reply:
+            transfer("PUT", path, record, reply, seconds=seconds, staging=True)
+            reply = signer.request("worker-cache-head", record["key"], record=record)
+        if reply.get("version"):
+            receipts.append({**record, "version": reply["version"]})
+    return receipts
+
+
+def promote_staged(device_state, signer, staged_records):
+    """Promote worker-staged artifacts to the trusted prefix ONLY after kernel replay succeeds."""
+    device_state = Path(device_state)
+    promoted = errors = 0
+    with (device_state / "mirror.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with catalogue(device_state / "mirror.sqlite") as db:
+            for source_record in staged_records:
+                try:
+                    validate_staging_record(source_record)
+                    target = {
+                        "name": source_record["name"],
+                        "size": source_record["size"],
+                        "sha256": source_record["sha256"],
+                        "key": object_key(source_record["name"], source_record["sha256"]),
+                    }
+                    reply = signer.request(
+                        "cache-promote",
+                        target["key"],
+                        source_record=source_record,
+                        record=target,
+                    )
+                    version = reply.get("version")
+                    if not isinstance(version, str) or not 1 <= len(version) <= 128:
+                        raise ValueError("Unconfirmed cache promotion")
+                    receipt = {**target, "version": version}
+                    stamp = json.dumps(["promoted", source_record["worker"], source_record["sha256"]])
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO native_artifacts VALUES(?,?,?)",
+                                   (target["name"], stamp, json.dumps(receipt)))
+                    promoted += 1
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                    LOG.warning("Failed to promote staged cache artifact (%s)", type(exc).__name__)
+                    errors += 1
+    return {"promoted": promoted, "errors": errors}
 
 
 def identity(info):

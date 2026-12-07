@@ -27,20 +27,29 @@ SOURCE = formal_proof.verify
 
 def source_or_certificate(file, work, project, toolchain, ownership_check, **options):
     job = CURRENT_JOB.get()
+    dispatch_only = elastic_pool.is_dispatch_only()
     if job is not None and os.environ.get("ELASTIC_PROTOCOL")=="2":
         import elastic_jit_dispatch as dispatch
         manifest=dispatch.verify(job,work,project,toolchain,ownership_check,cancelled=options.get("cancelled"))
         if manifest is not None:return manifest
+        if dispatch_only:
+            raise elastic_pool.ElasticPoolUnavailable('Main CI local compilation is disabled in dispatch_only mode')
         return dispatch.source_fallback(job,SOURCE,file,work,project,toolchain,ownership_check,options)
     manifest = elastic_pool.verify(job, work, project, toolchain, ownership_check,
                                    cancelled=options.get('cancelled')) if job is not None else None
     if manifest is not None:
         return manifest
+    if dispatch_only:
+        raise elastic_pool.ElasticPoolUnavailable('Main CI local compilation is disabled in dispatch_only mode')
     return SOURCE(file, work, project, toolchain, ownership_check, **options)
 
 
 def eligible(database, job):
-    if elastic_pool.policy() is None or not any(elastic_pool.ready_workers(site_runner.TRUSTED_BASE.resolve(strict=True))):
+    current = elastic_pool.policy()
+    if current is None:
+        return False
+    if (not elastic_pool.is_dispatch_only(current)
+            and not any(elastic_pool.ready_workers(site_runner.TRUSTED_BASE.resolve(strict=True)))):
         return False
     with closing(sqlite3.connect(Path(database).as_uri() + '?mode=ro', uri=True, timeout=4)) as db:
         row = db.execute("SELECT sha, pr, trigger FROM ci_jobs WHERE id=? AND kind='authoritative'", (job,)).fetchone()

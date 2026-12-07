@@ -16,7 +16,7 @@ import elastic_jit as jit
 import elastic_pool as pool
 import kproof_certificate as cert
 from prepare_proof import prepare_bundle
-from verify_proof import grh_reached
+from verify_proof import ProofCancelled, ProofRejected, grh_reached
 
 LOG=logging.getLogger(__name__)
 CURRENT=Path(os.environ.get('GOLDBACH_TRUSTED_BASE','/opt/goldbach-ci/proof-bases/current'))
@@ -104,89 +104,156 @@ def verify(job, work, project, toolchain, ownership, *, cancelled=None, latest=N
     base=project.parent.resolve(strict=True)
     latest=latest or (lambda:CURRENT.resolve(strict=True))
     node='none'
+    dispatch_only=pool.is_dispatch_only()
     try:
         policy=pool.policy()
-        if not policy or (work/'task.kind').read_text().strip()!='prove':return None
-        if (work/'proof.lean').stat().st_size>policy['max_source_bytes']:return None
+        if not policy:
+            if dispatch_only:raise pool.ElasticPoolUnavailable('Elastic pool policy is disabled or quarantined')
+            return None
+        dispatch_only=pool.is_dispatch_only(policy)
+        if (work/'task.kind').read_text().strip()!='prove' or (work/'proof.lean').stat().st_size>policy['max_source_bytes']:
+            if dispatch_only:raise pool.ElasticPoolUnavailable('Proof task is outside elastic policy')
+            return None
         l0=jit.l0(base,toolchain,ownership)
         imports=jit.closure(base,work)
-        request={'protocol':2,'job':str(job),'attempt':uuid.uuid4().hex,'l0':l0,'closure':imports,
-                 'target':(base/'PROOF_MERGE_REVISION').read_text().strip(),'shadow':shadow,
-                 'files':{n:base64.b64encode((work/n).read_bytes()).decode() for n in jit.FILES}}
-        with pool.lease(base,policy['workers']) as selection:
-            if not selection:return None
-            node,budget=selection
-            deadline=time.monotonic()+budget
-            if imports['community']:
-                try:
-                    request['cache_plan']=pool.cache_plan(work,base,toolchain)
-                    if not shadow and not pool.has_hot_dependencies(work,request['cache_plan']):return None
-                except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
-                    event(node,job,'oss_degraded',reason=type(exc).__name__)
-                    if not shadow and not offline_heat(base,work,toolchain):return None
-            if grh_reached(work):
-                cached=grh_kernel(base,work)
-                if not cached:return None
-                path,record=cached
-                try:
-                    from elastic_jit_artifacts import transfer
-                    grants=sign(dict(action='artifact',**record))
-                    if 'put' in grants:transfer(path,record,grants['put'],'PUT')
-                    request['grh_kernel']=dict(record=record,grant=grants['get'])
-                except (OSError,ValueError,subprocess.SubprocessError):
-                    event(node,job,'oss_degraded',reason='GRH kernel unavailable');return None
+        timeout_s,poll_s,max_queued=pool.queue_settings(policy)
+        excluded=set()
+        rejection_reason=None
+        max_attempts=2 if dispatch_only else 1
+        for attempt_index in range(max_attempts):
+            request={'protocol':2,'job':str(job),'attempt':uuid.uuid4().hex,'l0':l0,'closure':imports,
+                     'target':(base/'PROOF_MERGE_REVISION').read_text().strip(),'shadow':shadow,
+                     'files':{n:base64.b64encode((work/n).read_bytes()).decode() for n in jit.FILES}}
+            lease_ctx=(
+                pool.queued_lease(base,policy['workers'],timeout_seconds=timeout_s,poll_seconds=poll_s,
+                                  max_queued=max_queued,cancelled=cancelled,exclude=excluded)
+                if dispatch_only else pool.lease(base,policy['workers'],exclude=excluded)
+            )
             try:
-                request['grants']=stage_sources(base,imports['community'])
-            except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
-                event(node,job,'oss_degraded',reason=str(exc)[:90])
-            command=['ssh','-T','-F',os.environ["GOLDBACH_NODES_SSH_CONFIG"],node,'verify']
-            for retry in range(2):
-                if cancelled is not None and cancelled.is_set():return None
-                packed=jit.encoded(request)
-                result=json.loads(pool.capture(command,packed,max(1,deadline-time.monotonic()),pool.OUTPUT_LIMIT))
-                digest=jit.digest(packed)
-                if result.get('status')=='busy':return None
-                if any(result.get(k)!=v for k,v in [('job',str(job)),('attempt',request['attempt']),('worker',node),('request_sha256',digest)]):
-                    raise ValueError('worker response identity mismatch')
-                if result['status']=='need_delta' and retry==0:
-                    request['direct']=jit.direct_sources(base,imports['community'],result['missing'])
-                    event(node,job,'direct_delta',modules=len(request['direct']))
-                    continue
-                if result['status']!='accepted':raise ValueError('worker '+str(result['status'])[:40])
-                break
-            context=jit.binding(job,request['attempt'],digest,work,l0,imports)
-            with tempfile.TemporaryDirectory(prefix='cert.',dir=pool.STATE) as tmp:
-                leaf=Path(tmp)/'proof.kproof'; contents=base64.b64decode(result['certificate'],validate=True)
-                if not 0<len(contents)<=cert.MAX_CERTIFICATE_BYTES:raise ValueError('invalid certificate size')
-                leaf.write_bytes(contents);leaf.chmod(0o644)
-                replay=jit.encoded(dict(protocol=2,work=str(work),temp=tmp,base=str(base),toolchain=str(toolchain),ownership=str(ownership)))
-                def check():
-                    return json.loads(pool.capture(['/usr/bin/python3','-B',str(pool.APP/'kernel.py')],replay,57,512*1024))
-                start=time.monotonic()
-                checked=accepted_against(job,base,work,context,toolchain,ownership,latest)
-                decision=cert.evaluate(context,node,result['signature'],leaf,pool.CONFIG/'policy.json',check,
-                                       audit_salt=Path(os.environ["GOLDBACH_AUDIT_SALT_FILE"]).read_bytes())
-                if decision['status']!='verified':raise ValueError(decision['reason'])
-                expected_sources={n:h[0] for n,h in imports['base'].items()}
-                expected_sources.update({n:h for n,h,_ in imports['community']})
-                expected_sources[context['module']]=context['prepared_sha256']['proof.lean']
-                for entry in decision['manifest']['rests_on']+decision['manifest']['defs']:
-                    if expected_sources.get(entry['module'])!=entry['sha256']:
-                        raise ValueError('kernel dependency outside bound closure')
-                if latest()!=checked:
-                    accepted_against(job,base,work,context,toolchain,ownership,latest)
-                if time.monotonic()-start>=60:raise ValueError('release window expired')
-                if cancelled is not None and cancelled.is_set():return None
-                if decision['audit']:pool.queue_audit(job,context,work,base,decision['manifest'])
-                artifacts=result.get('artifacts',[])
-                if artifacts:
-                    from elastic_jit_returns import enqueue
-                    try:enqueue(node,job,request['attempt'],artifacts)
-                    except (OSError,ValueError):event(node,job,'cache_return_failed')
-                event(node,job,'verified',shadow=shadow,replay=decision['seconds'],sync=result['sync_seconds'],
-                      direct_bytes=result['direct_bytes'],oss_bytes=result.get('oss_bytes',0),
-                      release_seconds=round(time.monotonic()-start,3))
-                return decision['manifest']
+                with lease_ctx as selection:
+                    if not selection:return None
+                    node,budget=selection
+                    deadline=time.monotonic()+budget
+                    if imports['community']:
+                        schema=2 if (policy.get('native_cache_plan') or dispatch_only) else None
+                        cpus=policy.get('worker_cpus',8) if schema==2 else None
+                        try:
+                            request['cache_plan']=pool.cache_plan(work,base,toolchain,schema=schema,cpus=cpus)
+                            if not shadow and not dispatch_only and not pool.has_hot_dependencies(work,request['cache_plan']):
+                                return None
+                        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
+                            event(node,job,'oss_degraded',reason=type(exc).__name__)
+                            if not shadow and not dispatch_only and not offline_heat(base,work,toolchain):return None
+                    if grh_reached(work):
+                        cached=grh_kernel(base,work)
+                        if not cached:
+                            if dispatch_only:raise pool.ElasticPoolUnavailable('GRH kernel snapshot unavailable')
+                            return None
+                        path,record=cached
+                        try:
+                            from elastic_jit_artifacts import transfer
+                            grants=sign(dict(action='artifact',**record))
+                            if 'put' in grants:transfer(path,record,grants['put'],'PUT')
+                            request['grh_kernel']=dict(record=record,grant=grants['get'])
+                        except (OSError,ValueError,subprocess.SubprocessError):
+                            event(node,job,'oss_degraded',reason='GRH kernel unavailable')
+                            if dispatch_only:raise pool.ElasticPoolUnavailable('GRH kernel transfer unavailable')
+                            return None
+                    try:
+                        request['grants']=stage_sources(base,imports['community'])
+                    except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
+                        event(node,job,'oss_degraded',reason=str(exc)[:90])
+                    command=['ssh','-T','-F',os.environ["GOLDBACH_NODES_SSH_CONFIG"],node,'verify']
+                    result=None
+                    digest=None
+                    for retry in range(2):
+                        if cancelled is not None and cancelled.is_set():
+                            if dispatch_only:raise ProofCancelled('Proof verification cancelled')
+                            return None
+                        packed=jit.encoded(request)
+                        result=json.loads(pool.capture(command,packed,max(1,deadline-time.monotonic()),pool.OUTPUT_LIMIT))
+                        digest=jit.digest(packed)
+                        if result.get('status')=='busy':
+                            result=None
+                            break
+                        if any(result.get(k)!=v for k,v in [('job',str(job)),('attempt',request['attempt']),('worker',node),('request_sha256',digest)]):
+                            raise ValueError('worker response identity mismatch')
+                        if result['status']=='need_delta' and retry==0:
+                            request['direct']=jit.direct_sources(base,imports['community'],result['missing'])
+                            event(node,job,'direct_delta',modules=len(request['direct']))
+                            continue
+                        break
+                    if result is None:
+                        if dispatch_only:
+                            excluded.add(node)
+                            continue
+                        return None
+                    if result['status']=='rejected':
+                        reason=result.get('reason') or 'Elastic worker rejected the proof'
+                        if not dispatch_only:
+                            raise ValueError('worker rejected')
+                        if (attempt_index==0 and policy.get('confirm_rejections',True)
+                                and len(policy['workers'])>1):
+                            rejection_reason=reason
+                            excluded.add(node)
+                            event(node,job,'confirm_rejection')
+                            continue
+                        raise ProofRejected(reason)
+                    if result['status']!='accepted':
+                        if dispatch_only:
+                            excluded.add(node)
+                            continue
+                        raise ValueError('worker '+str(result['status'])[:40])
+                    context=jit.binding(job,request['attempt'],digest,work,l0,imports)
+                    with tempfile.TemporaryDirectory(prefix='cert.',dir=pool.STATE) as tmp:
+                        leaf=Path(tmp)/'proof.kproof'; contents=base64.b64decode(result['certificate'],validate=True)
+                        if not 0<len(contents)<=cert.MAX_CERTIFICATE_BYTES:raise ValueError('invalid certificate size')
+                        leaf.write_bytes(contents);leaf.chmod(0o644)
+                        replay=jit.encoded(dict(protocol=2,work=str(work),temp=tmp,base=str(base),toolchain=str(toolchain),ownership=str(ownership)))
+                        def check():
+                            return json.loads(pool.capture(['/usr/bin/python3','-B',str(pool.APP/'kernel.py')],replay,57,512*1024))
+                        start=time.monotonic()
+                        checked=accepted_against(job,base,work,context,toolchain,ownership,latest)
+                        decision=cert.evaluate(context,node,result['signature'],leaf,pool.CONFIG/'policy.json',check,
+                                               audit_salt=Path(os.environ["GOLDBACH_AUDIT_SALT_FILE"]).read_bytes())
+                        if decision['status']!='verified':raise ValueError(decision['reason'])
+                        expected_sources={n:h[0] for n,h in imports['base'].items()}
+                        expected_sources.update({n:h for n,h,_ in imports['community']})
+                        expected_sources[context['module']]=context['prepared_sha256']['proof.lean']
+                        for entry in decision['manifest']['rests_on']+decision['manifest']['defs']:
+                            if expected_sources.get(entry['module'])!=entry['sha256']:
+                                raise ValueError('kernel dependency outside bound closure')
+                        if latest()!=checked:
+                            accepted_against(job,base,work,context,toolchain,ownership,latest)
+                        if time.monotonic()-start>=60:raise ValueError('release window expired')
+                        if cancelled is not None and cancelled.is_set():
+                            if dispatch_only:raise ProofCancelled('Proof verification cancelled')
+                            return None
+                        pool.store_trusted_kproof(leaf, work, toolchain)
+                        if decision['audit']:pool.queue_audit(job,context,work,base,decision['manifest'],worker=node)
+                        artifacts=result.get('artifacts',[])
+                        if artifacts:
+                            from elastic_jit_returns import enqueue
+                            try:enqueue(node,job,request['attempt'],artifacts)
+                            except (OSError,ValueError):event(node,job,'cache_return_failed')
+                        event(node,job,'verified',shadow=shadow,replay=decision['seconds'],sync=result['sync_seconds'],
+                              direct_bytes=result['direct_bytes'],oss_bytes=result.get('oss_bytes',0),
+                              release_seconds=round(time.monotonic()-start,3))
+                        return decision['manifest']
+            except pool.ElasticPoolUnavailable:
+                if rejection_reason is not None:
+                    raise ProofRejected(rejection_reason)
+                raise
+        if rejection_reason is not None:
+            raise ProofRejected(rejection_reason)
+        if dispatch_only:
+            raise pool.ElasticPoolUnavailable(f'Elastic JIT job {job} could not be verified by any worker')
+        return None
+    except (ProofRejected,ProofCancelled,pool.ElasticPoolUnavailable):
+        raise
     except (OSError,ValueError,KeyError,TypeError,RuntimeError,sqlite3.Error,subprocess.SubprocessError) as exc:
+        if dispatch_only:
+            event(node,job,'dispatch_only_error',reason=str(exc)[:100] if isinstance(exc,ValueError) else type(exc).__name__)
+            raise pool.ElasticPoolUnavailable(f'Elastic JIT dispatch failed: {type(exc).__name__}') from exc
         event(node,job,'fallback',reason=str(exc)[:100] if isinstance(exc,ValueError) else type(exc).__name__)
         return None

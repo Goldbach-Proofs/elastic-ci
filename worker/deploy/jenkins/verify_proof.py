@@ -294,6 +294,17 @@ def verify(file, work, project, toolchain, ownership_check, *, on_container=None
                 kproof_artifact=kproof_ready,
             )
             leaf_kproof.unlink(missing_ok=True)
+    elif (cache is not None and native is not None and kind == "check"
+            and not module.startswith("Conjectures.Cuts.Assembly")
+            and all(name.decode("ascii") in keys for name in OUTSIDE_IMPORT.findall(proof_bytes))):
+        leaf_artifact = compiled / Path(leaf).with_suffix(".olean")
+        if leaf_artifact.is_file():
+            store_cached(
+                cache,
+                module,
+                cache_key(context, module, proof_bytes, keys),
+                leaf_artifact,
+            )
     return manifest
 
 

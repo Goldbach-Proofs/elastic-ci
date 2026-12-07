@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0,'/opt/goldbach-ci/cache-pool')
-from goldbach_cache_pool import BUCKET, ENDPOINT, plan
+from goldbach_cache_pool import BUCKET, ENDPOINT, plan, plan_native
 from publish_proof_base import SignedOssStorage
 
 config = Path('/etc/goldbach-ci')
@@ -23,6 +23,10 @@ if request.get('offline'):
         def request(self, action, prefix, *, records):
             return [None]*len(records)
     signer=ReceiptIndex()
-value=plan(Path('/var/lib/goldbach-ci-cache-mirror'),signer,base,prepared,toolchain,
-           image=constants['IMAGE'],threads=constants['PROOF_CPUS'])
+if request.get('schema') == 2 or 'cpus' in request:
+    value=plan_native(Path('/var/lib/goldbach-ci-cache-mirror'),signer,base,prepared,toolchain,
+                      cpus=int(request.get('cpus', 8)))
+else:
+    value=plan(Path('/var/lib/goldbach-ci-cache-mirror'),signer,base,prepared,toolchain,
+               image=constants['IMAGE'],threads=constants['PROOF_CPUS'])
 print(json.dumps(value,separators=(',',':')))

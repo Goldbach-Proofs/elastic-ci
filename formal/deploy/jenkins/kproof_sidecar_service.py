@@ -23,6 +23,9 @@ from verdict_manifest import module_path
 SNAPSHOT = re.compile(r"[a-f0-9]{40}(?:-stage-[A-Za-z0-9_]{1,48})?")
 IDENTITY = re.compile(rb"([1-9][0-9]{0,18}) ([1-9][0-9]{0,8})\n")
 DEPS_CACHE = Path("/var/cache/goldbach-lean-deps")
+TRUSTED_KPROOF_CACHE = Path(os.environ.get("GOLDBACH_TRUSTED_KPROOF_CACHE",
+                                           "/var/lib/goldbach-ci-cache-mirror/trusted-kproofs"))
+NATIVE_KPROOF_CPUS = int(os.environ.get("GOLDBACH_NATIVE_KPROOF_CPUS", "8"))
 
 
 class ReplayDeadline(BaseException):
@@ -59,11 +62,58 @@ def authoritative_keys(dependencies, work, project):
     return list(keys.values())
 
 
+def native_dependency_keys(dependencies, work, project, toolchain, *, cpus=NATIVE_KPROOF_CPUS):
+    if not dependencies or not hasattr(lean_dep_cache, "native_build_id"):
+        return []
+    profile = lean_dep_cache.native_build_id(toolchain, cpus)
+    context = lean_dep_cache.context(project, work, profile)
+    keys = {}
+    for name in dependencies:
+        source = (project / module_path(name)).read_bytes()
+        keys[name] = lean_dep_cache.key(context, name, source, keys)
+    return list(keys.values())
+
+
+def resolve_trusted_kproof(main_key, native_key=None, content_key=None):
+    """Resolve a dependency .kproof from local DEPS_CACHE or promoted TRUSTED_KPROOF_CACHE."""
+    candidates = [DEPS_CACHE / f"{main_key}.kproof"]
+    if content_key is not None:
+        candidates.append(TRUSTED_KPROOF_CACHE / f"{content_key}.kproof")
+    if native_key is not None:
+        candidates.append(TRUSTED_KPROOF_CACHE / f"{native_key}.kproof")
+    candidates.append(TRUSTED_KPROOF_CACHE / f"{main_key}.kproof")
+    last_error = None
+    for candidate in candidates:
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        try:
+            return trusted_file(candidate, certificate.MAX_CERTIFICATE_BYTES)
+        except (OSError, ValueError) as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise FileNotFoundError(f"Trusted dependency certificate unavailable for {main_key}")
+
+
 class WarmKProofWorker(KProofWorker):
     def prepare_dependencies(self, dependencies, work, project, toolchain, ownership_check, req_dir):
         staged = []
-        for index, key in enumerate(authoritative_keys(dependencies, work, project)):
-            origin = trusted_file(DEPS_CACHE / f"{key}.kproof", certificate.MAX_CERTIFICATE_BYTES)
+        main_keys = authoritative_keys(dependencies, work, project)
+        try:
+            native_keys = native_dependency_keys(dependencies, work, project, toolchain)
+        except (OSError, ValueError):
+            native_keys = [None] * len(main_keys)
+        if len(native_keys) != len(main_keys):
+            native_keys = [None] * len(main_keys)
+        for index, (name, main_key, native_key) in enumerate(zip(dependencies, main_keys, native_keys)):
+            content_key = None
+            if hasattr(lean_dep_cache, "kproof_content_key"):
+                try:
+                    source = (project / module_path(name)).read_bytes()
+                    content_key = lean_dep_cache.kproof_content_key(toolchain, name, source)
+                except (OSError, ValueError):
+                    content_key = None
+            origin = resolve_trusted_kproof(main_key, native_key, content_key)
             target = req_dir / f"dep_{index}.kproof"
             shutil.copyfile(origin, target)
             target.chmod(0o444)
