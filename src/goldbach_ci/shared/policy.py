@@ -18,8 +18,8 @@ MAX_BUNDLE_ARCHIVE_BYTES = 10 * 1024 * 1024  # 10 MiB compressed .tar.gz cap
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
 MAX_EXTERNAL_CLOSURE = 32  # <= 32 transitive external Conjectures.* modules
 
-SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
-ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures/([A-Z][A-Za-z0-9]*)/([A-Z][A-Za-z0-9]*)\.lean$")
+SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
+ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
 IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z0-9_.]+)$")
 ANY_IMPORT_WORD_RE = re.compile(r"\bimport\b")
 LEADING_ADD_RE = re.compile(r"^\s*add_\w+", re.MULTILINE)
@@ -370,7 +370,9 @@ def validate_bundle(
             ok=False,
             violations=[
                 GuardViolation(
-                    entry_file, "invalid_entry_path", "entry file does not match Conjectures/<Topic>/<Lemma>.lean"
+                    entry_file,
+                    "invalid_entry_path",
+                    "entry file must match lean/Conjectures/<Seg1>/<Seg2>[/...].lean (2-6 segments, [A-Z][A-Za-z0-9_]*)",
                 )
             ],
         )
@@ -410,7 +412,7 @@ def validate_bundle(
             if any(not SEGMENT_RE.match(seg) for seg in parts):
                 violations.append(
                     GuardViolation(
-                        relpath, "invalid_naming", "every directory/file segment must match [A-Z][A-Za-z0-9]*"
+                        relpath, "invalid_naming", "every directory/file segment must match [A-Z][A-Za-z0-9_]*"
                     )
                 )
         mod = module_from_relpath(relpath)
