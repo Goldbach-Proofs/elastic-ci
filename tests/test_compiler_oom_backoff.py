@@ -231,3 +231,59 @@ async def test_compile_error_fails_fast_without_oom_backoff(tmp_path: Path) -> N
     assert res.error_code == "compile_error"
     assert res.backoff_steps == 0
     assert len(sandbox.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_path: Path) -> None:
+    """After a heavy module forces OOM backoff to 1j/2t, subsequent light modules step back up to 4j/4t."""
+    dag = {
+        "Conjectures.Test.Heavy": [],
+        "Conjectures.Test.L1": ["Conjectures.Test.Heavy"],
+        "Conjectures.Test.L2": ["Conjectures.Test.Heavy"],
+        "Conjectures.Test.L3": ["Conjectures.Test.L1"],
+        "Conjectures.Test.L4": ["Conjectures.Test.L1"],
+        "Conjectures.Test.L5": ["Conjectures.Test.L2"],
+        "Conjectures.Test.L6": ["Conjectures.Test.L2"],
+        "Conjectures.Test.T1": ["Conjectures.Test.L3", "Conjectures.Test.L4", "Conjectures.Test.L5", "Conjectures.Test.L6"],
+        "Conjectures.Test.T2": ["Conjectures.Test.L3", "Conjectures.Test.L4", "Conjectures.Test.L5", "Conjectures.Test.L6"],
+        "Conjectures.Test.T3": ["Conjectures.Test.L3", "Conjectures.Test.L4", "Conjectures.Test.L5", "Conjectures.Test.L6"],
+        "Conjectures.Test.T4": ["Conjectures.Test.L3", "Conjectures.Test.L4", "Conjectures.Test.L5", "Conjectures.Test.L6"],
+    }
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=16.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
+    logs: list[str] = []
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        name = rec["src"]
+        mem = rec["memory_mb_override"]
+        if name == "Heavy":
+            # Needs > 24576 MiB, so it OOMs at 4j/4t (12G), 4j/2t (12G), 2j/2t (24G), succeeds at 1j/2t (48G)
+            if mem < 40000:
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=float(mem), oom_killed=True)
+            rec["olean"].write_bytes(b"olean-heavy")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=26000.0)
+        # All subsequent light modules succeed cleanly at any rung with low RAM
+        rec["olean"].write_bytes(f"olean-{name}".encode())
+        return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=800.0)
+
+    sandbox = FakeSandbox(handler)
+    compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=logs.append,
+    )
+
+    assert res.ok is True
+    assert set(res.compiled.keys()) == set(dag.keys())
+    assert res.backoff_steps >= 1
+    assert res.stepup_steps >= 2
+    assert res.final_profile == (4, 4)
+    assert any("[OOM-STEPUP]" in line for line in logs)
+    # Final 4-module wave T1..T4 must all compile at full 4j/4t (threads=4, mem=12288)
+    tail_calls = [c for c in sandbox.calls if c["src"] in ("T1", "T2", "T3", "T4")]
+    assert len(tail_calls) == 4
+    assert all(c["threads"] == 4 and c["memory_mb_override"] == 12288 for c in tail_calls)

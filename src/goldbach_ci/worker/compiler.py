@@ -64,16 +64,18 @@ class DagCompileResult:
     error_code: str | None = None
     diagnostic: str = ""
     backoff_steps: int = 0
+    stepup_steps: int = 0
     final_profile: tuple[int, int] = (1, 1)
 
 
 class DagCompiler:
     """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
 
-    Starts at high parallelism (default 4j 4t) and on cgroup/kernel OOM automatically preserves
-    every already-compiled module on disk, aborts sibling in-flight processes cleanly, and resumes
-    remaining modules down the ladder: 4j 4t -> 4j 2t -> 2j 2t -> 1j 2t -> 1j 1t. Only if 1j 1t
-    still hits OOM does it report an OOM failure.
+    Uses AIMD-style adaptive concurrency over the ladder: 4j 4t <-> 4j 2t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
+    - On cgroup/kernel OOM: preserves every already-compiled module on disk, aborts sibling in-flight
+      processes cleanly, and steps DOWN one rung. Only if 1j 1t still hits OOM does it report OOM.
+    - On module success while below the top rung: lets already-in-flight siblings finish naturally
+      without killing them, then steps UP one rung so subsequent light modules regain full speed.
     """
 
     def __init__(
@@ -141,6 +143,7 @@ class DagCompiler:
         )
         rung_idx = 0
         backoff_steps = 0
+        stepup_steps = 0
         final_profile: tuple[int, int] = ladder[0]
 
         error_code: str | None = None
@@ -178,6 +181,7 @@ class DagCompiler:
             in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float]], str] = {}
             oom_trigger: tuple[str, float, str] | None = None
             requeue_mods: list[str] = []
+            step_up_pending = False
 
             async def build_one(
                 mod: str,
@@ -267,12 +271,22 @@ class DagCompiler:
                 return mod, cm, None, "", res.peak_mem_mb
 
             try:
-                while (ready or in_flight) and error_code is None and oom_trigger is None:
+                while (
+                    ((ready and not step_up_pending) or in_flight)
+                    and error_code is None
+                    and oom_trigger is None
+                ):
                     if cancel_event is not None and cancel_event.is_set():
                         error_code, diagnostic = "cancelled", "cancelled by master"
                         step_cancel.set()
                         break
-                    while ready and len(in_flight) < eff_j and error_code is None and oom_trigger is None:
+                    while (
+                        ready
+                        and not step_up_pending
+                        and len(in_flight) < eff_j
+                        and error_code is None
+                        and oom_trigger is None
+                    ):
                         mod = ready.pop(0)
                         task = asyncio.create_task(build_one(mod))
                         in_flight[task] = mod
@@ -299,6 +313,8 @@ class DagCompiler:
                                 in_degree[nxt] -= 1
                                 if in_degree[nxt] == 0:
                                     ready.append(nxt)
+                            if rung_idx > 0:
+                                step_up_pending = True
                         elif err_code in ("oom_killed", "dep_compile_oom"):
                             requeue_mods.append(mod)
                             if oom_trigger is None:
@@ -386,6 +402,18 @@ class DagCompiler:
                     f"preserved {done_count}/{total} compiled modules, resuming with {next_eff_j}j {next_eff_t}t "
                     f"(per-proc MemoryMax={next_mem}MiB)"
                 )
+            elif step_up_pending and ready and rung_idx > 0:
+                rung_idx -= 1
+                new_remaining = total - done_count
+                next_eff_j = max(1, min(ladder[rung_idx][0], new_remaining))
+                next_eff_t = max(1, ladder[rung_idx][1])
+                if (next_eff_j, next_eff_t) != (eff_j, eff_t):
+                    stepup_steps += 1
+                    next_mem = max(512, limits.memory_mb // next_eff_j)
+                    log_fn(
+                        f"[OOM-STEPUP] wave succeeded at {eff_j}j {eff_t}t ({done_count}/{total} compiled); "
+                        f"stepping up to {next_eff_j}j {next_eff_t}t (per-proc MemoryMax={next_mem}MiB)"
+                    )
 
         total_ms = int((time.monotonic() - t_start) * 1000)
         return DagCompileResult(
@@ -396,5 +424,6 @@ class DagCompiler:
             error_code=error_code,
             diagnostic=diagnostic,
             backoff_steps=backoff_steps,
+            stepup_steps=stepup_steps,
             final_profile=final_profile,
         )
