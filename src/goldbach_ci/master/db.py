@@ -18,6 +18,8 @@ from ..shared.protocol import (
     ArchiveStatus,
     ArtifactKind,
     BaseSnapshotRef,
+    ErrorCountItem,
+    HourlyBucket,
     JobDetailResponse,
     JobKind,
     JobListResponse,
@@ -28,6 +30,7 @@ from ..shared.protocol import (
     ProofManifest,
     PublicStatusResponse,
     PublicTierSummary,
+    StageLatencySummary,
     TrustLevel,
     Verdict,
     WorkerHeartbeatRequest,
@@ -1066,10 +1069,25 @@ class MasterStore:
             items=[self._row_to_summary(r) for r in rows],
         )
 
+    @staticmethod
+    def _percentile(sorted_vals: list[int], pct: float) -> int | None:
+        if not sorted_vals:
+            return None
+        idx = min(len(sorted_vals) - 1, max(0, int(len(sorted_vals) * pct)))
+        return sorted_vals[idx]
+
+    @staticmethod
+    def _percentile_f(sorted_vals: list[float], pct: float) -> float | None:
+        if not sorted_vals:
+            return None
+        idx = min(len(sorted_vals) - 1, max(0, int(len(sorted_vals) * pct)))
+        return round(sorted_vals[idx], 1)
+
     def build_status(
         self, configured_tiers: list[str], *, admin: bool = False
     ) -> PublicStatusResponse | AdminOverviewResponse:
-        cutoff = utc_iso(utc_now() - timedelta(hours=24))
+        now = utc_now()
+        cutoff = utc_iso(now - timedelta(hours=24))
         with self._lock:
             workers = self._conn.execute("SELECT tier, status, active_job_id FROM workers").fetchall()
             active_jobs = self._conn.execute(
@@ -1079,13 +1097,38 @@ class MasterStore:
                 "SELECT verdict, COUNT(*) as cnt FROM jobs WHERE finished_at >= ? AND verdict IS NOT NULL GROUP BY verdict",
                 (cutoff,),
             ).fetchall()
-            durations = [
-                int(r["total_ms"])
-                for r in self._conn.execute(
-                    "SELECT total_ms FROM job_metrics WHERE recorded_at >= ? AND total_ms > 0 ORDER BY total_ms ASC",
-                    (cutoff,),
-                ).fetchall()
-            ]
+            recent_hourly = self._conn.execute(
+                """
+                SELECT substr(finished_at, 1, 13) as hr, verdict, COUNT(*) as cnt
+                FROM jobs
+                WHERE finished_at >= ? AND verdict IS NOT NULL
+                GROUP BY hr, verdict
+                """,
+                (cutoff,),
+            ).fetchall()
+            recent_errors = self._conn.execute(
+                """
+                SELECT error_code, COUNT(*) as cnt
+                FROM jobs
+                WHERE finished_at >= ? AND error_code IS NOT NULL AND error_code != ''
+                GROUP BY error_code
+                ORDER BY cnt DESC, error_code ASC
+                LIMIT 6
+                """,
+                (cutoff,),
+            ).fetchall()
+            metric_rows = self._conn.execute(
+                """
+                SELECT cache_fetch_ms, dep_compile_ms, compile_ms, leck_replay_ms,
+                       total_ms, peak_mem_mb, cache_hits, cache_misses
+                FROM job_metrics
+                WHERE recorded_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            cache_pool_row = self._conn.execute(
+                "SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as total_bytes FROM cache_objects WHERE status = 'available'"
+            ).fetchone()
             outbox_pending = int(
                 self._conn.execute("SELECT COUNT(*) FROM web_outbox WHERE delivered_at IS NULL").fetchone()[0]
             )
@@ -1110,9 +1153,61 @@ class MasterStore:
                 )
             )
 
+        # Build 24 fixed 1-hour UTC buckets ending at current hour
+        hour_end = now.replace(minute=0, second=0, microsecond=0)
+        bucket_map: dict[str, HourlyBucket] = {}
+        hourly_24h: list[HourlyBucket] = []
+        for offset_h in range(23, -1, -1):
+            dt_h = hour_end - timedelta(hours=offset_h)
+            key = dt_h.strftime("%Y-%m-%dT%H")
+            b = HourlyBucket(hour_utc=f"{key}:00:00Z")
+            bucket_map[key] = b
+            hourly_24h.append(b)
+        for r in recent_hourly:
+            b = bucket_map.get(str(r["hr"]))
+            if b is None:
+                continue
+            v = str(r["verdict"])
+            cnt = int(r["cnt"])
+            if v == "accepted":
+                b.accepted += cnt
+            elif v == "rejected":
+                b.rejected += cnt
+            elif v == "error":
+                b.error += cnt
+
+        error_breakdown = [ErrorCountItem(error_code=str(r["error_code"]), count=int(r["cnt"])) for r in recent_errors]
+
+        durations = sorted(int(r["total_ms"]) for r in metric_rows if int(r["total_ms"]) > 0)
+        cf_ms = sorted(int(r["cache_fetch_ms"]) for r in metric_rows if int(r["cache_fetch_ms"]) > 0)
+        dep_ms = sorted(int(r["dep_compile_ms"]) for r in metric_rows if int(r["dep_compile_ms"]) > 0)
+        cmp_ms = sorted(int(r["compile_ms"]) for r in metric_rows if int(r["compile_ms"]) > 0)
+        rep_ms = sorted(int(r["leck_replay_ms"]) for r in metric_rows if int(r["leck_replay_ms"]) > 0)
+        mem_mb = sorted(float(r["peak_mem_mb"]) for r in metric_rows if float(r["peak_mem_mb"]) > 0)
+
+        cache_hits_24h = sum(int(r["cache_hits"]) for r in metric_rows)
+        cache_misses_24h = sum(int(r["cache_misses"]) for r in metric_rows)
+        cache_denom = cache_hits_24h + cache_misses_24h
+        cache_hit_rate = round(cache_hits_24h / cache_denom, 4) if cache_denom > 0 else None
+
+        stage_latency = StageLatencySummary(
+            cache_fetch_p50_ms=self._percentile(cf_ms, 0.50),
+            cache_fetch_p95_ms=self._percentile(cf_ms, 0.95),
+            dep_compile_p50_ms=self._percentile(dep_ms, 0.50),
+            dep_compile_p95_ms=self._percentile(dep_ms, 0.95),
+            compile_p50_ms=self._percentile(cmp_ms, 0.50),
+            compile_p95_ms=self._percentile(cmp_ms, 0.95),
+            leck_replay_p50_ms=self._percentile(rep_ms, 0.50),
+            leck_replay_p95_ms=self._percentile(rep_ms, 0.95),
+            peak_mem_p95_mb=self._percentile_f(mem_mb, 0.95),
+        )
+
         vmap = {r["verdict"]: int(r["cnt"]) for r in recent_verdicts}
-        med = durations[len(durations) // 2] if durations else None
-        p95 = durations[min(len(durations) - 1, int(len(durations) * 0.95))] if durations else None
+        med = self._percentile(durations, 0.50)
+        p95 = self._percentile(durations, 0.95)
+        pool_cnt = int(cache_pool_row["cnt"]) if cache_pool_row else 0
+        pool_gb = round(int(cache_pool_row["total_bytes"]) / (1024**3), 2) if cache_pool_row else 0.0
+
         base_kwargs = dict(
             service_version=__version__,
             current_main_sha=main_sha,
@@ -1123,10 +1218,19 @@ class MasterStore:
             jobs_24h_rejected=vmap.get("rejected", 0),
             jobs_24h_error=vmap.get("error", 0),
             median_total_ms_24h=med,
-            updated_at=utc_now(),
+            p95_total_ms_24h=p95,
+            cache_hits_24h=cache_hits_24h,
+            cache_misses_24h=cache_misses_24h,
+            cache_hit_rate_24h=cache_hit_rate,
+            cache_pool_objects=pool_cnt,
+            cache_pool_gb=pool_gb,
+            hourly_24h=hourly_24h,
+            error_breakdown_24h=error_breakdown,
+            stage_latency_24h=stage_latency,
+            updated_at=now,
         )
         if admin:
             return AdminOverviewResponse(
-                **base_kwargs, p95_total_ms_24h=p95, outbox_pending=outbox_pending, archive_pending=archive_pending
+                **base_kwargs, outbox_pending=outbox_pending, archive_pending=archive_pending
             )
         return PublicStatusResponse(**base_kwargs)

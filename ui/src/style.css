@@ -35,9 +35,23 @@ header.topbar {
 }
 .tab.active { background: #173047; border-color: var(--accent); color: var(--text); }
 .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; margin-top: 16px; }
 .card {
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
 }
+.card.mt { margin-top: 16px; }
+.legend { display: flex; gap: 12px; font-size: 12px; color: var(--muted); align-items: center; }
+.legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+.chart-svg { width: 100%; height: 150px; display: block; }
+.chart-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 4px; }
+.err-list { display: flex; flex-direction: column; gap: 10px; }
+.err-row { display: flex; flex-direction: column; gap: 4px; }
+.err-row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+.stage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.stage-cell { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.stage-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.stage-val { font-size: 18px; font-weight: 700; font-family: var(--mono); }
+.empty-hint { color: var(--muted); font-size: 13px; padding: 28px 0; text-align: center; }
 .card h3 { margin: 0 0 10px; font-size: 14px; color: var(--muted); font-weight: 600; }
 .kpi { font-size: 26px; font-weight: 700; font-family: var(--mono); }
 .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }

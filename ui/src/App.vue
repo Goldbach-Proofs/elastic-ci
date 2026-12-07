@@ -54,8 +54,68 @@ function badgeClass(status: string | null): string {
 function fmtMs(ms: number | null | undefined): string {
   if (ms == null) return "-";
   if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(2)}s`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${(ms / 60_000).toFixed(1)}m`;
 }
+
+function fmtPct(rate: number | null | undefined): string {
+  if (rate == null) return "-";
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+function fmtHourShort(iso: string): string {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, "0")}:00`;
+}
+
+const ERROR_LABELS: Record<string, { label: string; infra: boolean }> = {
+  compile_error: { label: "Lean 编译错误", infra: false },
+  statement_mismatch: { label: "定理命题不匹配", infra: false },
+  axiom_violation: { label: "非法公理 / sorryAx", infra: false },
+  static_guard_failed: { label: "静态守卫拦截", infra: false },
+  oom_killed: { label: "提交编译 OOM", infra: true },
+  dep_compile_oom: { label: "冷依赖编译 OOM", infra: true },
+  compile_timeout: { label: "提交编译超时", infra: true },
+  dep_compile_timeout: { label: "冷依赖编译超时", infra: true },
+  replay_timeout: { label: "Leck 内核重放超时", infra: true },
+  cache_fetch_timeout: { label: "缓存/源码下载超时", infra: true },
+  job_timeout: { label: "整单硬超时", infra: true },
+  worker_exception: { label: "Worker 内部异常", infra: true },
+};
+
+function errorMeta(code: string): { label: string; infra: boolean } {
+  return ERROR_LABELS[code] || { label: code, infra: code.includes("timeout") || code.includes("oom") || code.includes("worker") };
+}
+
+const passRate24h = computed(() => {
+  const ps = pubStatus.value;
+  if (!ps || ps.jobs_24h_total === 0) return null;
+  return ps.jobs_24h_accepted / ps.jobs_24h_total;
+});
+
+const hourlyMax = computed(() => {
+  const buckets = pubStatus.value?.hourly_24h || [];
+  let max = 0;
+  for (const b of buckets) {
+    const tot = b.accepted + b.rejected + b.error;
+    if (tot > max) max = tot;
+  }
+  return max;
+});
+
+const errorTotal24h = computed(() =>
+  (pubStatus.value?.error_breakdown_24h || []).reduce((acc, item) => acc + item.count, 0),
+);
+
+const stageCards = computed(() => {
+  const st = pubStatus.value?.stage_latency_24h;
+  return [
+    { name: "1. 缓存 / 源码拉取", p50: st?.cache_fetch_p50_ms, p95: st?.cache_fetch_p95_ms },
+    { name: "2. 冷依赖补编", p50: st?.dep_compile_p50_ms, p95: st?.dep_compile_p95_ms },
+    { name: "3. 用户提交编译", p50: st?.compile_p50_ms, p95: st?.compile_p95_ms },
+    { name: "4. Leck 内核重放", p50: st?.leck_replay_p50_ms, p95: st?.leck_replay_p95_ms },
+  ];
+});
 
 function fmtTime(iso: string | null | undefined): string {
   if (!iso) return "-";
@@ -249,7 +309,7 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.0.0-a.1" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.0.0-beta.1" }}</span>
       </div>
       <div class="tabs">
         <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">集群状态</button>
@@ -266,26 +326,38 @@ onUnmounted(() => {
     <section v-if="tab === 'status' && pubStatus">
       <div class="grid-4">
         <div class="card">
-          <h3>24h 总处理作业</h3>
-          <div class="kpi">{{ pubStatus.jobs_24h_total }}</div>
+          <h3>24h 处理量 / 通过率</h3>
+          <div class="kpi">
+            {{ pubStatus.jobs_24h_total }}
+            <span v-if="passRate24h != null" class="badge b-ok" style="vertical-align: middle; margin-left: 6px">
+              {{ fmtPct(passRate24h) }}
+            </span>
+          </div>
           <div class="sub">
             通过 {{ pubStatus.jobs_24h_accepted }} · 拒绝 {{ pubStatus.jobs_24h_rejected }} · 异常 {{ pubStatus.jobs_24h_error }}
           </div>
         </div>
         <div class="card">
-          <h3>24h 中位耗时</h3>
-          <div class="kpi">{{ fmtMs(pubStatus.median_total_ms_24h) }}</div>
+          <h3>24h 总耗时 (P50 / P95)</h3>
+          <div class="kpi" style="font-size: 22px">
+            {{ fmtMs(pubStatus.median_total_ms_24h) }}
+            <span style="color: var(--muted); font-size: 16px">/ {{ fmtMs(pubStatus.p95_total_ms_24h) }}</span>
+          </div>
           <div class="sub">更新于 {{ fmtTime(pubStatus.updated_at) }}</div>
+        </div>
+        <div class="card">
+          <h3>24h 缓存命中率</h3>
+          <div class="kpi">
+            {{ pubStatus.cache_hit_rate_24h != null ? fmtPct(pubStatus.cache_hit_rate_24h) : "-" }}
+          </div>
+          <div class="sub">
+            命中 {{ pubStatus.cache_hits_24h }} / 未命中 {{ pubStatus.cache_misses_24h }} · 缓存池 {{ pubStatus.cache_pool_objects.toLocaleString() }} 对象 ({{ pubStatus.cache_pool_gb.toFixed(1) }} GiB)
+          </div>
         </div>
         <div class="card">
           <h3>主仓 main SHA</h3>
           <div class="kpi mono" style="font-size: 18px">{{ pubStatus.current_main_sha?.slice(0, 12) || "未同步" }}</div>
-          <div class="sub">零 Overlay，主仓合并后可引用</div>
-        </div>
-        <div class="card">
-          <h3>目标 Leck 底座快照</h3>
-          <div class="kpi mono" style="font-size: 18px">{{ pubStatus.target_base_snapshot_id?.slice(0, 12) || "默认本地" }}</div>
-          <div class="sub">只读挂载 · 增量内核重放</div>
+          <div class="sub">Leck 底座: {{ pubStatus.target_base_snapshot_id?.slice(0, 12) || "本地只读基座" }}</div>
         </div>
       </div>
 
@@ -306,6 +378,111 @@ onUnmounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="row-between" style="margin-bottom: 10px">
+            <h3 style="margin: 0">24h 按小时吞吐趋势</h3>
+            <div class="legend">
+              <span><i class="legend-dot" style="background: var(--ok)"></i>通过</span>
+              <span><i class="legend-dot" style="background: var(--warn)"></i>拒绝</span>
+              <span><i class="legend-dot" style="background: var(--err)"></i>异常</span>
+            </div>
+          </div>
+          <div v-if="hourlyMax === 0" class="empty-hint">近 24 小时暂无终态作业，等待任务接入</div>
+          <div v-else>
+            <svg class="chart-svg" viewBox="0 0 480 140" preserveAspectRatio="none">
+              <line x1="0" y1="20" x2="480" y2="20" stroke="#1e2d3d" stroke-dasharray="3 3" />
+              <line x1="0" y1="80" x2="480" y2="80" stroke="#1e2d3d" stroke-dasharray="3 3" />
+              <line x1="0" y1="138" x2="480" y2="138" stroke="#253445" />
+              <g v-for="(b, idx) in pubStatus.hourly_24h" :key="b.hour_utc">
+                <title>{{ fmtHourShort(b.hour_utc) }} — 通过 {{ b.accepted }} · 拒绝 {{ b.rejected }} · 异常 {{ b.error }}</title>
+                <rect
+                  v-if="b.accepted > 0"
+                  :x="idx * 20 + 3"
+                  :y="138 - ((b.accepted / hourlyMax) * 124)"
+                  width="14"
+                  :height="Math.max(2, (b.accepted / hourlyMax) * 124)"
+                  rx="2"
+                  fill="#22c55e"
+                />
+                <rect
+                  v-if="b.rejected > 0"
+                  :x="idx * 20 + 3"
+                  :y="138 - (((b.accepted + b.rejected) / hourlyMax) * 124)"
+                  width="14"
+                  :height="Math.max(2, (b.rejected / hourlyMax) * 124)"
+                  rx="2"
+                  fill="#f59e0b"
+                />
+                <rect
+                  v-if="b.error > 0"
+                  :x="idx * 20 + 3"
+                  :y="138 - (((b.accepted + b.rejected + b.error) / hourlyMax) * 124)"
+                  width="14"
+                  :height="Math.max(2, (b.error / hourlyMax) * 124)"
+                  rx="2"
+                  fill="#ef4444"
+                />
+              </g>
+            </svg>
+            <div class="chart-axis">
+              <span>{{ pubStatus.hourly_24h[0] ? fmtHourShort(pubStatus.hourly_24h[0].hour_utc) : "-24h" }}</span>
+              <span>{{ pubStatus.hourly_24h[12] ? fmtHourShort(pubStatus.hourly_24h[12].hour_utc) : "-12h" }}</span>
+              <span>峰值 {{ hourlyMax }}/h · 现在</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-between" style="margin-bottom: 10px">
+            <h3 style="margin: 0">24h 失败归因分布 (Top 6)</h3>
+            <span class="sub" style="margin: 0">区分证明错误 vs 资源撞墙</span>
+          </div>
+          <div v-if="!pubStatus.error_breakdown_24h.length" class="empty-hint">近 24 小时无失败 / 异常记录</div>
+          <div v-else class="err-list">
+            <div v-for="item in pubStatus.error_breakdown_24h" :key="item.error_code" class="err-row">
+              <div class="err-row-top">
+                <span>
+                  <span class="badge" :class="errorMeta(item.error_code).infra ? 'b-err' : 'b-warn'" style="margin-right: 6px">
+                    {{ errorMeta(item.error_code).label }}
+                  </span>
+                  <span class="mono" style="color: var(--muted)">{{ item.error_code }}</span>
+                </span>
+                <span class="mono">
+                  {{ item.count }} ({{ errorTotal24h ? ((item.count / errorTotal24h) * 100).toFixed(0) : 0 }}%)
+                </span>
+              </div>
+              <div class="bar">
+                <span
+                  :style="{
+                    width: `${errorTotal24h ? Math.max(4, (item.count / errorTotal24h) * 100) : 0}%`,
+                    background: errorMeta(item.error_code).infra ? 'var(--err)' : 'var(--warn)',
+                  }"
+                ></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt">
+        <div class="row-between" style="margin-bottom: 12px">
+          <h3 style="margin: 0">四段执行耗时分布 (24h P50 / P95)</h3>
+          <span class="badge b-info" v-if="pubStatus.stage_latency_24h.peak_mem_p95_mb != null">
+            峰值内存 P95: {{ (pubStatus.stage_latency_24h.peak_mem_p95_mb / 1024).toFixed(2) }} GiB
+          </span>
+        </div>
+        <div class="stage-grid">
+          <div v-for="st in stageCards" :key="st.name" class="stage-cell">
+            <div class="stage-title">{{ st.name }}</div>
+            <div class="stage-val">
+              {{ fmtMs(st.p50) }}
+              <span style="color: var(--muted); font-size: 13px; font-weight: 500">/ {{ fmtMs(st.p95) }}</span>
+            </div>
+          </div>
         </div>
       </div>
     </section>
