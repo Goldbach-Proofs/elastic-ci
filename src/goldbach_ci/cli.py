@@ -170,13 +170,9 @@ def main(argv: list[str] | None = None) -> int:
                         rel = "lean/" + p.relative_to(src_root_lean).as_posix()
                         sources[module_from_relpath(rel)] = p.read_bytes()
             elif cfg.github_sync.enabled and Path(cfg.github_sync.local_git_dir, "HEAD").is_file():
-                # Prefer live synced proof-repo.git (contains newest merged modules)
+                # Prefer live synced proof-repo.git (contains newest merged modules, single batched git read)
                 repo = ProofRepoManager(cfg.github_sync)
-                repo.sync_main_graph()
-                for mod in repo.snapshot.community_graph:
-                    item = repo.read_module_source(mod)
-                    if item is not None:
-                        sources[mod] = item[1]
+                sources = repo.read_all_local_sources()
             else:
                 conjectures_dir = base_lean / "Conjectures"
                 if conjectures_dir.is_dir():
