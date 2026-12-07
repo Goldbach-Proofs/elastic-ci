@@ -5,10 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/goldbach-ci/app
-EnvironmentFile=/etc/goldbach-ci/master.env
-ExecStartPre=/opt/goldbach-ci/app/.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci/master.toml
-ExecStart=/opt/goldbach-ci/app/.venv/bin/goldbach-ci master run --config /etc/goldbach-ci/master.toml
+WorkingDirectory=/opt/goldbach-ci-v4
+EnvironmentFile=/etc/goldbach-ci-v4/master.env
+ExecStartPre=/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci-v4/master.toml
+ExecStart=/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master run --config /etc/goldbach-ci-v4/master.toml
 Restart=always
 RestartSec=3
 OOMScoreAdjust=-900

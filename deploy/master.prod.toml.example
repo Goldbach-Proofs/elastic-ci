@@ -1,11 +1,11 @@
 # Goldbach CI v4 Master — 生产配置模板（64C256G 推荐配额）
-# 复制到 /etc/goldbach-ci/master.toml 后按需修改；敏感密钥统一写在 /etc/goldbach-ci/master.env (chmod 600)
+# 复制到 /etc/goldbach-ci-v4/master.toml 后按需修改；敏感密钥统一写在 /etc/goldbach-ci-v4/master.env (chmod 600)
 
 host = "127.0.0.1"
 port = 8780
 public_url = "https://ci.goldbach.tech"
-db_path = "/var/lib/goldbach-ci/master.sqlite"
-logs_dir = "/var/lib/goldbach-ci/logs"
+db_path = "/var/lib/goldbach-ci-v4/master.sqlite"
+logs_dir = "/var/lib/goldbach-ci-v4/logs"
 web_callback_base_url = "https://www.goldbach.tech/web/ci-v4"
 
 lease_timeout_s = 60
@@ -57,7 +57,7 @@ enabled = true
 repo = "Goldbach-Proofs/GBPF-DepRebuild"
 remote_url = "https://github.com/Goldbach-Proofs/GBPF-DepRebuild.git"
 target_branch = "main"
-local_git_dir = "/var/lib/goldbach-ci/proof-repo.git"
+local_git_dir = "/var/lib/goldbach-ci-v4/proof-repo.git"
 poll_interval_s = 60
 merge_interval_s = 120
 dry_run = false
@@ -70,9 +70,9 @@ queue_backlog_threshold = 20
 
 # 一次性预热/复用老版本 CI 缓存（不写进日常配置，通过命令行只读参数执行）：
 #   goldbach-ci master import-legacy-cache \
-#     --config /etc/goldbach-ci/master.toml \
-#     --base-dir /var/lib/goldbach-ci/base \
+#     --config /etc/goldbach-ci-v4/master.toml \
+#     --base-dir /var/lib/goldbach-ci-v4/base \
 #     --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
 #     --local-legacy-dir /var/cache/goldbach-lean-deps \
-#     --target-local-cache /var/lib/goldbach-ci/cache \
+#     --target-local-cache /var/lib/goldbach-ci-v4/cache \
 #     --dry-run   # 确认命中率后去掉 --dry-run 执行

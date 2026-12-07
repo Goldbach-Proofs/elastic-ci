@@ -33,7 +33,7 @@ def _resolve_config_path(explicit: str | None, default_name: str) -> Path | None
         if not p.is_file():
             raise SystemExit(f"Config file not found: {p}")
         return p
-    for candidate in (Path(default_name), Path("/etc/goldbach-ci") / default_name):
+    for candidate in (Path(default_name), Path("/etc/goldbach-ci-v4") / default_name):
         if candidate.is_file():
             return candidate
     return None
@@ -81,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     m_imp.add_argument(
         "--target-local-cache",
-        help="Target CI v4 worker cache dir to hardlink/copy matched .oleans into (e.g. /var/lib/goldbach-ci/cache)",
+        help="Target CI v4 worker cache dir to hardlink/copy matched .oleans into (e.g. /var/lib/goldbach-ci-v4/cache)",
     )
     m_imp.add_argument(
         "--copy-local",

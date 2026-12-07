@@ -31,22 +31,22 @@ command -v leck-worker
 ## 2. 初始化代码与宿主目录（Master / Worker 通用）
 
 ```bash
-sudo mkdir -p /opt/goldbach-ci
-sudo git clone https://github.com/Goldbach-Proofs/elastic-ci.git /opt/goldbach-ci/app
-cd /opt/goldbach-ci/app
+sudo mkdir -p /opt/goldbach-ci-v4
+sudo git clone https://github.com/Goldbach-Proofs/elastic-ci.git /opt/goldbach-ci-v4
+cd /opt/goldbach-ci-v4
 sudo bash scripts/bootstrap.sh all    # 纯 Master 可传 master，纯 Worker 可传 worker
 ```
 
 `bootstrap.sh` 会自动完成：
-- 安装 `uv`（若缺失）并执行 `uv sync --frozen` 创建 `/opt/goldbach-ci/app/.venv`（Python 3.14）；
-- 创建配置与运行时目录：`/etc/goldbach-ci/workers`、`/var/lib/goldbach-ci/{logs,storage,work,cache,base}`；
-- 创建无登录沙箱用户 `goldbach-sandbox`，并预建 `/var/lib/goldbach-ci/cache/leck/{records,objects}`（设置 `0777` 权限以兼容 `root` Worker 与 `goldbach-sandbox` `leck` 双向读写）。
+- 安装 `uv`（若缺失）并执行 `uv sync --frozen` 创建 `/opt/goldbach-ci-v4/.venv`（Python 3.14）；
+- 创建配置与运行时目录：`/etc/goldbach-ci-v4/workers`、`/var/lib/goldbach-ci-v4/{logs,storage,work,cache,base}`；
+- 创建无登录沙箱用户 `goldbach-sandbox`，并预建 `/var/lib/goldbach-ci-v4/cache/leck/{records,objects}`（设置 `0777` 权限以兼容 `root` Worker 与 `goldbach-sandbox` `leck` 双向读写）。
 
 安装 systemd 服务单元：
 
 ```bash
-sudo cp /opt/goldbach-ci/app/deploy/systemd/goldbach-ci-master.service /etc/systemd/system/
-sudo cp /opt/goldbach-ci/app/deploy/systemd/goldbach-ci-worker@.service /etc/systemd/system/
+sudo cp /opt/goldbach-ci-v4/deploy/systemd/goldbach-ci-master.service /etc/systemd/system/
+sudo cp /opt/goldbach-ci-v4/deploy/systemd/goldbach-ci-worker@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
@@ -54,10 +54,10 @@ sudo systemctl daemon-reload
 
 ## 3. 准备只读基础底座（Mathlib + GRH 805 模块）
 
-每个 Worker 宿主机需在 `/var/lib/goldbach-ci/base/lean` 下放置锁定版本 `v4.36.0` 的只读底座（可由同机共享给该机所有 `standard` / `grh` Worker）：
+每个 Worker 宿主机需在 `/var/lib/goldbach-ci-v4/base/lean` 下放置锁定版本 `v4.36.0` 的只读底座（可由同机共享给该机所有 `standard` / `grh` Worker）：
 
 ```text
-/var/lib/goldbach-ci/base/
+/var/lib/goldbach-ci-v4/base/
 ├── BASELINE_IDENTITY                      # 可选，跨机一致的基线标识
 └── lean/
     ├── lean-toolchain                     # leanprover/lean4:v4.36.0
@@ -68,7 +68,7 @@ sudo systemctl daemon-reload
         └── packages/                      # Mathlib 及全部依赖 .olean
 ```
 
-确保 `goldbach-sandbox` 对 `/var/lib/goldbach-ci/base` 全树具备可读权限（目录 `0755`、文件 `0644`）。
+确保 `goldbach-sandbox` 对 `/var/lib/goldbach-ci-v4/base` 全树具备可读权限（目录 `0755`、文件 `0644`）。
 
 ---
 
@@ -77,12 +77,12 @@ sudo systemctl daemon-reload
 ### 4.1 准备配置与密钥
 
 ```bash
-sudo cp /opt/goldbach-ci/app/deploy/master.prod.toml.example /etc/goldbach-ci/master.toml
-sudo cp /opt/goldbach-ci/app/deploy/master.env.example       /etc/goldbach-ci/master.env
-sudo chmod 600 /etc/goldbach-ci/master.env
+sudo cp /opt/goldbach-ci-v4/deploy/master.prod.toml.example /etc/goldbach-ci-v4/master.toml
+sudo cp /opt/goldbach-ci-v4/deploy/master.env.example       /etc/goldbach-ci-v4/master.env
+sudo chmod 600 /etc/goldbach-ci-v4/master.env
 ```
 
-核对 `/etc/goldbach-ci/master.toml` 关键配置：
+核对 `/etc/goldbach-ci-v4/master.toml` 关键配置：
 - `public_url`：对外可访问地址（如 `https://ci.goldbach.tech`）
 - `web_callback_base_url`：Web 接收回调地址（如 `https://www.goldbach.tech/web/ci-v4`）
 - `[storage]`：`backend = "oss"`、`oss_bucket`、`oss_endpoint`（杭州同地域优先内网 Endpoint）、`oss_prefix = "maintenance/goldbach-main/ci-v4"`
@@ -98,18 +98,18 @@ sudo chmod 600 /etc/goldbach-ci/master.env
 
 > **预热提示**：上线初期冷依赖链路较长，`dep_compile_timeout_s` 默认放宽至 `3600s`；待缓存热起来并稳定运行后，可按需调回 `1800s`（30m）。
 
-在 `/etc/goldbach-ci/master.env`（`chmod 600`）填入密钥：
+在 `/etc/goldbach-ci-v4/master.env`（`chmod 600`）填入密钥：
 - `CI_WEB_TOKEN`（必填，>= 16 字符）：与 `goldbach-web` 约定的唯一共享密钥（入站 Bearer 鉴权 + 出站回调 HMAC-SHA256 签名）
-- `CI_ADMIN_TOKEN`（可选，>= 8 字符）：`/admin` 面板登录密码（留空首次启动自动生成至 `/var/lib/goldbach-ci/.admin_token`）
+- `CI_ADMIN_TOKEN`（可选，>= 8 字符）：`/admin` 面板登录密码（留空首次启动自动生成至 `/var/lib/goldbach-ci-v4/.admin_token`）
 - `GITHUB_TOKEN`（开启 `github_sync` 时必填）：Fine-grained PAT，仅授目标证明仓 `Contents` + `Pull requests` 读写
 - `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`（开启 OSS 且未挂 ECS RAM Role 时必填）
-- `CI_JWT_SECRET`：**无需手配**，首次启动自动生成并持久化在 `/var/lib/goldbach-ci/.jwt_secret`（`0600`）
+- `CI_JWT_SECRET`：**无需手配**，首次启动自动生成并持久化在 `/var/lib/goldbach-ci-v4/.jwt_secret`（`0600`）
 
 ### 4.2 启动前自检与拉起 Master
 
 ```bash
-set -a && source /etc/goldbach-ci/master.env && set +a
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci/master.toml
+set -a && source /etc/goldbach-ci-v4/master.env && set +a
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master check-config --config /etc/goldbach-ci-v4/master.toml
 
 sudo systemctl enable --now goldbach-ci-master
 sudo systemctl status goldbach-ci-master --no-pager
@@ -137,30 +137,30 @@ curl -s http://127.0.0.1:8780/healthz
    - 默认将命中条目的老 OSS 路径（`maintenance/goldbach-main/cache-pool/v1/main/...`）**直接登记进 CI v4 `artifact_cache`**（零对象拷贝、零带宽开销），弹性 Worker 即可直接预签名下载；如需同步复制到 CI v4 repo-path 目录，可追加 `--oss-copy`（走阿里云 OSS 服务端 `CopyObject`，零宿主机流量）。
 2. **本机老缓存目录硬链接秒级复用（`--local-legacy-dir` + `--target-local-cache`）**：
    - 只读扫描生产机已有的 `/var/cache/goldbach-lean-deps/{legacy_key}.olean`（约 155–167 GiB）；
-   - 同文件系统下直接**硬链接**到 `/var/lib/goldbach-ci/cache/olean/{v4_key}.olean`（零额外占盘、几秒完成；跨分区自动降级复制，如需强制独立副本可加 `--copy-local`），本机 Worker 立刻 0ms 命中，连 OSS 下载都省了！
+   - 同文件系统下直接**硬链接**到 `/var/lib/goldbach-ci-v4/cache/olean/{v4_key}.olean`（零额外占盘、几秒完成；跨分区自动降级复制，如需强制独立副本可加 `--copy-local`），本机 Worker 立刻 0ms 命中，连 OSS 下载都省了！
 
 ### 5.2 标准操作步骤
 
 ```bash
 # 确认 Master 已至少同步一次 proof-repo.git（或显式传入 --sources-dir /path/to/GBPF-DepRebuild/lean）
-set -a && source /etc/goldbach-ci/master.env && set +a
+set -a && source /etc/goldbach-ci-v4/master.env && set +a
 
 # 第 1 步：纯只读 --dry-run，查看命中率与体积（不改 DB、不写磁盘、不调 OSS）
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci master import-legacy-cache \
-  --config /etc/goldbach-ci/master.toml \
-  --base-dir /var/lib/goldbach-ci/base \
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master import-legacy-cache \
+  --config /etc/goldbach-ci-v4/master.toml \
+  --base-dir /var/lib/goldbach-ci-v4/base \
   --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
   --local-legacy-dir /var/cache/goldbach-lean-deps \
-  --target-local-cache /var/lib/goldbach-ci/cache \
+  --target-local-cache /var/lib/goldbach-ci-v4/cache \
   --dry-run
 
 # 第 2 步：确认命中率符合预期后，去掉 --dry-run 正式导入
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci master import-legacy-cache \
-  --config /etc/goldbach-ci/master.toml \
-  --base-dir /var/lib/goldbach-ci/base \
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master import-legacy-cache \
+  --config /etc/goldbach-ci-v4/master.toml \
+  --base-dir /var/lib/goldbach-ci-v4/base \
   --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
   --local-legacy-dir /var/cache/goldbach-lean-deps \
-  --target-local-cache /var/lib/goldbach-ci/cache
+  --target-local-cache /var/lib/goldbach-ci-v4/cache
 ```
 
 > 若 CI v4 部署在新机器（本地没有 `/var/cache/goldbach-lean-deps`），只传 `--mirror-db /path/to/mirror.sqlite` 即可零拷贝挂载全部 OSS 存量 `.olean`；若只需预热本机磁盘，也可只传 `--local-legacy-dir` + `--target-local-cache`。命令完全幂等，可重复执行。
@@ -172,11 +172,11 @@ set -a && source /etc/goldbach-ci/master.env && set +a
 ### 6.1 配置公共 `worker.toml`
 
 ```bash
-sudo cp /opt/goldbach-ci/app/deploy/worker.toml.example /etc/goldbach-ci/worker.toml
+sudo cp /opt/goldbach-ci-v4/deploy/worker.toml.example /etc/goldbach-ci-v4/worker.toml
 ```
 
 核心默认行为：
-- **本地共享缓存并排布局**：同机所有 Worker 共享 `/var/lib/goldbach-ci/cache`，`olean/{cache_key}.olean` 与 `{cache_key}.leck.tar.gz` **同名并排**存放（与 OSS `artifacts/<Module/Path>/{cache_key}.{olean,leck.tar.gz}` 一致），`leck/{records,objects}` 为 Leck 独立活动存储。
+- **本地共享缓存并排布局**：同机所有 Worker 共享 `/var/lib/goldbach-ci-v4/cache`，`olean/{cache_key}.olean` 与 `{cache_key}.leck.tar.gz` **同名并排**存放（与 OSS `artifacts/<Module/Path>/{cache_key}.{olean,leck.tar.gz}` 一致），`leck/{records,objects}` 为 Leck 独立活动存储。
 - **自适应并发与 OOM 断点阶梯降级**：默认 `max_parallel_modules = 4`、`oom_backoff_ladder = [[4,4], [4,2], [2,2], [1,2], [1,1]]`。任一模块 OOM 自动保留已编完模块的 `.olean`，回收同批进程并降级续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
 
 ### 6.2 签发无状态 Worker JWT
@@ -184,30 +184,30 @@ sudo cp /opt/goldbach-ci/app/deploy/worker.toml.example /etc/goldbach-ci/worker.
 可通过 `/admin` 面板（`JWT 签发` 页签）或 Master CLI 签发：
 
 ```bash
-set -a && source /etc/goldbach-ci/master.env && set +a
+set -a && source /etc/goldbach-ci-v4/master.env && set +a
 
 # standard 节点
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci master issue-token \
-  --config /etc/goldbach-ci/master.toml \
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master issue-token \
+  --config /etc/goldbach-ci-v4/master.toml \
   --worker-id std-1 --tier standard --trust trusted --days 180 \
-  | sudo tee /etc/goldbach-ci/workers/std-1.env >/dev/null
+  | sudo tee /etc/goldbach-ci-v4/workers/std-1.env >/dev/null
 
 # grh 节点
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci master issue-token \
-  --config /etc/goldbach-ci/master.toml \
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master issue-token \
+  --config /etc/goldbach-ci-v4/master.toml \
   --worker-id grh-1 --tier grh --trust trusted --days 180 \
-  | sudo tee /etc/goldbach-ci/workers/grh-1.env >/dev/null
+  | sudo tee /etc/goldbach-ci-v4/workers/grh-1.env >/dev/null
 
-sudo chmod 600 /etc/goldbach-ci/workers/*.env
+sudo chmod 600 /etc/goldbach-ci-v4/workers/*.env
 ```
 
-> 若系统 `lean` / `leck` 位于非标准路径（例如 `/root/.elan/bin`），可在 `/etc/goldbach-ci/worker.toml` 写绝对路径或在 `/etc/goldbach-ci/workers/*.env` 补充 `PATH=...` 与 `ELAN_HOME=...`。
+> 若系统 `lean` / `leck` 位于非标准路径（例如 `/root/.elan/bin`），可在 `/etc/goldbach-ci-v4/worker.toml` 写绝对路径或在 `/etc/goldbach-ci-v4/workers/*.env` 补充 `PATH=...` 与 `ELAN_HOME=...`。
 
 ### 6.3 Worker 自检与拉起待命
 
 ```bash
-set -a && source /etc/goldbach-ci/workers/std-1.env && set +a
-/opt/goldbach-ci/app/.venv/bin/goldbach-ci worker check --config /etc/goldbach-ci/worker.toml
+set -a && source /etc/goldbach-ci-v4/workers/std-1.env && set +a
+/opt/goldbach-ci-v4/.venv/bin/goldbach-ci worker check --config /etc/goldbach-ci-v4/worker.toml
 
 sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 ```
@@ -223,7 +223,7 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 3. **观察要点**：
    - 查看 `/admin` 作业分页列表与弹窗日志，核对 `cache_hits`、OOM 降级日志（`[OOM-BACKOFF]`）、Leck 重放耗时及 `Outbox` 待投递数为 `0`；
    - 确认新通过的证明在 OSS `maintenance/goldbach-main/ci-v4/artifacts/...` 下同时生成 `.olean` 与 `.leck.tar.gz`，且 Merge Train 正常提 PR 合入主仓。
-4. **预热期结束后**：将 `/etc/goldbach-ci/master.toml` 中 `dep_compile_timeout_s` 从 `3600` 按需调整回 `1800` 并 `systemctl restart goldbach-ci-master`（<1s 无感重启，不影响在途 Worker）。
+4. **预热期结束后**：将 `/etc/goldbach-ci-v4/master.toml` 中 `dep_compile_timeout_s` 从 `3600` 按需调整回 `1800` 并 `systemctl restart goldbach-ci-master`（<1s 无感重启，不影响在途 Worker）。
 
 ---
 
@@ -234,14 +234,14 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 ```bash
 # 1. 在 /admin 点击对应 Worker 的「排空维护」等待在途任务跑完（可选）
 # 2. 执行升级脚本（拉取 main -> uv sync --frozen -> 预检配置 -> 重启服务）
-sudo bash /opt/goldbach-ci/app/scripts/update.sh
+sudo bash /opt/goldbach-ci-v4/scripts/update.sh
 ```
 
 ### 8.2 SQLite 热备与 Prometheus 监控
 
 - **SQLite 热备**（禁止直接 `cp` 写入中的 WAL 文件）：
   ```bash
-  sqlite3 /var/lib/goldbach-ci/master.sqlite ".backup '/backup/master-$(date +%F).sqlite'"
+  sqlite3 /var/lib/goldbach-ci-v4/master.sqlite ".backup '/backup/master-$(date +%F).sqlite'"
   ```
 - **Prometheus**：采集 `GET /metrics`（`goldbach_ci_jobs_submitted_total`、`goldbach_ci_jobs_finished_total`、`goldbach_ci_workers_online`、`goldbach_ci_queue_depth`）。
 
@@ -251,6 +251,6 @@ sudo bash /opt/goldbach-ci/app/scripts/update.sh
 | --- | --- |
 | Worker 启动即报 `HTTP 401` | 核对 `CI_WORKER_JWT` 是否过期或与 Master `.jwt_secret` 不一致 |
 | `worker check` 报 `systemd-run` 失败 | 确认宿主机启用 cgroup v2 且 `goldbach-sandbox` 对 `base_dir` / `lean` / `leck` 有读/执行权限 |
-| `leck` 报权限拒绝（`Permission denied`） | 确认 `/var/lib/goldbach-ci/cache/leck/{records,objects}` 存在且 `chmod 0777` |
+| `leck` 报权限拒绝（`Permission denied`） | 确认 `/var/lib/goldbach-ci-v4/cache/leck/{records,objects}` 存在且 `chmod 0777` |
 | 作业出现 `dep_compile_timeout` | 确认是否已跑 `import-legacy-cache`，并在预热期保持 `dep_compile_timeout_s = 3600` |
 | Web 收不到回调 | 查看 `/admin` `Outbox 待投递回调` 及 `journalctl -u goldbach-ci-master -n 100`，核对 `web_callback_base_url` 与 `CI_WEB_TOKEN` |

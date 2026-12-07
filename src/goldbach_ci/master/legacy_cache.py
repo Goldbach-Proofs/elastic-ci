@@ -4,7 +4,7 @@ Supports two zero-recompilation, strictly read-only reuse paths (usable independ
 1. `mirror_db` (`mirror.sqlite`): safe SQLite read-only backup snapshot -> registers legacy OSS keys
    (`maintenance/goldbach-main/cache-pool/v1/main/...`) directly in CI v4 `artifact_cache` (or server-side
    OSS `CopyObject` into repo-path keys with `--oss-copy`).
-2. `local_legacy_dir` (`/var/cache/goldbach-lean-deps`) + `target_local_cache` (`/var/lib/goldbach-ci/cache`):
+2. `local_legacy_dir` (`/var/cache/goldbach-lean-deps`) + `target_local_cache` (`/var/lib/goldbach-ci-v4/cache`):
    matches local `{legacy_key_64}.olean` files and hardlinks (zero extra disk, fallback copy across filesystems,
    or `--copy-local` for independent copies) into `target_local_cache/olean/{v4_key}.olean` for instant 0ms hits.
 """
