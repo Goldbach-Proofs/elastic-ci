@@ -1,0 +1,457 @@
+"""Leck CLI verification runner (verify_proof / refute / check_statement / build_base_snapshot)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import re
+import tarfile
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..shared.hashing import sha256_file
+from ..shared.policy import is_grh_import, parse_imports_fast, relpath_from_module
+from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
+from .sandbox import SandboxRunner
+
+ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def discover_base_olean_dirs(base_dir: Path) -> list[Path]:
+    """Return all Lake-built .olean directories under base_dir/lean (root + packages/*)."""
+    lean_root = base_dir / "lean"
+    dirs: list[Path] = []
+    root_lib = lean_root / ".lake" / "build" / "lib" / "lean"
+    if root_lib.is_dir():
+        dirs.append(root_lib)
+    pkgs = lean_root / ".lake" / "packages"
+    if pkgs.is_dir():
+        for p in sorted(pkgs.glob("*/.lake/build/lib/lean")):
+            if p.is_dir():
+                dirs.append(p)
+    return dirs
+
+
+def compute_baseline_identity(base_dir: Path, search_paths: list[Path], baseline_mods: list[str] | None = None) -> str:
+    """Deterministic SHA-256 identity covering the immutable base foundation."""
+    lean_root = base_dir / "lean"
+    h = hashlib.sha256()
+    id_file = base_dir / "BASELINE_IDENTITY"
+    if id_file.is_file():
+        h.update(id_file.read_text(encoding="ascii").strip().encode("ascii") + b"\0")
+    for name in ("lean-toolchain", "lake-manifest.json", "lakefile.toml", "lakefile.lean"):
+        p = lean_root / name
+        if p.is_file():
+            h.update(name.encode("utf-8") + b"\0" + p.read_bytes())
+    for mod in baseline_mods or []:
+        h.update(b"mod:" + mod.encode("utf-8") + b"\0")
+    for sp in search_paths:
+        try:
+            rel_sp = sp.relative_to(base_dir).as_posix()
+        except ValueError:
+            rel_sp = sp.as_posix()
+        h.update(rel_sp.encode("utf-8") + b"\0")
+    return h.hexdigest()
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def export_module_leck_bundle(leck_store_dir: Path, module: str) -> bytes | None:
+    """Pack the newest verified Leck record + object for `module` into a portable .tar.gz bundle."""
+    records_dir = leck_store_dir / "records"
+    objects_dir = leck_store_dir / "objects"
+    if not records_dir.is_dir() or not objects_dir.is_dir():
+        return None
+    best_rec: tuple[float, Path, dict] | None = None
+    for rec_path in records_dir.glob("*.leck"):
+        try:
+            data = json.loads(rec_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("module") != module:
+            continue
+        obj_sha = str(data.get("object") or "")
+        key_hex = str(data.get("key") or rec_path.stem)
+        if not _HEX64_RE.fullmatch(obj_sha) or not _HEX64_RE.fullmatch(key_hex):
+            continue
+        if not (objects_dir / obj_sha).is_file():
+            continue
+        mtime = rec_path.stat().st_mtime
+        if best_rec is None or mtime > best_rec[0]:
+            best_rec = (mtime, rec_path, data)
+
+    if best_rec is None:
+        return None
+    _, rec_path, data = best_rec
+    obj_sha = str(data["object"])
+    obj_path = objects_dir / obj_sha
+    rec_bytes = rec_path.read_bytes()
+    obj_bytes = obj_path.read_bytes()
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for arcname, raw in ((f"records/{rec_path.name}", rec_bytes), (f"objects/{obj_sha}", obj_bytes)):
+            ti = tarfile.TarInfo(name=arcname)
+            ti.size = len(raw)
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def _ensure_leck_store_dirs(leck_store_dir: Path) -> tuple[Path, Path]:
+    """Create Leck store directories writable by both Worker and goldbach-sandbox UID."""
+    records_dir = leck_store_dir / "records"
+    objects_dir = leck_store_dir / "objects"
+    for d in (leck_store_dir, records_dir, objects_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o777)
+        except OSError:
+            pass
+    return records_dir, objects_dir
+
+
+def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
+    """Install a trusted .leck.tar.gz bundle (records/<k>.leck + objects/<sha>) into local Leck store."""
+    records_dir, objects_dir = _ensure_leck_store_dirs(leck_store_dir)
+    extracted_objects: dict[str, bytes] = {}
+    extracted_records: dict[str, bytes] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile() or member.issym() or member.islnk():
+                    return False
+                parts = member.name.replace("\\", "/").lstrip("./").split("/")
+                if len(parts) != 2:
+                    return False
+                kind_dir, fname = parts
+                f = tf.extractfile(member)
+                if f is None:
+                    return False
+                raw = f.read()
+                if kind_dir == "objects" and _HEX64_RE.fullmatch(fname):
+                    if hashlib.sha256(raw).hexdigest() != fname:
+                        return False
+                    extracted_objects[fname] = raw
+                elif kind_dir == "records" and fname.endswith(".leck") and _HEX64_RE.fullmatch(fname[:-5]):
+                    extracted_records[fname] = raw
+                else:
+                    return False
+    except (tarfile.TarError, OSError):
+        return False
+
+    if not extracted_objects or not extracted_records:
+        return False
+
+    # Publish objects first, then records (Leck atomic visibility invariant)
+    for dst_dir, items in ((objects_dir, extracted_objects), (records_dir, extracted_records)):
+        for fname, raw in items.items():
+            target = dst_dir / fname
+            if target.is_file():
+                continue
+            fd, tmp_name = tempfile.mkstemp(dir=dst_dir, prefix=".install-")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                try:
+                    os.chmod(tmp_name, 0o644)
+                except OSError:
+                    pass
+                os.replace(tmp_name, target)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+    return True
+
+
+@dataclass
+class LeckOutcome:
+    verdict: Verdict
+    error_code: str | None = None
+    diagnostic: str = ""
+    manifest: ProofManifest | None = None
+    replay_ms: int = 0
+    peak_mem_mb: float = 0.0
+
+
+class LeckRunner:
+    """Invokes `leck match` (v1 per-job CLI + read-only base snapshot) inside SandboxRunner."""
+
+    def __init__(
+        self,
+        *,
+        sandbox: SandboxRunner,
+        lean_bin: str,
+        leck_bin: str,
+        leck_worker_bin: str,
+    ) -> None:
+        self.sandbox = sandbox
+        self.lean_bin = lean_bin
+        self.leck_bin = leck_bin
+        self.leck_worker_bin = leck_worker_bin
+
+    async def verify_submission(
+        self,
+        *,
+        kind: str,
+        module: str,
+        entry_file: Path,
+        statement_text: str,
+        work_dir: Path,
+        out_root: Path,
+        base_dir: Path,
+        leck_store_dir: Path,
+        files_sha256: dict[str, str],
+        limits: ResourceLimits,
+        log_fn: Callable[[str], None],
+        compiled_modules: list[str] | None = None,
+        uses_grh: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> LeckOutcome:
+        t0 = time.monotonic()
+        effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
+        expect_file = work_dir / "expected_statement.txt"
+        effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
+        expect_file.write_text(effective_stmt, encoding="utf-8")
+
+        base_dirs = discover_base_olean_dirs(base_dir)
+        lean_path_parts = [str(out_root), *(str(d) for d in base_dirs)]
+
+        env = dict(os.environ)
+        env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
+        env["LECK_WORKER"] = self.leck_worker_bin
+        env["LEAN_NUM_THREADS"] = "1"
+        env["TMPDIR"] = str(work_dir)
+
+        # Build controller-owned prepared manifest so Leck never invokes `lake`
+        mod_names = list(dict.fromkeys([*(compiled_modules or []), module]))
+        prepared_modules = []
+        for mod_name in mod_names:
+            rel = relpath_from_module(mod_name).removeprefix("lean/")
+            olean = (out_root / rel).with_suffix(".olean")
+            if not olean.is_file():
+                continue
+            parts = [olean]
+            priv = Path(str(olean) + ".private")
+            srv = Path(str(olean) + ".server")
+            if priv.is_file() and srv.is_file():
+                parts.extend([srv, priv])
+            prepared_modules.append(
+                {
+                    "name": mod_name,
+                    "path": str(olean),
+                    "sha256": [sha256_file(p) for p in parts],
+                }
+            )
+
+        if not uses_grh and entry_file.is_file():
+            try:
+                uses_grh = any(is_grh_import(imp) for imp in parse_imports_fast(entry_file.read_text(encoding="utf-8")))
+            except OSError:
+                pass
+
+        baseline_mods: list[str] = []
+        if any((d / "Mathlib.olean").is_file() for d in base_dirs):
+            baseline_mods.append("Mathlib")
+        if any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
+            baseline_mods.append("ResearchSupport.Defs")
+        if uses_grh:
+            if any((d / "Main.olean").is_file() for d in base_dirs):
+                baseline_mods.append("Main")
+            if any((d / "Statements.olean").is_file() for d in base_dirs):
+                baseline_mods.append("Statements")
+
+        prepared_manifest: dict = {
+            "targets": [module],
+            "modules": prepared_modules,
+        }
+        if baseline_mods and base_dirs:
+            prepared_manifest["baseline"] = {
+                "modules": baseline_mods,
+                "identity": compute_baseline_identity(base_dir, base_dirs, baseline_mods),
+                "search_path": [str(d) for d in base_dirs],
+            }
+
+        prepared_file = work_dir / "prepared.json"
+        prepared_file.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
+        _ensure_leck_store_dirs(leck_store_dir)
+
+        cmd = [
+            self.leck_bin,
+            "match",
+            "--prepared",
+            str(prepared_file),
+            "--theorem",
+            module,
+            "--expect",
+            str(expect_file),
+            "--artifact-dir",
+            str(leck_store_dir),
+            "--fresh",
+            "-j1",
+            "-t1",
+            "--json",
+        ]
+
+        log_fn(f"[LECK] Running: leck match --prepared prepared.json --theorem {module} --fresh ...")
+        res = await self.sandbox.run(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            limits=limits,
+            timeout_s=effective_timeout,
+            readonly_paths=[base_dir],
+            readwrite_paths=[work_dir, leck_store_dir],
+            cancel_event=cancel_event,
+        )
+        replay_ms = int((time.monotonic() - t0) * 1000)
+
+        if res.cancelled:
+            return LeckOutcome(Verdict.ERROR, "cancelled", "cancelled by master", replay_ms=replay_ms)
+        if res.oom_killed:
+            log_fn(f"[LECK] OOM wall={res.wall_s:.2f}s peak={res.peak_mem_mb / 1024:.2f}GiB")
+            return LeckOutcome(
+                Verdict.REJECTED,
+                "oom_killed",
+                "leck kernel replay exceeded memory limit",
+                replay_ms=replay_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+        if res.timed_out:
+            log_fn(f"[LECK] TIMEOUT wall={res.wall_s:.2f}s (budget={effective_timeout:.0f}s)")
+            return LeckOutcome(
+                Verdict.REJECTED,
+                "replay_timeout",
+                f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
+                replay_ms=replay_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        report = _parse_json_tail(res.stdout)
+        if report is None:
+            diag = (res.stderr or res.stdout or f"leck exited {res.returncode}").strip()[-2000:]
+            log_fn(f"[LECK] FAIL rc={res.returncode}: {diag}")
+            verdict = Verdict.REJECTED if res.returncode == 1 else Verdict.ERROR
+            return LeckOutcome(verdict, "leck_failed", diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
+
+        matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
+        axioms = sorted(str(a) for a in (report.get("axioms") or []))
+        forbidden_axioms = [a for a in axioms if a not in ALLOWED_AXIOMS]
+
+        if not matched:
+            code = str(report.get("code") or "goal_mismatch")
+            mod_reasons = [
+                f"{m.get('module')}: {m.get('reason') or m.get('code')}"
+                for m in (report.get("modules") or [])
+                if isinstance(m, dict) and m.get("outcome") != "verified"
+            ]
+            diag = str(
+                report.get("reason")
+                or report.get("message")
+                or ("; ".join(mod_reasons) if mod_reasons else "")
+                or f"leck refused submission ({code})"
+            )
+            log_fn(f"[LECK] REJECTED ({code}) wall={res.wall_s:.2f}s: {diag}")
+            return LeckOutcome(Verdict.REJECTED, code, diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
+
+        if forbidden_axioms:
+            diag = f"forbidden axioms used: {', '.join(forbidden_axioms)}"
+            log_fn(f"[LECK] REJECTED (axiom_forbidden): {diag}")
+            return LeckOutcome(
+                Verdict.REJECTED, "axiom_forbidden", diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb
+            )
+
+        rests_on = [
+            ModuleHash(module=str(m["module"]), sha256=str(m.get("sha256") or ""))
+            for m in (report.get("rests_on") or [])
+            if isinstance(m, dict) and m.get("module")
+        ]
+        manifest = ProofManifest(
+            module=module,
+            theorem=module,
+            axioms=axioms,
+            rests_on=rests_on,
+            defs=[],
+            entry_sha256=sha256_file(entry_file),
+            files_sha256=files_sha256,
+        )
+        log_fn(f"[LECK] ACCEPTED {module} wall={res.wall_s:.2f}s peak={res.peak_mem_mb / 1024:.2f}GiB axioms={axioms}")
+        return LeckOutcome(Verdict.ACCEPTED, manifest=manifest, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
+
+    async def check_statement(
+        self,
+        *,
+        statement_text: str,
+        statement_imports: list[str],
+        work_dir: Path,
+        base_dir: Path,
+        limits: ResourceLimits,
+        log_fn: Callable[[str], None],
+        cancel_event: asyncio.Event | None = None,
+        timeout_s: float | None = None,
+    ) -> LeckOutcome:
+        t0 = time.monotonic()
+        effective_timeout = min(60.0, float(limits.compile_timeout_s)) if timeout_s is None else max(1.0, float(timeout_s))
+        base_dirs = discover_base_olean_dirs(base_dir)
+        lines = [f"import {imp}" for imp in statement_imports]
+        if not lines and any((d / "Mathlib.olean").is_file() for d in base_dirs):
+            lines.append("import Mathlib")
+        lines.append("")
+        lines.append(f"def _goldbach_check_statement : Prop := ({statement_text})")
+        check_file = work_dir / "CheckStatement.lean"
+        check_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        if base_dirs:
+            env["LEAN_PATH"] = os.pathsep.join(str(d) for d in base_dirs)
+
+        cmd = [
+            self.lean_bin,
+            "--threads=2",
+            "-DautoImplicit=false",
+            "-DrelaxedAutoImplicit=false",
+            str(check_file),
+        ]
+        res = await self.sandbox.run(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            limits=limits,
+            timeout_s=effective_timeout,
+            readonly_paths=[base_dir],
+            readwrite_paths=[work_dir],
+            cancel_event=cancel_event,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if res.returncode == 0:
+            log_fn(f"[STMT] ACCEPTED wall={res.wall_s:.2f}s")
+            return LeckOutcome(Verdict.ACCEPTED, replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb)
+        diag = (res.stderr or res.stdout or f"lean exited {res.returncode}").strip()[-2000:]
+        log_fn(f"[STMT] REJECTED wall={res.wall_s:.2f}s: {diag}")
+        return LeckOutcome(
+            Verdict.REJECTED, "statement_type_error", diag, replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb
+        )
+
+
+def _parse_json_tail(stdout: str) -> dict | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    for candidate in [text, *reversed(text.splitlines())]:
+        s = candidate.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    return None

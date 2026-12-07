@@ -1,0 +1,446 @@
+"""Bare Git proof repository manager: community import graph, on-demand source serving, and Merge Train."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ..shared.config import GitHubSyncConfig
+from ..shared.hashing import sha256_bytes
+from ..shared.policy import extract_and_validate_tar_gz, module_from_relpath, parse_imports_fast, relpath_from_module
+
+LOG = logging.getLogger("goldbach_ci.git_repo")
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+
+
+@dataclass
+class MainGraphSnapshot:
+    main_sha: str | None
+    community_graph: dict[str, list[str]]
+    module_sha256: dict[str, str]
+
+
+class ProofRepoManager:
+    """Maintains a local bare git mirror of the proof repository on Master (zero Lean)."""
+
+    def __init__(self, cfg: GitHubSyncConfig) -> None:
+        self.cfg = cfg
+        self.git_dir = Path(cfg.local_git_dir)
+        self._lock = threading.RLock()
+        self._git_lock = threading.RLock()
+        self._snapshot = MainGraphSnapshot(main_sha=None, community_graph={}, module_sha256={})
+        self._uid_cache: dict[str, int] = {}
+
+    @property
+    def snapshot(self) -> MainGraphSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def set_static_snapshot(self, main_sha: str, sources: dict[str, bytes]) -> None:
+        """Seed in-memory graph directly (handy for unit tests / offline dev without a remote)."""
+        graph: dict[str, list[str]] = {}
+        hashes: dict[str, str] = {}
+        for mod, raw in sources.items():
+            hashes[mod] = sha256_bytes(raw)
+            graph[mod] = parse_imports_fast(raw.decode("utf-8", errors="replace"))
+        with self._lock:
+            self._snapshot = MainGraphSnapshot(main_sha=main_sha, community_graph=graph, module_sha256=hashes)
+            self._static_blobs = dict(sources)
+
+    def _auth_remote_url(self) -> str:
+        return self.cfg.remote_url
+
+    def _run_git(
+        self, args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 120
+    ) -> bytes:
+        full_env = dict(os.environ)
+        full_env["GIT_TERMINAL_PROMPT"] = "0"
+        if self.cfg.github_token and self.cfg.remote_url.startswith("https://"):
+            basic = base64.b64encode(f"x-access-token:{self.cfg.github_token}".encode()).decode("ascii")
+            full_env["GIT_CONFIG_COUNT"] = "1"
+            full_env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+            full_env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+        if env:
+            full_env.update(env)
+        cmd = ["git"]
+        if cwd is None:
+            cmd += ["--git-dir", str(self.git_dir)]
+        proc = subprocess.run(
+            cmd + args,
+            cwd=str(cwd) if cwd else None,
+            env=full_env,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            # Never leak credentials in error logs
+            if self.cfg.github_token:
+                err = err.replace(self.cfg.github_token, "***")
+            raise RuntimeError(f"git {' '.join(args[:3])} failed (rc={proc.returncode}): {err}")
+        return proc.stdout
+
+    async def _run_git_async(
+        self, args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 120
+    ) -> bytes:
+        return await asyncio.to_thread(self._run_git, args, cwd=cwd, env=env, timeout=timeout)
+
+    def ensure_initialized(self) -> None:
+        if not self.cfg.enabled or not self.cfg.remote_url:
+            return
+        with self._git_lock:
+            if not (self.git_dir / "HEAD").is_file():
+                self.git_dir.parent.mkdir(parents=True, exist_ok=True)
+                self._run_git(["init", "--bare", str(self.git_dir)], cwd=self.git_dir.parent)
+            # Clear stale shallow.lock left behind by an interrupted git fetch
+            stale_lock = self.git_dir / "shallow.lock"
+            if stale_lock.is_file():
+                try:
+                    if time.time() - stale_lock.stat().st_mtime > 30:
+                        stale_lock.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def sync_and_scan(self) -> tuple[str | None, bool, bool]:
+        """Fetch target branch and rebuild community module graph.
+
+        Returns (new_main_sha, sha_changed, base_layer_changed).
+        """
+        if not self.cfg.enabled or not self.cfg.remote_url:
+            return self.snapshot.main_sha, False, False
+
+        self.ensure_initialized()
+        branch = self.cfg.target_branch
+        remote = self._auth_remote_url()
+        with self._git_lock:
+            prev_snap = self.snapshot
+            prev_sha = prev_snap.main_sha
+            self._run_git(
+                ["fetch", "--depth=1", remote, f"+refs/heads/{branch}:refs/heads/{branch}"],
+                timeout=300,
+            )
+            new_sha = self._run_git(["rev-parse", f"refs/heads/{branch}^{{commit}}"]).decode().strip()
+            if new_sha == prev_sha and prev_snap.community_graph:
+                return new_sha, False, False
+
+            base_changed = False
+            if prev_sha is not None:
+                try:
+                    changed = (
+                        self._run_git(["diff", "--name-only", prev_sha, new_sha])
+                        .decode("utf-8", errors="replace")
+                        .splitlines()
+                    )
+                    for path in changed:
+                        if any(path == p or path.startswith(p) for p in self.cfg.base_trigger_paths):
+                            base_changed = True
+                            break
+                except RuntimeError:
+                    base_changed = False
+
+            graph, hashes = self._scan_tree(new_sha)
+            new_snap = MainGraphSnapshot(main_sha=new_sha, community_graph=graph, module_sha256=hashes)
+            with self._lock:
+                self._snapshot = new_snap
+            LOG.info(
+                "Synced proof-repo %s@%s (%d community modules, base_changed=%s)",
+                branch,
+                new_sha[:12],
+                len(graph),
+                base_changed,
+            )
+            return new_sha, True, base_changed
+
+    def _scan_tree(self, rev: str) -> tuple[dict[str, list[str]], dict[str, str]]:
+        graph: dict[str, list[str]] = {}
+        hashes: dict[str, str] = {}
+        try:
+            raw = self._run_git(["ls-tree", "-r", "-z", rev, "--", "lean/Conjectures"])
+        except RuntimeError:
+            return graph, hashes
+        entries: list[tuple[str, bytes]] = []
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            header, name_b = entry.split(b"\t", 1)
+            if header.startswith(b"100") and name_b.endswith(b".lean"):
+                rel = os.fsdecode(name_b)
+                blob_id = header.split()[2]
+                entries.append((rel, blob_id))
+
+        if not entries:
+            return graph, hashes
+
+        proc = subprocess.Popen(
+            ["git", "--git-dir", str(self.git_dir), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            for rel, blob_id in entries:
+                proc.stdin.write(blob_id + b"\n")
+                proc.stdin.flush()
+                meta_line = proc.stdout.readline().split()
+                if len(meta_line) < 3 or meta_line[1] != b"blob":
+                    continue
+                size = int(meta_line[2])
+                data = proc.stdout.read(size)
+                proc.stdout.read(1)  # trailing LF
+                mod = module_from_relpath(rel)
+                hashes[mod] = sha256_bytes(data)
+                graph[mod] = parse_imports_fast(data.decode("utf-8", errors="replace"))
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=15)
+        return graph, hashes
+
+    def read_module_source(self, module: str) -> tuple[str, bytes, str] | None:
+        """Read authoritative .lean bytes from static blobs or bare git. Returns (relpath, bytes, sha256)."""
+        rel = relpath_from_module(module)
+        with self._lock:
+            static_blobs = getattr(self, "_static_blobs", None)
+            if static_blobs and module in static_blobs:
+                raw = static_blobs[module]
+                return rel, raw, sha256_bytes(raw)
+            sha = self._snapshot.main_sha
+            if not sha or not (self.git_dir / "HEAD").is_file():
+                return None
+            try:
+                raw = self._run_git(["cat-file", "blob", f"{sha}:{rel}"])
+            except RuntimeError:
+                return None
+            return rel, raw, sha256_bytes(raw)
+
+    async def resolve_github_uid(self, username: str) -> int | None:
+        clean = username.strip()
+        if not clean:
+            return None
+        if clean in self._uid_cache:
+            return self._uid_cache[clean]
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "goldbach-ci-v2"}
+        if self.cfg.github_token:
+            headers["Authorization"] = f"Bearer {self.cfg.github_token}"
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"https://api.github.com/users/{clean}", headers=headers)
+            if resp.status_code == 200:
+                uid = int(resp.json()["id"])
+                self._uid_cache[clean] = uid
+                return uid
+        except Exception as exc:
+            LOG.warning("Failed to lookup GitHub UID for %s: %s", clean, exc)
+        return None
+
+    async def merge_batch(
+        self,
+        pending_jobs: list[tuple[dict[str, Any], bytes]],
+    ) -> list[dict[str, Any]]:
+        """Commit each accepted proof independently into a batch branch, open PR & merge.
+
+        Conflicting items are isolated per-job so one bad conflict never blocks the batch.
+        Returns list of outcome dicts: {job_id, status: archived|conflict, commit_sha, pr_url, pr_number, error}.
+        """
+        if not pending_jobs:
+            return []
+        if not self.cfg.enabled or not self.cfg.remote_url:
+            return []
+
+        results: list[dict[str, Any]] = []
+        branch = self.cfg.target_branch
+        remote = self._auth_remote_url()
+        batch_branch = f"ci-v2/merge-train-{int(time.time())}"
+
+        with tempfile.TemporaryDirectory(prefix="gb-train-") as tmp:
+            work = Path(tmp) / "repo"
+            local_ready = (self.git_dir / "HEAD").is_file() and (
+                (self.git_dir / "refs" / "heads" / branch).is_file() or (self.git_dir / "packed-refs").is_file()
+            )
+            if local_ready:
+                await self._run_git_async(
+                    ["clone", "--no-hardlinks", "--branch", branch, str(self.git_dir), str(work)],
+                    cwd=Path(tmp),
+                    timeout=60,
+                )
+                await self._run_git_async(["remote", "set-url", "origin", remote], cwd=work, timeout=15)
+            else:
+                await self._run_git_async(
+                    ["clone", "--depth=1", "--branch", branch, remote, str(work)], cwd=Path(tmp), timeout=180
+                )
+            await self._run_git_async(["checkout", "-b", batch_branch], cwd=work)
+
+            committed: list[tuple[dict[str, Any], str]] = []
+            for job, bundle_bytes in pending_jobs:
+                job_id = job["job_id"]
+                files, violations = extract_and_validate_tar_gz(bundle_bytes)
+                if violations or not files:
+                    results.append(
+                        {
+                            "job_id": job_id,
+                            "status": "conflict",
+                            "error": f"bundle unpack failed during archive: {violations[0].message if violations else 'empty'}",
+                        }
+                    )
+                    continue
+
+                # Check for existing conflicting target files (replacing a `sorry` stub is allowed)
+                conflicts: list[str] = []
+                for rel in files:
+                    target = work / rel
+                    if target.exists():
+                        existing = target.read_bytes()
+                        if existing != files[rel] and b"sorry" not in existing:
+                            conflicts.append(rel)
+                if conflicts:
+                    results.append(
+                        {
+                            "job_id": job_id,
+                            "status": "conflict",
+                            "error": f"file already exists with different content: {conflicts[0]}",
+                        }
+                    )
+                    continue
+
+                try:
+                    for rel, content in sorted(files.items()):
+                        dst = work / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(content)
+                    await self._run_git_async(["add", *sorted(files.keys())], cwd=work)
+
+                    submitter = (
+                        SAFE_NAME_RE.sub("", str(job.get("submitter") or "contributor").strip())[:64] or "contributor"
+                    )
+                    uid = job.get("submitter_github_id")
+                    if uid is None:
+                        uid = await self.resolve_github_uid(submitter)
+                    email = (
+                        f"{uid}+{submitter}@users.noreply.github.com"
+                        if uid
+                        else f"{submitter}@users.noreply.github.com"
+                    )
+                    msg = self._build_commit_message(job, submitter, email)
+                    env = {
+                        "GIT_AUTHOR_NAME": submitter,
+                        "GIT_AUTHOR_EMAIL": email,
+                        "GIT_COMMITTER_NAME": "Goldbach CI",
+                        "GIT_COMMITTER_EMAIL": "goldbach-ci@users.noreply.github.com",
+                    }
+                    await self._run_git_async(["commit", "-m", msg], cwd=work, env=env)
+                    commit_sha = (await self._run_git_async(["rev-parse", "HEAD"], cwd=work)).decode().strip()
+                    committed.append((job, commit_sha))
+                except RuntimeError as exc:
+                    await self._run_git_async(["reset", "--hard", "HEAD"], cwd=work)
+                    results.append({"job_id": job_id, "status": "conflict", "error": str(exc)[:500]})
+
+            if not committed:
+                return results
+
+            if self.cfg.dry_run:
+                for job, csha in committed:
+                    results.append(
+                        {
+                            "job_id": job["job_id"],
+                            "status": "archived",
+                            "commit_sha": csha,
+                            "pr_url": f"dry-run://{batch_branch}",
+                            "pr_number": 0,
+                        }
+                    )
+                return results
+
+            await self._run_git_async(["push", "origin", f"HEAD:refs/heads/{batch_branch}"], cwd=work, timeout=120)
+            pr_url, pr_number, merged_sha = await self._open_and_merge_pr(committed, batch_branch, branch)
+            for job, csha in committed:
+                results.append(
+                    {
+                        "job_id": job["job_id"],
+                        "status": "archived",
+                        "commit_sha": merged_sha or csha,
+                        "pr_url": pr_url,
+                        "pr_number": pr_number,
+                    }
+                )
+        return results
+
+    def _build_commit_message(self, job: dict[str, Any], submitter: str, email: str) -> str:
+        lines = [
+            f"Verify {job['task_id']} ({job['module']})",
+            "",
+            f"CI-Job: {job['job_id']}",
+            f"Kind: {job['kind']}",
+            f"Contributor: @{submitter}",
+        ]
+        if job.get("model"):
+            lines.append(f"Model: {job['model']}")
+        if job.get("harness"):
+            hv = f" ({job['harness_version']})" if job.get("harness_version") else ""
+            lines.append(f"Harness: {job['harness']}{hv}")
+        lines.append("")
+        lines.append(f"Co-authored-by: {submitter} <{email}>")
+        return "\n".join(lines) + "\n"
+
+    async def _open_and_merge_pr(
+        self,
+        committed: list[tuple[dict[str, Any], str]],
+        head_branch: str,
+        base_branch: str,
+    ) -> tuple[str | None, int | None, str | None]:
+        if not self.cfg.repo or not self.cfg.github_token:
+            return None, None, None
+        headers = {
+            "Authorization": f"Bearer {self.cfg.github_token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "goldbach-ci-v2",
+        }
+        rows = [
+            "## Goldbach CI v2 Automated Proof Merge Train",
+            "",
+            f"Batch branch `{head_branch}` ({len(committed)} verified proof(s)).",
+            "",
+            "| Task | Module | Kind | Contributor | Model | Harness |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for job, _ in committed:
+            hv = f" {job['harness_version']}" if job.get("harness_version") else ""
+            rows.append(
+                f"| `{job['task_id']}` | `{job['module']}` | `{job['kind']}` "
+                f"| @{job.get('submitter', '-')} | `{job.get('model') or '-'}` | `{(job.get('harness') or '-')}{hv}` |"
+            )
+        title = f"ci(merge-train): merge {len(committed)} verified proof(s)"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            create = await client.post(
+                f"https://api.github.com/repos/{self.cfg.repo}/pulls",
+                headers=headers,
+                json={"title": title, "head": head_branch, "base": base_branch, "body": "\n".join(rows)},
+            )
+            create.raise_for_status()
+            pr = create.json()
+            pr_num = int(pr["number"])
+            pr_url = str(pr["html_url"])
+            merge = await client.put(
+                f"https://api.github.com/repos/{self.cfg.repo}/pulls/{pr_num}/merge",
+                headers=headers,
+                json={"merge_method": "merge"},
+            )
+            merge.raise_for_status()
+            merged_sha = str(merge.json().get("sha") or "") or None
+            # Best-effort cleanup of merged branch
+            await client.delete(
+                f"https://api.github.com/repos/{self.cfg.repo}/git/refs/heads/{head_branch}",
+                headers=headers,
+            )
+            return pr_url, pr_num, merged_sha

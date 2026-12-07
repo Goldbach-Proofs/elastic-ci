@@ -1,0 +1,19 @@
+[Unit]
+Description=Goldbach CI v4 Worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/goldbach-ci/app
+EnvironmentFile=/etc/goldbach-ci/workers/%i.env
+ExecStart=/opt/goldbach-ci/app/.venv/bin/goldbach-ci worker run --config /etc/goldbach-ci/worker.toml
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-500
+# 平滑重启：收到 SIGTERM 停止领新单，等手头证明跑完上报后再退出
+KillMode=process
+TimeoutStopSec=3600
+
+[Install]
+WantedBy=multi-user.target

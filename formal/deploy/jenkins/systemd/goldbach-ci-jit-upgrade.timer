@@ -1,8 +1,0 @@
-[Unit]
-Description=Goldbach immutable base refresh timer
-[Timer]
-OnBootSec=10
-OnUnitInactiveSec=120
-AccuracySec=2
-[Install]
-WantedBy=timers.target

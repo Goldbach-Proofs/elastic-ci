@@ -1,0 +1,547 @@
+"""Pydantic v2 API contracts shared by Master, Worker, Web bridge, and Admin UI."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class JobKind(StrEnum):
+    VERIFY_PROOF = "verify_proof"
+    CHECK_STATEMENT = "check_statement"
+    REFUTE = "refute"
+    BUILD_BASE_SNAPSHOT = "build_base_snapshot"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+
+
+class JobPhase(StrEnum):
+    QUEUED = "queued"
+    FETCHING_BUNDLE = "fetching_bundle"
+    FETCHING_CACHE = "fetching_cache"
+    COMPILING_DEPS = "compiling_deps"
+    COMPILING = "compiling"
+    COMPILED = "compiled"
+    REPLAYING = "replaying"
+    CHECKING_STATEMENT = "checking_statement"
+    BUILDING_BASE = "building_base"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+TERMINAL_JOB_STATUSES = frozenset(
+    {
+        JobStatus.ACCEPTED,
+        JobStatus.REJECTED,
+        JobStatus.ERROR,
+        JobStatus.CANCELLED,
+    }
+)
+
+
+class Verdict(StrEnum):
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+class TrustLevel(StrEnum):
+    TRUSTED = "trusted"
+    UNTRUSTED = "untrusted"
+
+
+class WorkerStatus(StrEnum):
+    ONLINE = "online"
+    OFFLINE = "offline"
+    DRAINING = "draining"
+
+
+class ArchiveStatus(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    ARCHIVED = "archived"
+    CONFLICT = "conflict"
+
+
+class ArtifactKind(StrEnum):
+    OLEAN = "olean"
+    LECK_RECORD = "leck_record"
+    LECK_OBJECT = "leck_object"
+    BASE_SNAPSHOT = "base_snapshot"
+
+
+class ErrorResponse(BaseModel):
+    code: str
+    message: str
+    details: list[dict[str, Any]] | dict[str, Any] | None = None
+
+
+class WorkerJwtClaims(BaseModel):
+    sub: str
+    trust: TrustLevel = TrustLevel.TRUSTED
+    tier: str = "standard"
+    jti: str
+    iat: int
+    exp: int
+
+
+class ResourceLimits(BaseModel):
+    cpus: float = Field(gt=0)
+    memory_mb: int = Field(ge=256)
+    cache_fetch_timeout_s: int = Field(default=120, ge=10)
+    dep_compile_timeout_s: int = Field(default=900, ge=10)
+    compile_timeout_s: int = Field(ge=10)
+    replay_timeout_s: int = Field(ge=10)
+    job_timeout_s: int = Field(default=0, ge=0)
+    fsize_mb: int = Field(default=1024, ge=16)
+
+    def effective_job_timeout_s(self) -> int:
+        """Hard wall-clock ceiling across all phases (0 means sum of stage budgets + 60s slack)."""
+        if self.job_timeout_s > 0:
+            return self.job_timeout_s
+        return (
+            self.cache_fetch_timeout_s
+            + self.dep_compile_timeout_s
+            + self.compile_timeout_s
+            + self.replay_timeout_s
+            + 60
+        )
+
+
+class ModuleHash(BaseModel):
+    module: str
+    sha256: str
+
+
+class ProofManifest(BaseModel):
+    module: str
+    theorem: str
+    axioms: list[str]
+    rests_on: list[ModuleHash] = Field(default_factory=list)
+    defs: list[ModuleHash] = Field(default_factory=list)
+    entry_sha256: str
+    files_sha256: dict[str, str] = Field(default_factory=dict)
+
+
+class ArtifactDescriptor(BaseModel):
+    cache_key: str
+    module: str
+    kind: ArtifactKind
+    size_bytes: int = Field(gt=0)
+    sha256: str
+    md5_b64: str | None = None
+    is_dep_rebuild: bool = False
+
+
+class PresignedGrant(BaseModel):
+    cache_key: str
+    kind: ArtifactKind
+    method: Literal["GET", "PUT"]
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    size_bytes: int | None = None
+    sha256: str | None = None
+    expires_at: datetime
+
+
+class SourceGrant(BaseModel):
+    module: str
+    relpath: str
+    sha256: str
+    size_bytes: int
+    url: str
+    expires_at: datetime
+
+
+class JobMetrics(BaseModel):
+    queue_wait_ms: int = 0
+    guard_ms: int = 0
+    cache_fetch_ms: int = 0
+    dep_compile_ms: int = 0
+    compile_ms: int = 0
+    leck_replay_ms: int = 0
+    total_ms: int = 0
+    file_count: int = 0
+    olean_total_mb: float = 0.0
+    peak_mem_mb: float = 0.0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    dep_rebuilt_count: int = 0
+
+
+class BaseSnapshotRef(BaseModel):
+    snapshot_id: str
+    main_sha: str
+    size_bytes: int
+    sha256: str
+    get_url: str | None = None
+
+
+# ── Web <-> Master contracts ──────────────────────────────────────────
+
+
+class JobSubmitMeta(BaseModel):
+    job_id: str = Field(min_length=4, max_length=128)
+    task_id: str
+    kind: Literal["verify_proof", "check_statement", "refute"]
+    tier: str = "standard"
+    module: str
+    entry_file: str | None = None
+    frozen_statement: str
+    statement_sha256: str
+    statement_imports: list[str] = Field(default_factory=list)
+    bundle_sha256: str | None = None
+    submitter: str
+    submitter_github_id: int | None = None
+    submitted_at: datetime
+    model: str = ""
+    harness: str = ""
+    harness_version: str = ""
+    callback_url: str | None = None
+
+
+class JobSubmitResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    phase: JobPhase = JobPhase.QUEUED
+    tier: str
+    uses_grh: bool = False
+    bundle_sha256: str | None = None
+    file_count: int = 0
+    external_imports: list[str] = Field(default_factory=list)
+    guard_ms: int = 0
+    queued_at: datetime
+
+
+class JobCancelRequest(BaseModel):
+    reason: str = "cancelled"
+
+
+class JobCancelResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    phase: JobPhase = JobPhase.CANCELLED
+    cancelled: bool
+
+
+class WebJobEventPayload(BaseModel):
+    event_id: str
+    event_type: Literal["running", "phase", "completed", "cancelled"]
+    job_id: str
+    task_id: str
+    attempt: int
+    status: JobStatus
+    phase: JobPhase = JobPhase.QUEUED
+    phase_detail: str = ""
+    compiled_at: datetime | None = None
+    verdict: Verdict | None = None
+    error_code: str | None = None
+    diagnostic: str = ""
+    manifest: ProofManifest | None = None
+    metrics: JobMetrics | None = None
+    trust_level: TrustLevel = TrustLevel.TRUSTED
+    worker_id: str | None = None
+    occurred_at: datetime
+
+
+class WebArchivedPayload(BaseModel):
+    event_id: str
+    job_id: str
+    task_id: str
+    module: str
+    archive_status: Literal["archived", "conflict"]
+    commit_sha: str | None = None
+    pr_url: str | None = None
+    pr_number: int | None = None
+    error: str | None = None
+    archived_at: datetime
+
+
+# ── Worker <-> Master contracts ───────────────────────────────────────
+
+
+class ActiveJobProgress(BaseModel):
+    job_id: str
+    lease_token: str
+    stage: str
+    progress: str = ""
+    peak_mem_mb: float = 0.0
+
+
+class WorkerHeartbeatRequest(BaseModel):
+    cpu_cores: int = 1
+    cpu_pct: float = 0.0
+    mem_used_mb: int = 0
+    mem_total_mb: int = 0
+    disk_free_gb: float = 0.0
+    lean_version: str = "4.36.0"
+    leck_version: str = ""
+    base_snapshot_id: str | None = None
+    active_jobs: list[ActiveJobProgress] = Field(default_factory=list)
+
+
+class WorkerHeartbeatResponse(BaseModel):
+    server_time: datetime
+    lease_extended_s: int = 60
+    cancel_jobs: list[str] = Field(default_factory=list)
+    drain: bool = False
+    target_base_snapshot: BaseSnapshotRef | None = None
+
+
+class WorkerLeaseRequest(BaseModel):
+    base_snapshot_id: str | None = None
+    max_cpus: float | None = None
+    max_memory_mb: int | None = None
+
+
+class WorkerLeaseResponse(BaseModel):
+    job_id: str
+    attempt: int
+    kind: JobKind
+    task_id: str
+    tier: str
+    lease_token: str
+    lease_expires_at: datetime
+    module: str
+    entry_file: str | None = None
+    frozen_statement: str = ""
+    statement_sha256: str = ""
+    statement_imports: list[str] = Field(default_factory=list)
+    submission_dag: dict[str, list[str]] = Field(default_factory=dict)
+    external_dag: dict[str, list[str]] = Field(default_factory=dict)
+    external_sources_sha256: dict[str, str] = Field(default_factory=dict)
+    bundle_get_url: str | None = None
+    bundle_sha256: str | None = None
+    target_main_sha: str | None = None
+    resource_limits: ResourceLimits
+    remote_cache_enabled: bool = False
+
+
+class CacheKeyQuery(BaseModel):
+    module: str
+    cache_key: str
+    kind: ArtifactKind
+
+
+class CacheGetRequest(BaseModel):
+    lease_token: str
+    items: list[CacheKeyQuery] = Field(max_length=128)
+
+
+class CacheGetResponse(BaseModel):
+    grants: list[PresignedGrant] = Field(default_factory=list)
+    missing_sources: list[SourceGrant] = Field(default_factory=list)
+
+
+class JobPhaseUpdateRequest(BaseModel):
+    lease_token: str
+    phase: JobPhase
+    detail: str = Field(default="", max_length=512)
+    cache_fetch_ms: int | None = None
+    dep_compile_ms: int | None = None
+    compile_ms: int | None = None
+    peak_mem_mb: float | None = None
+
+
+class JobPhaseUpdateResponse(BaseModel):
+    accepted: bool
+    phase: JobPhase
+    lease_extended_s: int = 60
+
+
+class JobLogAppendRequest(BaseModel):
+    lease_token: str
+    offset: int = Field(ge=0)
+    chunk: str = Field(max_length=262_144)
+    eof: bool = False
+
+
+class JobLogAppendResponse(BaseModel):
+    accepted_offset: int
+    truncated: bool = False
+
+
+class JobResultRequest(BaseModel):
+    lease_token: str
+    verdict: Verdict
+    error_code: str | None = None
+    diagnostic: str = ""
+    manifest: ProofManifest | None = None
+    metrics: JobMetrics = Field(default_factory=JobMetrics)
+    new_artifacts: list[ArtifactDescriptor] = Field(default_factory=list)
+    new_base_snapshot: BaseSnapshotRef | None = None
+
+
+class JobResultResponse(BaseModel):
+    recorded: bool
+    upload_grants: list[PresignedGrant] = Field(default_factory=list)
+
+
+class UploadedItem(BaseModel):
+    cache_key: str
+    kind: ArtifactKind
+    module: str = ""
+    size_bytes: int
+    sha256: str
+
+
+class CacheUploadedRequest(BaseModel):
+    lease_token: str
+    uploaded: list[UploadedItem] = Field(default_factory=list)
+    activated_base_snapshot_id: str | None = None
+
+
+class CacheUploadedResponse(BaseModel):
+    registered: int
+    failed: list[str] = Field(default_factory=list)
+
+
+# ── Public & Admin UI contracts ───────────────────────────────────────
+
+
+class PublicTierSummary(BaseModel):
+    tier: str
+    workers_online: int
+    workers_busy: int
+    jobs_queued: int
+    jobs_running: int
+
+
+class PublicStatusResponse(BaseModel):
+    service_version: str
+    current_main_sha: str | None = None
+    target_base_snapshot_id: str | None = None
+    tiers: list[PublicTierSummary]
+    jobs_24h_total: int
+    jobs_24h_accepted: int
+    jobs_24h_rejected: int
+    jobs_24h_error: int
+    median_total_ms_24h: int | None = None
+    updated_at: datetime
+
+
+class AdminOverviewResponse(PublicStatusResponse):
+    p95_total_ms_24h: int | None = None
+    outbox_pending: int = 0
+    archive_pending: int = 0
+
+
+class WorkerView(BaseModel):
+    worker_id: str
+    trust: TrustLevel
+    tier: str
+    jti: str
+    status: WorkerStatus
+    drain_requested: bool
+    lean_version: str
+    leck_version: str
+    base_snapshot_id: str | None = None
+    cpu_cores: int
+    cpu_pct: float
+    mem_used_mb: int
+    mem_total_mb: int
+    disk_free_gb: float
+    active_job_id: str | None = None
+    active_stage: str
+    active_progress: str
+    jobs_completed: int
+    jobs_failed: int
+    last_heartbeat_at: datetime
+
+
+class WorkerDrainRequest(BaseModel):
+    drain: bool
+
+
+class IssueTokenRequest(BaseModel):
+    worker_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,47}$")
+    tier: str = "standard"
+    trust: TrustLevel = TrustLevel.TRUSTED
+    days: int = Field(default=180, ge=1, le=3650)
+
+
+class IssueTokenResponse(BaseModel):
+    worker_id: str
+    tier: str
+    trust: TrustLevel
+    jti: str
+    expires_at: datetime
+    jwt: str
+    env_snippet: str
+
+
+class JobSummaryView(BaseModel):
+    job_id: str
+    task_id: str
+    kind: JobKind
+    tier: str
+    module: str
+    submitter: str
+    status: JobStatus
+    phase: JobPhase = JobPhase.QUEUED
+    phase_detail: str = ""
+    phase_updated_at: datetime | None = None
+    compiled_at: datetime | None = None
+    verdict: Verdict | None = None
+    error_code: str | None = None
+    worker_id: str | None = None
+    attempt: int
+    file_count: int
+    archive_status: ArchiveStatus
+    archive_pr_url: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class JobListResponse(BaseModel):
+    total: int
+    page: int = 1
+    page_size: int = 50
+    total_pages: int = 1
+    limit: int = 50
+    offset: int = 0
+    items: list[JobSummaryView]
+
+
+class JobDetailResponse(JobSummaryView):
+    entry_file: str | None = None
+    frozen_statement: str = ""
+    statement_sha256: str = ""
+    submitter_github_id: int | None = None
+    submitted_at: datetime
+    model: str = ""
+    harness: str = ""
+    harness_version: str = ""
+    bundle_sha256: str | None = None
+    diagnostic: str = ""
+    log_bytes: int = 0
+    manifest: ProofManifest | None = None
+    metrics: JobMetrics | None = None
+    archive_commit_sha: str | None = None
+    archive_error: str | None = None
+    submission_dag: dict[str, list[str]] = Field(default_factory=dict)
+    external_dag: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class JobLogReadResponse(BaseModel):
+    job_id: str
+    offset: int
+    next_offset: int
+    total_bytes: int
+    content: str
+    finished: bool
+
+
+class BaseSnapshotRefreshRequest(BaseModel):
+    reason: str = "manual"

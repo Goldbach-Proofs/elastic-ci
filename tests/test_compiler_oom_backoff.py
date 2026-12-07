@@ -1,0 +1,233 @@
+"""Unit tests for DagCompiler adaptive OOM concurrency backoff (4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t)."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from goldbach_ci.shared.protocol import ResourceLimits
+from goldbach_ci.worker.compiler import DagCompiler, build_effective_ladder
+from goldbach_ci.worker.sandbox import ExecResult
+
+
+class FakeSandbox:
+    """Controllable sandbox double that records (cmd, env, cpus, mem) and simulates OOM/errors."""
+
+    def __init__(self, handler: Any) -> None:
+        self.handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def run(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        limits: ResourceLimits,
+        timeout_s: float,
+        readonly_paths: list[Path] | None = None,
+        readwrite_paths: list[Path] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        cpus_override: float | None = None,
+        memory_mb_override: int | None = None,
+    ) -> ExecResult:
+        olean_path = Path(cmd[cmd.index("-o") + 1])
+        src_path = Path(cmd[-1])
+        threads = int(env.get("LEAN_NUM_THREADS", "1"))
+        rec = {
+            "src": src_path.stem,
+            "olean": olean_path,
+            "threads": threads,
+            "j_flag": [a for a in cmd if a.startswith("-j")][0],
+            "cpus_override": cpus_override,
+            "memory_mb_override": memory_mb_override,
+        }
+        self.calls.append(rec)
+        return await self.handler(rec, cancel_event)
+
+
+def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
+    src_root = tmp_path / "src"
+    out_root = tmp_path / "out"
+    for mod in modules:
+        p = src_root / Path(*mod.split(".")).with_suffix(".lean")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"-- {mod}\n", encoding="utf-8")
+    out_root.mkdir(parents=True, exist_ok=True)
+    return src_root, out_root
+
+
+def test_build_effective_ladder_clamps_and_deduplicates() -> None:
+    assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
+        (4, 4),
+        (4, 2),
+        (2, 2),
+        (1, 2),
+        (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=4, max_cpus=12.0) == [
+        (4, 4),
+        (4, 2),
+        (2, 2),
+        (1, 2),
+        (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=4, max_cpus=2.0) == [
+        (2, 2),
+        (1, 2),
+        (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=1, max_cpus=1.0) == [(1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path: Path) -> None:
+    # 4 independent helpers + 1 root module => exercises full 4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t ladder!
+    dag = {
+        "Conjectures.Test.M1": [],
+        "Conjectures.Test.M2": [],
+        "Conjectures.Test.M3": [],
+        "Conjectures.Test.M4": [],
+        "Conjectures.Test.Root": [
+            "Conjectures.Test.M1",
+            "Conjectures.Test.M2",
+            "Conjectures.Test.M3",
+            "Conjectures.Test.M4",
+        ],
+    }
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+    logs: list[str] = []
+    compile_counts: dict[str, int] = {}
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        name = rec["src"]
+        threads = rec["threads"]
+        mem = rec["memory_mb_override"]
+        compile_counts[name] = compile_counts.get(name, 0) + 1
+
+        # M1 succeeds immediately on 4j 4t (mem=4096, threads=4) -> MUST NEVER be recompiled!
+        if name == "M1":
+            rec["olean"].write_bytes(b"olean-M1")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1024.0)
+
+        # M2 hits OOM on 4j 4t (threads=4), succeeds on 4j 2t (threads=2, mem=4096)
+        if name == "M2":
+            if threads >= 4:
+                await asyncio.sleep(0.02)
+                rec["olean"].write_bytes(b"corrupt-partial")
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=4096.0, oom_killed=True)
+            rec["olean"].write_bytes(b"olean-M2")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=3200.0)
+
+        # M3 needs >4096 MiB -> OOMs on 4j 2t (mem=4096), succeeds on 2j 2t (mem=8192)
+        if name == "M3":
+            if mem < 8192:
+                await asyncio.sleep(0.02)
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=4096.0, oom_killed=True)
+            rec["olean"].write_bytes(b"olean-M3")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
+
+        # M4 needs >8192 MiB -> OOMs on 2j 2t (mem=8192), succeeds on 1j 2t (mem=16384)
+        if name == "M4":
+            if mem < 16384:
+                await asyncio.sleep(0.02)
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=8192.0, oom_killed=True)
+            rec["olean"].write_bytes(b"olean-M4")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=10000.0)
+
+        # Root needs 1j 1t -> OOMs on 1j 2t (threads=2), succeeds on 1j 1t (threads=1, mem=16384)
+        if name == "Root":
+            if threads > 1:
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
+            rec["olean"].write_bytes(b"olean-Root")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=12000.0)
+
+        raise AssertionError(f"Unexpected module {name}")
+
+    sandbox = FakeSandbox(handler)
+    compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=logs.append,
+    )
+
+    assert res.ok is True
+    assert set(res.compiled.keys()) == set(dag.keys())
+    # M1 compiled once on 4j 4t and NEVER recompiled across 4 backoff steps!
+    assert compile_counts["M1"] == 1
+    assert res.backoff_steps == 4
+    assert res.final_profile == (1, 1)
+    assert any("[OOM-BACKOFF]" in line for line in logs)
+    assert all(c["j_flag"] == f"-j{c['threads']}" for c in sandbox.calls)
+
+
+@pytest.mark.asyncio
+async def test_oom_at_final_1j1t_rejects_with_oom_killed(tmp_path: Path) -> None:
+    dag = {
+        "Conjectures.Test.Ok": [],
+        "Conjectures.Test.Huge": ["Conjectures.Test.Ok"],
+    }
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+    logs: list[str] = []
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        if rec["src"] == "Ok":
+            rec["olean"].write_bytes(b"ok")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=500.0)
+        return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=16384.0, oom_killed=True)
+
+    sandbox = FakeSandbox(handler)
+    compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=logs.append,
+    )
+
+    assert res.ok is False
+    assert res.error_code == "oom_killed"
+    assert "1j 1t" in res.diagnostic
+    # Already-compiled Ok module is preserved in result!
+    assert "Conjectures.Test.Ok" in res.compiled
+    assert "Conjectures.Test.Huge" not in res.compiled
+    # Huge is single remaining module => shouldn't waste retries on duplicate (1, 2) rungs!
+    huge_calls = [(c["threads"], c["memory_mb_override"]) for c in sandbox.calls if c["src"] == "Huge"]
+    assert huge_calls == [(4, 16384), (2, 16384), (1, 16384)]
+
+
+@pytest.mark.asyncio
+async def test_compile_error_fails_fast_without_oom_backoff(tmp_path: Path) -> None:
+    dag = {"Conjectures.Test.Broken": []}
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        return ExecResult(returncode=1, stdout="", stderr="type mismatch", wall_s=0.01, peak_mem_mb=400.0)
+
+    sandbox = FakeSandbox(handler)
+    compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=lambda _: None,
+    )
+
+    assert res.ok is False
+    assert res.error_code == "compile_error"
+    assert res.backoff_steps == 0
+    assert len(sandbox.calls) == 1

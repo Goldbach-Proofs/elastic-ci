@@ -1,0 +1,78 @@
+# Goldbach CI v4 Master — 生产配置模板（64C256G 推荐配额）
+# 复制到 /etc/goldbach-ci/master.toml 后按需修改；敏感密钥统一写在 /etc/goldbach-ci/master.env (chmod 600)
+
+host = "127.0.0.1"
+port = 8780
+public_url = "https://ci.goldbach.tech"
+db_path = "/var/lib/goldbach-ci/master.sqlite"
+logs_dir = "/var/lib/goldbach-ci/logs"
+web_callback_base_url = "https://www.goldbach.tech/web/ci-v4"
+
+lease_timeout_s = 60
+reaper_interval_s = 15
+max_attempts = 2
+max_job_log_bytes = 4194304
+log_retention_days = 30
+bundle_retention_days = 7
+grh_tier = "grh"
+
+[tiers.standard]
+cpus = 6
+memory_mb = 32768
+# 四段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（60m 源码编译 / 40m 内核复核 / 32G RAM）
+# 上线预热期将 dep_compile_timeout_s 放宽至 3600s (60m)，缓存热起来后可按需收回到 1800s (30m)
+cache_fetch_timeout_s = 300
+dep_compile_timeout_s = 3600
+compile_timeout_s = 3600
+replay_timeout_s = 2400
+job_timeout_s = 10800
+fsize_mb = 1024
+
+[tiers.grh]
+cpus = 16
+memory_mb = 49152
+# GRH 档位对齐现网 16C/48G 与 60m 编译 / 75m 内核复核；预热期 dep_compile 同为 3600s
+cache_fetch_timeout_s = 300
+dep_compile_timeout_s = 3600
+compile_timeout_s = 3600
+replay_timeout_s = 4500
+job_timeout_s = 12600
+fsize_mb = 1024
+
+[storage]
+backend = "oss"
+oss_bucket = "ai4s-artifacts-hz-69e8sdcn"
+oss_region = "cn-hangzhou"
+# 杭州生产机群走内网 Endpoint 免公网流量费；外网测试改为 https://oss-cn-hangzhou.aliyuncs.com
+oss_endpoint = "https://oss-cn-hangzhou-internal.aliyuncs.com"
+oss_prefix = "maintenance/goldbach-main/ci-v4"
+presign_ttl_seconds = 300
+
+[cache]
+remote_sync = true
+max_artifact_upload_mb = 1024
+
+[github_sync]
+enabled = true
+repo = "Goldbach-Proofs/GBPF-DepRebuild"
+remote_url = "https://github.com/Goldbach-Proofs/GBPF-DepRebuild.git"
+target_branch = "main"
+local_git_dir = "/var/lib/goldbach-ci/proof-repo.git"
+poll_interval_s = 60
+merge_interval_s = 120
+dry_run = false
+
+[alerts]
+enabled = false
+webhook_kind = "feishu"
+cooldown_seconds = 1800
+queue_backlog_threshold = 20
+
+# 一次性预热/复用老版本 CI 缓存（不写进日常配置，通过命令行只读参数执行）：
+#   goldbach-ci master import-legacy-cache \
+#     --config /etc/goldbach-ci/master.toml \
+#     --base-dir /var/lib/goldbach-ci/base \
+#     --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
+#     --local-legacy-dir /var/cache/goldbach-lean-deps \
+#     --target-local-cache /var/lib/goldbach-ci/cache \
+#     --dry-run   # 确认命中率后去掉 --dry-run 执行

@@ -1,0 +1,1132 @@
+"""SQLite WAL state store for Goldbach CI Master (5 + 1 clean tables)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from .. import __version__
+from ..shared.protocol import (
+    TERMINAL_JOB_STATUSES,
+    AdminOverviewResponse,
+    ArchiveStatus,
+    ArtifactKind,
+    BaseSnapshotRef,
+    JobDetailResponse,
+    JobKind,
+    JobListResponse,
+    JobMetrics,
+    JobPhase,
+    JobStatus,
+    JobSummaryView,
+    ProofManifest,
+    PublicStatusResponse,
+    PublicTierSummary,
+    TrustLevel,
+    Verdict,
+    WorkerHeartbeatRequest,
+    WorkerJwtClaims,
+    WorkerStatus,
+    WorkerView,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id                      TEXT PRIMARY KEY,
+    task_id                     TEXT NOT NULL,
+    kind                        TEXT NOT NULL,
+    tier                        TEXT NOT NULL,
+    module                      TEXT NOT NULL,
+    entry_file                  TEXT,
+    frozen_statement            TEXT NOT NULL DEFAULT '',
+    statement_sha256            TEXT NOT NULL DEFAULT '',
+    statement_imports_json      TEXT NOT NULL DEFAULT '[]',
+    submission_dag_json         TEXT NOT NULL DEFAULT '{}',
+    external_dag_json           TEXT NOT NULL DEFAULT '{}',
+    external_sources_sha256_json TEXT NOT NULL DEFAULT '{}',
+    submitter                   TEXT NOT NULL DEFAULT '',
+    submitter_github_id         INTEGER,
+    submitted_at                TEXT NOT NULL,
+    model                       TEXT NOT NULL DEFAULT '',
+    harness                     TEXT NOT NULL DEFAULT '',
+    harness_version             TEXT NOT NULL DEFAULT '',
+    callback_url                TEXT,
+
+    bundle_key                  TEXT,
+    bundle_sha256               TEXT,
+    file_count                  INTEGER NOT NULL DEFAULT 0,
+    target_main_sha             TEXT,
+
+    status                      TEXT NOT NULL,
+    phase                       TEXT NOT NULL DEFAULT 'queued',
+    phase_detail                TEXT NOT NULL DEFAULT '',
+    phase_updated_at            TEXT,
+    compiled_at                 TEXT,
+    attempt                     INTEGER NOT NULL DEFAULT 0,
+    max_attempts                INTEGER NOT NULL DEFAULT 2,
+    worker_id                   TEXT,
+    lease_token                 TEXT,
+    lease_expires_at            REAL,
+
+    verdict                     TEXT,
+    error_code                  TEXT,
+    diagnostic                  TEXT NOT NULL DEFAULT '',
+    log_path                    TEXT,
+    log_bytes                   INTEGER NOT NULL DEFAULT 0,
+    manifest_json               TEXT,
+
+    archive_status              TEXT NOT NULL DEFAULT 'none',
+    archive_pr_url              TEXT,
+    archive_commit_sha          TEXT,
+    archive_error               TEXT,
+
+    created_at                  TEXT NOT NULL,
+    started_at                  TEXT,
+    finished_at                 TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue   ON jobs(status, tier, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease   ON jobs(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_archive ON jobs(archive_status, finished_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_task    ON jobs(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS job_metrics (
+    job_id            TEXT NOT NULL,
+    attempt           INTEGER NOT NULL,
+    worker_id         TEXT NOT NULL,
+    tier              TEXT NOT NULL,
+    verdict           TEXT NOT NULL,
+    queue_wait_ms     INTEGER NOT NULL DEFAULT 0,
+    guard_ms          INTEGER NOT NULL DEFAULT 0,
+    cache_fetch_ms    INTEGER NOT NULL DEFAULT 0,
+    dep_compile_ms    INTEGER NOT NULL DEFAULT 0,
+    compile_ms        INTEGER NOT NULL DEFAULT 0,
+    leck_replay_ms    INTEGER NOT NULL DEFAULT 0,
+    total_ms          INTEGER NOT NULL DEFAULT 0,
+    file_count        INTEGER NOT NULL DEFAULT 0,
+    olean_total_mb    REAL NOT NULL DEFAULT 0.0,
+    peak_mem_mb       REAL NOT NULL DEFAULT 0.0,
+    cache_hits        INTEGER NOT NULL DEFAULT 0,
+    cache_misses      INTEGER NOT NULL DEFAULT 0,
+    dep_rebuilt_count INTEGER NOT NULL DEFAULT 0,
+    recorded_at       TEXT NOT NULL,
+    PRIMARY KEY (job_id, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_recorded ON job_metrics(recorded_at);
+
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id         TEXT PRIMARY KEY,
+    trust             TEXT NOT NULL,
+    tier              TEXT NOT NULL,
+    jti               TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL,
+    drain_requested   INTEGER NOT NULL DEFAULT 0,
+    lean_version      TEXT NOT NULL DEFAULT '',
+    leck_version      TEXT NOT NULL DEFAULT '',
+    base_snapshot_id  TEXT,
+    cpu_cores         INTEGER NOT NULL DEFAULT 0,
+    cpu_pct           REAL NOT NULL DEFAULT 0.0,
+    mem_used_mb       INTEGER NOT NULL DEFAULT 0,
+    mem_total_mb      INTEGER NOT NULL DEFAULT 0,
+    disk_free_gb      REAL NOT NULL DEFAULT 0.0,
+    active_job_id     TEXT,
+    active_stage      TEXT NOT NULL DEFAULT '',
+    active_progress   TEXT NOT NULL DEFAULT '',
+    jobs_completed    INTEGER NOT NULL DEFAULT 0,
+    jobs_failed       INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cache_objects (
+    cache_key         TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    module            TEXT NOT NULL,
+    base_snapshot_id  TEXT NOT NULL DEFAULT '',
+    storage_key       TEXT NOT NULL,
+    size_bytes        INTEGER NOT NULL,
+    sha256            TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'available',
+    hit_count         INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL,
+    last_hit_at       TEXT,
+    PRIMARY KEY (cache_key, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_cache_base ON cache_objects(base_snapshot_id, status);
+
+CREATE TABLE IF NOT EXISTS web_outbox (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id          TEXT NOT NULL UNIQUE,
+    job_id            TEXT NOT NULL,
+    event_type        TEXT NOT NULL,
+    target_url        TEXT NOT NULL,
+    payload_json      TEXT NOT NULL,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    next_retry_at     REAL NOT NULL,
+    delivered_at      TEXT,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON web_outbox(delivered_at, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key               TEXT PRIMARY KEY,
+    value             TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+"""
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def utc_iso(dt: datetime | None = None) -> str:
+    return (dt or utc_now()).astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def parse_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+class MasterStore:
+    def __init__(self, db_path: Path, logs_dir: Path) -> None:
+        self.db_path = db_path
+        self.logs_dir = logs_dir
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        (self.logs_dir / "jobs").mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._ensure_columns()
+            self._conn.commit()
+
+    def _ensure_columns(self) -> None:
+        """Idempotent additive migrations for existing SQLite databases."""
+        migrations = [
+            ("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'"),
+            ("jobs", "phase_detail", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "phase_updated_at", "TEXT"),
+            ("jobs", "compiled_at", "TEXT"),
+            ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for table, col, ddl in migrations:
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ── kv_state ──────────────────────────────────────────────────────
+
+    def get_kv(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv_state(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, value, utc_iso()),
+            )
+            self._conn.commit()
+
+    def get_target_base_snapshot(self) -> BaseSnapshotRef | None:
+        raw = self.get_kv("target_base_snapshot_json")
+        if not raw:
+            return None
+        return BaseSnapshotRef.model_validate_json(raw)
+
+    def set_target_base_snapshot(self, ref: BaseSnapshotRef) -> None:
+        self.set_kv("target_base_snapshot_id", ref.snapshot_id)
+        self.set_kv("target_base_snapshot_json", ref.model_dump_json())
+
+    # ── jobs ──────────────────────────────────────────────────────────
+
+    def create_job(
+        self,
+        *,
+        job_id: str,
+        task_id: str,
+        kind: JobKind,
+        tier: str,
+        module: str,
+        entry_file: str | None,
+        frozen_statement: str,
+        statement_sha256: str,
+        statement_imports: list[str],
+        submission_dag: dict[str, list[str]],
+        external_dag: dict[str, list[str]],
+        external_sources_sha256: dict[str, str],
+        submitter: str,
+        submitter_github_id: int | None,
+        submitted_at: datetime,
+        model: str,
+        harness: str,
+        harness_version: str,
+        callback_url: str | None,
+        bundle_key: str | None,
+        bundle_sha256: str | None,
+        file_count: int,
+        max_attempts: int = 2,
+        target_main_sha: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert a new job idempotently. Returns (row_dict, created_bool)."""
+        now_iso = utc_iso()
+        log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
+        with self._lock:
+            existing = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if existing is not None:
+                return dict(existing), False
+            self._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, task_id, kind, tier, module, entry_file,
+                    frozen_statement, statement_sha256, statement_imports_json,
+                    submission_dag_json, external_dag_json, external_sources_sha256_json,
+                    submitter, submitter_github_id, submitted_at,
+                    model, harness, harness_version, callback_url,
+                    bundle_key, bundle_sha256, file_count, target_main_sha,
+                    status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, '', ?, 0, ?, ?, ?
+                )
+                """,
+                (
+                    job_id,
+                    task_id,
+                    kind.value,
+                    tier,
+                    module,
+                    entry_file,
+                    frozen_statement,
+                    statement_sha256,
+                    json.dumps(statement_imports),
+                    json.dumps(submission_dag),
+                    json.dumps(external_dag),
+                    json.dumps(external_sources_sha256),
+                    submitter,
+                    submitter_github_id,
+                    utc_iso(submitted_at),
+                    model,
+                    harness,
+                    harness_version,
+                    callback_url,
+                    bundle_key,
+                    bundle_sha256,
+                    file_count,
+                    target_main_sha,
+                    JobStatus.QUEUED.value,
+                    JobPhase.QUEUED.value,
+                    now_iso,
+                    max_attempts,
+                    log_path,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row), True
+
+    def get_job_row(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def lease_next_job(
+        self,
+        *,
+        worker_id: str,
+        tier: str,
+        base_snapshot_id: str | None,
+        lease_timeout_s: int,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the next queued job matching this worker's tier.
+
+        Priority: build_base_snapshot jobs run ahead of ordinary proof jobs.
+        """
+        now_ts = time.time()
+        now_iso = utc_iso()
+        with self._lock:
+            # Check worker drain state first
+            wrow = self._conn.execute(
+                "SELECT drain_requested FROM workers WHERE worker_id = ?", (worker_id,)
+            ).fetchone()
+            if wrow and wrow["drain_requested"]:
+                return None
+
+            target_snap = self.get_kv("target_base_snapshot_id")
+            if target_snap and base_snapshot_id != target_snap:
+                # Only allow claiming build_base_snapshot until synced with target snapshot
+                row = self._conn.execute(
+                    "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'build_base_snapshot' "
+                    "ORDER BY created_at ASC LIMIT 1",
+                    (tier,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
+                    "ORDER BY CASE WHEN kind = 'build_base_snapshot' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+                    (tier,),
+                ).fetchone()
+            if row is None:
+                return None
+
+            lease_token = uuid.uuid4().hex
+            new_attempt = int(row["attempt"]) + 1
+            lease_exp = now_ts + lease_timeout_s
+            init_phase = {
+                JobKind.CHECK_STATEMENT.value: JobPhase.CHECKING_STATEMENT.value,
+                JobKind.BUILD_BASE_SNAPSHOT.value: JobPhase.BUILDING_BASE.value,
+            }.get(row["kind"], JobPhase.FETCHING_BUNDLE.value)
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running', phase = ?, phase_detail = '', phase_updated_at = ?,
+                    attempt = ?, worker_id = ?, lease_token = ?,
+                    lease_expires_at = ?, started_at = COALESCE(started_at, ?)
+                WHERE job_id = ? AND status = 'queued'
+                """,
+                (init_phase, now_iso, new_attempt, worker_id, lease_token, lease_exp, now_iso, row["job_id"]),
+            )
+            self._conn.execute(
+                "UPDATE workers SET active_job_id = ?, active_stage = ?, active_progress = '' WHERE worker_id = ?",
+                (row["job_id"], init_phase, worker_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
+            return dict(updated)
+
+    def update_job_phase(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        lease_token: str,
+        phase: JobPhase,
+        detail: str = "",
+        lease_timeout_s: int = 60,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Validate active lease, record fine-grained execution phase, and extend lease."""
+        now_ts = time.time()
+        now_iso = utc_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, "job_not_found"
+            if row["lease_token"] != lease_token or row["worker_id"] != worker_id:
+                return None, "invalid_or_stale_lease"
+            if row["status"] != JobStatus.RUNNING.value:
+                return None, "job_not_running"
+
+            compiled_at = now_iso if phase == JobPhase.COMPILED else row["compiled_at"]
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET phase = ?, phase_detail = ?, phase_updated_at = ?,
+                    compiled_at = ?, lease_expires_at = ?
+                WHERE job_id = ?
+                """,
+                (phase.value, detail[:512], now_iso, compiled_at, now_ts + lease_timeout_s, job_id),
+            )
+            self._conn.execute(
+                "UPDATE workers SET active_stage = ?, active_progress = ? WHERE worker_id = ? AND active_job_id = ?",
+                (phase.value, detail[:512], worker_id, job_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(updated), None
+
+    def cancel_job(self, job_id: str, reason: str) -> tuple[dict[str, Any] | None, bool]:
+        now_iso = utc_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, False
+            if JobStatus(row["status"]) in TERMINAL_JOB_STATUSES:
+                return dict(row), False
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled', phase = 'cancelled', phase_detail = ?, phase_updated_at = ?,
+                    diagnostic = ?, finished_at = ?, lease_expires_at = NULL
+                WHERE job_id = ?
+                """,
+                (reason[:512], now_iso, reason[:4096], now_iso, job_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(updated), True
+
+    def record_job_result(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        lease_token: str,
+        verdict: Verdict,
+        error_code: str | None,
+        diagnostic: str,
+        manifest: ProofManifest | None,
+        metrics: JobMetrics,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Validate lease_token and finalize a job. Returns (job_row, error_message)."""
+        now_iso = utc_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, "job_not_found"
+            if row["lease_token"] != lease_token or row["worker_id"] != worker_id:
+                return None, "invalid_or_stale_lease"
+            if JobStatus(row["status"]) in TERMINAL_JOB_STATUSES:
+                # Idempotent repeat of exact same lease
+                return dict(row), None
+
+            # Special guard: dep_compile_oom on standard -> do not wrongly reject user proof; mark error
+            new_status = {
+                Verdict.ACCEPTED: JobStatus.ACCEPTED,
+                Verdict.REJECTED: JobStatus.REJECTED,
+                Verdict.ERROR: JobStatus.ERROR,
+            }[verdict]
+            kind = JobKind(row["kind"])
+            archive_status = (
+                ArchiveStatus.PENDING
+                if (verdict == Verdict.ACCEPTED and kind in (JobKind.VERIFY_PROOF, JobKind.REFUTE))
+                else ArchiveStatus.NONE
+            )
+
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, phase = 'completed', phase_detail = ?, phase_updated_at = ?,
+                    verdict = ?, error_code = ?, diagnostic = ?,
+                    manifest_json = ?, archive_status = ?, finished_at = ?, lease_expires_at = NULL
+                WHERE job_id = ?
+                """,
+                (
+                    new_status.value,
+                    error_code or verdict.value,
+                    now_iso,
+                    verdict.value,
+                    error_code,
+                    diagnostic[:4096],
+                    manifest.model_dump_json() if manifest else None,
+                    archive_status.value,
+                    now_iso,
+                    job_id,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO job_metrics (
+                    job_id, attempt, worker_id, tier, verdict,
+                    queue_wait_ms, guard_ms, cache_fetch_ms, dep_compile_ms, compile_ms, leck_replay_ms,
+                    total_ms, file_count, olean_total_mb, peak_mem_mb,
+                    cache_hits, cache_misses, dep_rebuilt_count, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    int(row["attempt"]),
+                    worker_id,
+                    row["tier"],
+                    verdict.value,
+                    metrics.queue_wait_ms,
+                    metrics.guard_ms,
+                    metrics.cache_fetch_ms,
+                    metrics.dep_compile_ms,
+                    metrics.compile_ms,
+                    metrics.leck_replay_ms,
+                    metrics.total_ms,
+                    metrics.file_count or int(row["file_count"]),
+                    metrics.olean_total_mb,
+                    metrics.peak_mem_mb,
+                    metrics.cache_hits,
+                    metrics.cache_misses,
+                    metrics.dep_rebuilt_count,
+                    now_iso,
+                ),
+            )
+            if verdict == Verdict.ACCEPTED:
+                self._conn.execute(
+                    "UPDATE workers SET jobs_completed = jobs_completed + 1, "
+                    "active_job_id = CASE WHEN active_job_id = ? THEN NULL ELSE active_job_id END, "
+                    "active_stage = '', active_progress = '' WHERE worker_id = ?",
+                    (job_id, worker_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE workers SET jobs_failed = jobs_failed + 1, "
+                    "active_job_id = CASE WHEN active_job_id = ? THEN NULL ELSE active_job_id END, "
+                    "active_stage = '', active_progress = '' WHERE worker_id = ?",
+                    (job_id, worker_id),
+                )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(updated), None
+
+    def reap_expired_leases(self, lease_timeout_s: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Mark stale workers offline and recover expired running leases.
+
+        Returns (requeued_jobs, failed_jobs).
+        """
+        now_ts = time.time()
+        now_iso = utc_iso()
+        requeued: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        with self._lock:
+            self._conn.execute(
+                "UPDATE workers SET status = 'offline', active_job_id = NULL, active_stage = '', active_progress = '' "
+                "WHERE status != 'offline' AND last_heartbeat_at < ?",
+                (now_ts - lease_timeout_s,),
+            )
+            expired_rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+                (now_ts,),
+            ).fetchall()
+            for row in expired_rows:
+                if int(row["attempt"]) < int(row["max_attempts"]):
+                    self._conn.execute(
+                        "UPDATE jobs SET status = 'queued', phase = 'queued', phase_detail = '', "
+                        "phase_updated_at = ?, compiled_at = NULL, worker_id = NULL, lease_token = NULL, "
+                        "lease_expires_at = NULL WHERE job_id = ?",
+                        (now_iso, row["job_id"]),
+                    )
+                    requeued.append(dict(row))
+                else:
+                    self._conn.execute(
+                        "UPDATE jobs SET status = 'error', phase = 'completed', phase_detail = 'worker_lease_expired', "
+                        "phase_updated_at = ?, verdict = 'error', error_code = 'worker_lease_expired', "
+                        "diagnostic = 'Worker disconnected repeatedly and exceeded max_attempts', "
+                        "finished_at = ?, lease_expires_at = NULL WHERE job_id = ?",
+                        (now_iso, now_iso, row["job_id"]),
+                    )
+                    updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
+                    failed.append(dict(updated))
+            self._conn.commit()
+        return requeued, failed
+
+    # ── workers & heartbeat ───────────────────────────────────────────
+
+    def record_heartbeat(
+        self,
+        claims: WorkerJwtClaims,
+        req: WorkerHeartbeatRequest,
+        *,
+        lease_timeout_s: int,
+    ) -> tuple[list[str], bool]:
+        """Upsert worker telemetry, renew active job leases, return (cancel_jobs, drain)."""
+        now_ts = time.time()
+        cancel_jobs: list[str] = []
+        active_job_id = req.active_jobs[0].job_id if req.active_jobs else None
+        active_stage = req.active_jobs[0].stage if req.active_jobs else ""
+        active_progress = req.active_jobs[0].progress if req.active_jobs else ""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT drain_requested FROM workers WHERE worker_id = ?", (claims.sub,)
+            ).fetchone()
+            drain = bool(existing["drain_requested"]) if existing else False
+            status = WorkerStatus.DRAINING.value if drain else WorkerStatus.ONLINE.value
+            self._conn.execute(
+                """
+                INSERT INTO workers (
+                    worker_id, trust, tier, jti, status, drain_requested,
+                    lean_version, leck_version, base_snapshot_id,
+                    cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
+                    active_job_id, active_stage, active_progress, last_heartbeat_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    trust = excluded.trust,
+                    tier = excluded.tier,
+                    jti = excluded.jti,
+                    status = excluded.status,
+                    lean_version = excluded.lean_version,
+                    leck_version = excluded.leck_version,
+                    base_snapshot_id = excluded.base_snapshot_id,
+                    cpu_cores = excluded.cpu_cores,
+                    cpu_pct = excluded.cpu_pct,
+                    mem_used_mb = excluded.mem_used_mb,
+                    mem_total_mb = excluded.mem_total_mb,
+                    disk_free_gb = excluded.disk_free_gb,
+                    active_job_id = excluded.active_job_id,
+                    active_stage = excluded.active_stage,
+                    active_progress = excluded.active_progress,
+                    last_heartbeat_at = excluded.last_heartbeat_at
+                """,
+                (
+                    claims.sub,
+                    claims.trust.value,
+                    claims.tier,
+                    claims.jti,
+                    status,
+                    int(drain),
+                    req.lean_version,
+                    req.leck_version,
+                    req.base_snapshot_id,
+                    req.cpu_cores,
+                    req.cpu_pct,
+                    req.mem_used_mb,
+                    req.mem_total_mb,
+                    req.disk_free_gb,
+                    active_job_id,
+                    active_stage,
+                    active_progress,
+                    now_ts,
+                ),
+            )
+            for active in req.active_jobs:
+                jrow = self._conn.execute(
+                    "SELECT status, lease_token, worker_id FROM jobs WHERE job_id = ?", (active.job_id,)
+                ).fetchone()
+                if jrow is None or jrow["status"] == JobStatus.CANCELLED.value:
+                    cancel_jobs.append(active.job_id)
+                elif (
+                    jrow["status"] == JobStatus.RUNNING.value
+                    and jrow["lease_token"] == active.lease_token
+                    and jrow["worker_id"] == claims.sub
+                ):
+                    if active.progress:
+                        self._conn.execute(
+                            "UPDATE jobs SET lease_expires_at = ?, phase_detail = ?, phase_updated_at = ? WHERE job_id = ?",
+                            (now_ts + lease_timeout_s, active.progress[:512], utc_iso(), active.job_id),
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?",
+                            (now_ts + lease_timeout_s, active.job_id),
+                        )
+                else:
+                    # Stale lease after reaper reassigned job
+                    cancel_jobs.append(active.job_id)
+            self._conn.commit()
+        return cancel_jobs, drain
+
+    def set_worker_drain(self, worker_id: str, drain: bool) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT status FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+            if row is None:
+                return False
+            new_status = row["status"]
+            if row["status"] != WorkerStatus.OFFLINE.value:
+                new_status = WorkerStatus.DRAINING.value if drain else WorkerStatus.ONLINE.value
+            self._conn.execute(
+                "UPDATE workers SET drain_requested = ?, status = ? WHERE worker_id = ?",
+                (int(drain), new_status, worker_id),
+            )
+            self._conn.commit()
+            return True
+
+    def list_workers(self) -> list[WorkerView]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM workers ORDER BY tier, worker_id").fetchall()
+        return [
+            WorkerView(
+                worker_id=r["worker_id"],
+                trust=TrustLevel(r["trust"]),
+                tier=r["tier"],
+                jti=r["jti"],
+                status=WorkerStatus(r["status"]),
+                drain_requested=bool(r["drain_requested"]),
+                lean_version=r["lean_version"],
+                leck_version=r["leck_version"],
+                base_snapshot_id=r["base_snapshot_id"],
+                cpu_cores=int(r["cpu_cores"]),
+                cpu_pct=float(r["cpu_pct"]),
+                mem_used_mb=int(r["mem_used_mb"]),
+                mem_total_mb=int(r["mem_total_mb"]),
+                disk_free_gb=float(r["disk_free_gb"]),
+                active_job_id=r["active_job_id"],
+                active_stage=r["active_stage"],
+                active_progress=r["active_progress"],
+                jobs_completed=int(r["jobs_completed"]),
+                jobs_failed=int(r["jobs_failed"]),
+                last_heartbeat_at=datetime.fromtimestamp(float(r["last_heartbeat_at"]), tz=UTC),
+            )
+            for r in rows
+        ]
+
+    # ── logs ──────────────────────────────────────────────────────────
+
+    def append_job_log(
+        self,
+        *,
+        job_id: str,
+        worker_id: str,
+        lease_token: str,
+        offset: int,
+        chunk: str,
+        max_bytes: int,
+    ) -> tuple[int, bool, str | None]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT worker_id, lease_token, log_path, log_bytes FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return 0, False, "job_not_found"
+            if row["lease_token"] != lease_token or row["worker_id"] != worker_id:
+                return 0, False, "invalid_or_stale_lease"
+            log_file = Path(row["log_path"])
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            current_size = log_file.stat().st_size if log_file.is_file() else 0
+            if current_size >= max_bytes:
+                return current_size, True, None
+            data = chunk.encode("utf-8")
+            # Idempotent offset handling
+            if offset < current_size:
+                overlap = current_size - offset
+                data = data[overlap:]
+            if not data:
+                return current_size, False, None
+            truncated = False
+            if current_size + len(data) > max_bytes:
+                data = data[: max_bytes - current_size]
+                truncated = True
+            with log_file.open("ab") as fh:
+                fh.write(data)
+            new_size = current_size + len(data)
+            self._conn.execute("UPDATE jobs SET log_bytes = ? WHERE job_id = ?", (new_size, job_id))
+            self._conn.commit()
+            return new_size, truncated, None
+
+    def read_job_log(self, job_id: str, offset: int = 0, limit: int = 131_072) -> tuple[str, int, int, bool] | None:
+        row = self.get_job_row(job_id)
+        if row is None:
+            return None
+        finished = JobStatus(row["status"]) in TERMINAL_JOB_STATUSES
+        log_file = Path(row["log_path"]) if row.get("log_path") else None
+        if not log_file or not log_file.is_file():
+            return "", 0, 0, finished
+        total = log_file.stat().st_size
+        start = min(max(0, offset), total)
+        with log_file.open("rb") as fh:
+            fh.seek(start)
+            raw = fh.read(max(1, min(limit, 512 * 1024)))
+        return raw.decode("utf-8", errors="replace"), start + len(raw), total, finished
+
+    # ── cache_objects ─────────────────────────────────────────────────
+
+    def lookup_cache_object(self, cache_key: str, kind: ArtifactKind) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM cache_objects WHERE cache_key = ? AND kind = ? AND status = 'available'",
+                (cache_key, kind.value),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE cache_objects SET hit_count = hit_count + 1, last_hit_at = ? WHERE cache_key = ? AND kind = ?",
+                (utc_iso(), cache_key, kind.value),
+            )
+            self._conn.commit()
+            return dict(row)
+
+    def register_cache_object(
+        self,
+        *,
+        cache_key: str,
+        kind: ArtifactKind,
+        module: str,
+        base_snapshot_id: str,
+        storage_key: str,
+        size_bytes: int,
+        sha256: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO cache_objects (
+                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)
+                ON CONFLICT(cache_key, kind) DO UPDATE SET
+                    storage_key = excluded.storage_key,
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    status = 'available'
+                """,
+                (cache_key, kind.value, module, base_snapshot_id, storage_key, size_bytes, sha256, utc_iso()),
+            )
+            self._conn.commit()
+
+    # ── archive / merge train ─────────────────────────────────────────
+
+    def list_pending_archives(self, limit: int = 16) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE archive_status = 'pending' ORDER BY finished_at ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_job_archived(
+        self,
+        job_id: str,
+        *,
+        status: ArchiveStatus,
+        commit_sha: str | None = None,
+        pr_url: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET archive_status = ?, archive_commit_sha = ?, archive_pr_url = ?, archive_error = ? "
+                "WHERE job_id = ?",
+                (status.value, commit_sha, pr_url, error, job_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    # ── web_outbox ────────────────────────────────────────────────────
+
+    def enqueue_outbox(self, *, job_id: str, event_type: str, target_url: str, payload_json: str) -> str:
+        event_id = uuid.uuid4().hex
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO web_outbox (event_id, job_id, event_type, target_url, payload_json, next_retry_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (event_id, job_id, event_type, target_url, payload_json, time.time(), utc_iso()),
+            )
+            self._conn.commit()
+        return event_id
+
+    def due_outbox_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM web_outbox WHERE delivered_at IS NULL AND next_retry_at <= ? ORDER BY id ASC LIMIT ?",
+                (time.time(), limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_outbox_delivered(self, outbox_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE web_outbox SET delivered_at = ?, last_error = '' WHERE id = ?",
+                (utc_iso(), outbox_id),
+            )
+            self._conn.commit()
+
+    def mark_outbox_failed(self, outbox_id: int, attempts: int, error: str) -> None:
+        backoff = min(600.0, 2.0 ** min(attempts, 9))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE web_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE id = ?",
+                (attempts, time.time() + backoff, error[:1000], outbox_id),
+            )
+            self._conn.commit()
+
+    # ── views & summaries ─────────────────────────────────────────────
+
+    def _row_to_summary(self, r: sqlite3.Row | dict[str, Any]) -> JobSummaryView:
+        raw_phase = r["phase"] if "phase" in r.keys() and r["phase"] else JobPhase.QUEUED.value
+        return JobSummaryView(
+            job_id=r["job_id"],
+            task_id=r["task_id"],
+            kind=JobKind(r["kind"]),
+            tier=r["tier"],
+            module=r["module"],
+            submitter=r["submitter"],
+            status=JobStatus(r["status"]),
+            phase=JobPhase(raw_phase),
+            phase_detail=r["phase_detail"] or "",
+            phase_updated_at=parse_dt(r["phase_updated_at"]),
+            compiled_at=parse_dt(r["compiled_at"]),
+            verdict=Verdict(r["verdict"]) if r["verdict"] else None,
+            error_code=r["error_code"],
+            worker_id=r["worker_id"],
+            attempt=int(r["attempt"]),
+            file_count=int(r["file_count"]),
+            archive_status=ArchiveStatus(r["archive_status"]),
+            archive_pr_url=r["archive_pr_url"],
+            created_at=parse_dt(r["created_at"]) or utc_now(),
+            started_at=parse_dt(r["started_at"]),
+            finished_at=parse_dt(r["finished_at"]),
+        )
+
+    def get_job_detail(self, job_id: str) -> JobDetailResponse | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if r is None:
+                return None
+            mrow = self._conn.execute(
+                "SELECT * FROM job_metrics WHERE job_id = ? ORDER BY attempt DESC LIMIT 1", (job_id,)
+            ).fetchone()
+        summary = self._row_to_summary(r)
+        metrics = (
+            JobMetrics(
+                queue_wait_ms=int(mrow["queue_wait_ms"]),
+                guard_ms=int(mrow["guard_ms"]),
+                cache_fetch_ms=int(mrow["cache_fetch_ms"]),
+                dep_compile_ms=int(mrow["dep_compile_ms"]),
+                compile_ms=int(mrow["compile_ms"]),
+                leck_replay_ms=int(mrow["leck_replay_ms"]),
+                total_ms=int(mrow["total_ms"]),
+                file_count=int(mrow["file_count"]),
+                olean_total_mb=float(mrow["olean_total_mb"]),
+                peak_mem_mb=float(mrow["peak_mem_mb"]),
+                cache_hits=int(mrow["cache_hits"]),
+                cache_misses=int(mrow["cache_misses"]),
+                dep_rebuilt_count=int(mrow["dep_rebuilt_count"]),
+            )
+            if mrow
+            else None
+        )
+        manifest = ProofManifest.model_validate_json(r["manifest_json"]) if r["manifest_json"] else None
+        return JobDetailResponse(
+            **summary.model_dump(),
+            entry_file=r["entry_file"],
+            frozen_statement=r["frozen_statement"],
+            statement_sha256=r["statement_sha256"],
+            submitter_github_id=r["submitter_github_id"],
+            submitted_at=parse_dt(r["submitted_at"]) or summary.created_at,
+            model=r["model"],
+            harness=r["harness"],
+            harness_version=r["harness_version"],
+            bundle_sha256=r["bundle_sha256"],
+            diagnostic=r["diagnostic"],
+            log_bytes=int(r["log_bytes"]),
+            manifest=manifest,
+            metrics=metrics,
+            archive_commit_sha=r["archive_commit_sha"],
+            archive_error=r["archive_error"],
+            submission_dag=json.loads(r["submission_dag_json"] or "{}"),
+            external_dag=json.loads(r["external_dag_json"] or "{}"),
+        )
+
+    def list_jobs(
+        self,
+        *,
+        status: str | None = None,
+        tier: str | None = None,
+        submitter: str | None = None,
+        task_id: str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> JobListResponse:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if tier:
+            clauses.append("tier = ?")
+            params.append(tier)
+        if submitter:
+            clauses.append("submitter = ?")
+            params.append(submitter)
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append("(job_id LIKE ? OR task_id LIKE ? OR module LIKE ? OR submitter LIKE ?)")
+            params.extend([like, like, like, like])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        eff_limit = max(1, min(limit, 200))
+        eff_offset = max(0, offset)
+        with self._lock:
+            total = int(self._conn.execute(f"SELECT COUNT(*) FROM jobs {where}", params).fetchone()[0])
+            rows = self._conn.execute(
+                f"SELECT * FROM jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, eff_limit, eff_offset],
+            ).fetchall()
+        total_pages = max(1, (total + eff_limit - 1) // eff_limit)
+        page = (eff_offset // eff_limit) + 1
+        return JobListResponse(
+            total=total,
+            page=page,
+            page_size=eff_limit,
+            total_pages=total_pages,
+            limit=eff_limit,
+            offset=eff_offset,
+            items=[self._row_to_summary(r) for r in rows],
+        )
+
+    def build_status(
+        self, configured_tiers: list[str], *, admin: bool = False
+    ) -> PublicStatusResponse | AdminOverviewResponse:
+        cutoff = utc_iso(utc_now() - timedelta(hours=24))
+        with self._lock:
+            workers = self._conn.execute("SELECT tier, status, active_job_id FROM workers").fetchall()
+            active_jobs = self._conn.execute(
+                "SELECT tier, status, COUNT(*) as cnt FROM jobs WHERE status IN ('queued', 'running') GROUP BY tier, status"
+            ).fetchall()
+            recent_verdicts = self._conn.execute(
+                "SELECT verdict, COUNT(*) as cnt FROM jobs WHERE finished_at >= ? AND verdict IS NOT NULL GROUP BY verdict",
+                (cutoff,),
+            ).fetchall()
+            durations = [
+                int(r["total_ms"])
+                for r in self._conn.execute(
+                    "SELECT total_ms FROM job_metrics WHERE recorded_at >= ? AND total_ms > 0 ORDER BY total_ms ASC",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            outbox_pending = int(
+                self._conn.execute("SELECT COUNT(*) FROM web_outbox WHERE delivered_at IS NULL").fetchone()[0]
+            )
+            archive_pending = int(
+                self._conn.execute("SELECT COUNT(*) FROM jobs WHERE archive_status = 'pending'").fetchone()[0]
+            )
+            main_sha = self.get_kv("current_main_sha")
+            target_snap = self.get_kv("target_base_snapshot_id")
+
+        tier_names = list(
+            dict.fromkeys([*configured_tiers, *(r["tier"] for r in workers), *(r["tier"] for r in active_jobs)])
+        )
+        tiers: list[PublicTierSummary] = []
+        for t in tier_names:
+            w_online = sum(1 for w in workers if w["tier"] == t and w["status"] != "offline")
+            w_busy = sum(1 for w in workers if w["tier"] == t and w["status"] != "offline" and w["active_job_id"])
+            q_cnt = sum(int(j["cnt"]) for j in active_jobs if j["tier"] == t and j["status"] == "queued")
+            r_cnt = sum(int(j["cnt"]) for j in active_jobs if j["tier"] == t and j["status"] == "running")
+            tiers.append(
+                PublicTierSummary(
+                    tier=t, workers_online=w_online, workers_busy=w_busy, jobs_queued=q_cnt, jobs_running=r_cnt
+                )
+            )
+
+        vmap = {r["verdict"]: int(r["cnt"]) for r in recent_verdicts}
+        med = durations[len(durations) // 2] if durations else None
+        p95 = durations[min(len(durations) - 1, int(len(durations) * 0.95))] if durations else None
+        base_kwargs = dict(
+            service_version=__version__,
+            current_main_sha=main_sha,
+            target_base_snapshot_id=target_snap,
+            tiers=tiers,
+            jobs_24h_total=sum(vmap.values()),
+            jobs_24h_accepted=vmap.get("accepted", 0),
+            jobs_24h_rejected=vmap.get("rejected", 0),
+            jobs_24h_error=vmap.get("error", 0),
+            median_total_ms_24h=med,
+            updated_at=utc_now(),
+        )
+        if admin:
+            return AdminOverviewResponse(
+                **base_kwargs, p95_total_ms_24h=p95, outbox_pending=outbox_pending, archive_pending=archive_pending
+            )
+        return PublicStatusResponse(**base_kwargs)

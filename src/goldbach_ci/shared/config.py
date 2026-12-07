@@ -1,0 +1,278 @@
+"""TOML + environment configuration models for Goldbach CI Master and Worker."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from .protocol import ResourceLimits
+
+
+class StorageConfig(BaseModel):
+    backend: Literal["local", "oss"] = "local"
+    local_dir: str = "/var/lib/goldbach-ci/storage"
+    # OSS fields (required when backend == "oss")
+    oss_bucket: str = ""
+    oss_region: str = "cn-hangzhou"
+    oss_endpoint: str = "https://oss-cn-hangzhou-internal.aliyuncs.com"
+    oss_prefix: str = "maintenance/goldbach-main/ci-v4"
+    oss_use_ecs_role: bool = False
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    presign_ttl_seconds: int = 300
+
+
+class CacheConfig(BaseModel):
+    remote_sync: bool = False
+    max_artifact_upload_mb: int = 1024
+
+
+class GitHubSyncConfig(BaseModel):
+    enabled: bool = False
+    repo: str = ""
+    remote_url: str = ""
+    target_branch: str = "main"
+    local_git_dir: str = "/var/lib/goldbach-ci/proof-repo.git"
+    poll_interval_s: int = 60
+    merge_interval_s: int = 120
+    dry_run: bool = False
+    base_trigger_paths: list[str] = Field(
+        default_factory=lambda: [
+            "lean/lean-toolchain",
+            "lean/lake-manifest.json",
+            "lean/lakefile.toml",
+            "lean/ResearchSupport/",
+            "lean/Migrated/",
+        ]
+    )
+    github_token: str = ""
+
+
+class AlertsConfig(BaseModel):
+    enabled: bool = False
+    webhook_url: str = ""
+    webhook_kind: Literal["feishu", "dingtalk", "telegram", "generic"] = "feishu"
+    cooldown_seconds: int = 1800
+    check_interval_s: int = 60
+    queue_backlog_threshold: int = 20
+
+
+class MasterConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8780
+    public_url: str = "http://127.0.0.1:8780"
+    db_path: str = "/var/lib/goldbach-ci/master.sqlite"
+    logs_dir: str = "/var/lib/goldbach-ci/logs"
+    web_callback_base_url: str = ""
+    lease_timeout_s: int = 60
+    reaper_interval_s: int = 15
+    max_attempts: int = 2
+    max_job_log_bytes: int = 4 * 1024 * 1024
+    log_retention_days: int = 30
+    bundle_retention_days: int = 7
+    grh_tier: str = "grh"
+
+    # Secrets (injected via EnvironmentFile / env vars, never CLI args)
+    # Minimal setup only needs CI_WEB_TOKEN (issued by Web) + optional CI_ADMIN_TOKEN;
+    # CI_JWT_SECRET is auto-generated & persisted beside db_path when omitted.
+    jwt_secret: str = ""
+    admin_token: str = ""
+    web_token: str = ""
+    web_ingest_token: str = ""
+    web_callback_secret: str = ""
+
+    tiers: dict[str, ResourceLimits] = Field(
+        default_factory=lambda: {
+            "standard": ResourceLimits(
+                cpus=6.0,
+                memory_mb=32768,
+                cache_fetch_timeout_s=300,
+                dep_compile_timeout_s=3600,
+                compile_timeout_s=3600,
+                replay_timeout_s=2400,
+                job_timeout_s=10800,
+                fsize_mb=1024,
+            ),
+            "grh": ResourceLimits(
+                cpus=16.0,
+                memory_mb=49152,
+                cache_fetch_timeout_s=300,
+                dep_compile_timeout_s=3600,
+                compile_timeout_s=3600,
+                replay_timeout_s=4500,
+                job_timeout_s=12600,
+                fsize_mb=1024,
+            ),
+        }
+    )
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
+    github_sync: GitHubSyncConfig = Field(default_factory=GitHubSyncConfig)
+    alerts: AlertsConfig = Field(default_factory=AlertsConfig)
+
+    @classmethod
+    def load(cls, config_path: Path | None = None) -> MasterConfig:
+        raw: dict = {}
+        if config_path is not None:
+            raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        cfg = cls.model_validate(raw)
+
+        # Environment variables strictly take precedence over TOML
+        env_map = {
+            "CI_MASTER_HOST": ("host", str),
+            "CI_MASTER_PORT": ("port", int),
+            "CI_MASTER_PUBLIC_URL": ("public_url", str),
+            "CI_DB_PATH": ("db_path", str),
+            "CI_LOGS_DIR": ("logs_dir", str),
+            "CI_WEB_CALLBACK_BASE_URL": ("web_callback_base_url", str),
+            "CI_JWT_SECRET": ("jwt_secret", str),
+            "CI_ADMIN_TOKEN": ("admin_token", str),
+            "CI_WEB_TOKEN": ("web_token", str),
+            "CI_WEB_INGEST_TOKEN": ("web_ingest_token", str),
+            "CI_WEB_CALLBACK_SECRET": ("web_callback_secret", str),
+        }
+        for env_key, (attr, caster) in env_map.items():
+            val = os.environ.get(env_key)
+            if val is not None and val != "":
+                setattr(cfg, attr, caster(val))
+
+        # Single-token simplification: CI_WEB_TOKEN fills both ingest & callback secrets unless explicitly overridden
+        if cfg.web_token:
+            if not cfg.web_ingest_token:
+                cfg.web_ingest_token = cfg.web_token
+            if not cfg.web_callback_secret:
+                cfg.web_callback_secret = cfg.web_token
+        elif cfg.web_ingest_token and not cfg.web_callback_secret:
+            cfg.web_callback_secret = cfg.web_ingest_token
+
+        if os.environ.get("OSS_ACCESS_KEY_ID"):
+            cfg.storage.oss_access_key_id = os.environ["OSS_ACCESS_KEY_ID"].strip()
+        if os.environ.get("OSS_ACCESS_KEY_SECRET"):
+            cfg.storage.oss_access_key_secret = os.environ["OSS_ACCESS_KEY_SECRET"].strip()
+        if os.environ.get("OSS_BUCKET"):
+            cfg.storage.oss_bucket = os.environ["OSS_BUCKET"].strip()
+        if os.environ.get("OSS_ENDPOINT"):
+            cfg.storage.oss_endpoint = os.environ["OSS_ENDPOINT"].strip()
+        if os.environ.get("OSS_REGION"):
+            cfg.storage.oss_region = os.environ["OSS_REGION"].strip()
+        if os.environ.get("OSS_PREFIX"):
+            cfg.storage.oss_prefix = os.environ["OSS_PREFIX"].strip()
+        if os.environ.get("GITHUB_TOKEN"):
+            cfg.github_sync.github_token = os.environ["GITHUB_TOKEN"].strip()
+        if os.environ.get("GITHUB_REPO"):
+            cfg.github_sync.repo = os.environ["GITHUB_REPO"].strip()
+        if os.environ.get("CI_ALERT_WEBHOOK_URL"):
+            cfg.alerts.webhook_url = os.environ["CI_ALERT_WEBHOOK_URL"].strip()
+
+        if cfg.github_sync.repo and not cfg.github_sync.remote_url:
+            cfg.github_sync.remote_url = f"https://github.com/{cfg.github_sync.repo}.git"
+        return cfg
+
+    def ensure_runtime_secrets(self) -> tuple[bool, bool]:
+        """Auto-generate & persist internal CI_JWT_SECRET (and optional CI_ADMIN_TOKEN) beside db_path if unset.
+
+        Returns (jwt_auto_generated, admin_auto_generated).
+        """
+        data_dir = Path(self.db_path).parent
+        jwt_auto = False
+        admin_auto = False
+
+        if not self.jwt_secret:
+            jwt_file = data_dir / ".jwt_secret"
+            if jwt_file.is_file():
+                self.jwt_secret = jwt_file.read_text(encoding="ascii").strip()
+            else:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                self.jwt_secret = secrets.token_hex(32)
+                jwt_file.write_text(self.jwt_secret + "\n", encoding="ascii")
+                try:
+                    os.chmod(jwt_file, 0o600)
+                except OSError:
+                    pass
+                jwt_auto = True
+
+        if not self.admin_token:
+            adm_file = data_dir / ".admin_token"
+            if adm_file.is_file():
+                self.admin_token = adm_file.read_text(encoding="ascii").strip()
+            else:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                self.admin_token = "gbci-" + secrets.token_hex(12)
+                adm_file.write_text(self.admin_token + "\n", encoding="ascii")
+                try:
+                    os.chmod(adm_file, 0o600)
+                except OSError:
+                    pass
+                admin_auto = True
+
+        # Keep web_token / ingest / callback synchronized if only web_token was set programmatically
+        if self.web_token:
+            if not self.web_ingest_token:
+                self.web_ingest_token = self.web_token
+            if not self.web_callback_secret:
+                self.web_callback_secret = self.web_token
+        elif self.web_ingest_token and not self.web_callback_secret:
+            self.web_callback_secret = self.web_ingest_token
+
+        return jwt_auto, admin_auto
+
+
+class WorkerConfig(BaseModel):
+    master_url: str = "http://127.0.0.1:8780"
+    worker_jwt: str = ""
+
+    work_dir: str = "/var/lib/goldbach-ci/work"
+    cache_dir: str = "/var/lib/goldbach-ci/cache"
+    base_dir: str = "/var/lib/goldbach-ci/base"
+    max_cache_gb: float = 100.0
+    min_free_disk_gb: float = 5.0
+
+    # Execution & sandbox
+    sandbox: Literal["systemd", "subprocess"] = "systemd"
+    sandbox_user: str = "goldbach-sandbox"
+    lean_bin: str = "lean"
+    leck_bin: str = "leck"
+    leck_worker_bin: str = "leck-worker"
+    expected_lean_version: str = "4.36.0"
+    mock_executor: bool = False  # Only for local tests / dev dry-run without Lean
+
+    # Optional per-host hard ceiling (takes min with Master tier limits)
+    max_cpus: float | None = None
+    max_memory_mb: int | None = None
+    max_parallel_modules: int = 4
+    oom_backoff_ladder: list[tuple[int, int]] = Field(
+        default_factory=lambda: [(4, 4), (4, 2), (2, 2), (1, 2), (1, 1)]
+    )
+    heartbeat_interval_s: float = 10.0
+    lease_wait_s: int = 20
+    log_flush_interval_s: float = 3.0
+
+    @classmethod
+    def load(cls, config_path: Path | None = None) -> WorkerConfig:
+        raw: dict = {}
+        if config_path is not None:
+            raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        cfg = cls.model_validate(raw)
+
+        if os.environ.get("CI_MASTER_URL"):
+            cfg.master_url = os.environ["CI_MASTER_URL"].strip()
+        if os.environ.get("CI_WORKER_JWT"):
+            cfg.worker_jwt = os.environ["CI_WORKER_JWT"].strip()
+        if os.environ.get("CI_WORKER_SANDBOX"):
+            cfg.sandbox = os.environ["CI_WORKER_SANDBOX"].strip()  # type: ignore[assignment]
+        if os.environ.get("CI_WORKER_WORK_DIR"):
+            cfg.work_dir = os.environ["CI_WORKER_WORK_DIR"].strip()
+        if os.environ.get("CI_WORKER_CACHE_DIR"):
+            cfg.cache_dir = os.environ["CI_WORKER_CACHE_DIR"].strip()
+        if os.environ.get("CI_WORKER_BASE_DIR"):
+            cfg.base_dir = os.environ["CI_WORKER_BASE_DIR"].strip()
+        if os.environ.get("CI_WORKER_MAX_CPUS"):
+            cfg.max_cpus = float(os.environ["CI_WORKER_MAX_CPUS"])
+        if os.environ.get("CI_WORKER_MAX_MEMORY_MB"):
+            cfg.max_memory_mb = int(os.environ["CI_WORKER_MAX_MEMORY_MB"])
+        return cfg
