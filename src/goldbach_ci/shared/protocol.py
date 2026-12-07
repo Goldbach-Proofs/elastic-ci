@@ -279,11 +279,18 @@ class ActiveJobProgress(BaseModel):
 
 
 class WorkerHeartbeatRequest(BaseModel):
+    hostname: str = ""
     cpu_cores: int = 1
     cpu_pct: float = 0.0
     mem_used_mb: int = 0
     mem_total_mb: int = 0
     disk_free_gb: float = 0.0
+    worker_cpu_cores: float = 0.0
+    worker_mem_mb: float = 0.0
+    worker_peak_mem_mb: float = 0.0
+    active_sandboxes: int = 0
+    worker_cpu_limit: float | None = None
+    worker_mem_limit_mb: int | None = None
     lean_version: str = "4.36.0"
     leck_version: str = ""
     base_snapshot_id: str | None = None
@@ -441,11 +448,25 @@ class StageLatencySummary(BaseModel):
     peak_mem_p95_mb: float | None = None
 
 
+class HostTelemetryView(BaseModel):
+    hostname: str
+    workers_online: int
+    workers_busy: int
+    tiers: list[str] = Field(default_factory=list)
+    cpu_cores: int
+    cpu_pct: float
+    mem_used_mb: int
+    mem_total_mb: int
+    disk_free_gb: float
+    sampled_at: datetime
+
+
 class PublicStatusResponse(BaseModel):
     service_version: str
     current_main_sha: str | None = None
     target_base_snapshot_id: str | None = None
     tiers: list[PublicTierSummary]
+    hosts: list[HostTelemetryView] = Field(default_factory=list)
     jobs_24h_total: int
     jobs_24h_accepted: int
     jobs_24h_rejected: int
@@ -470,6 +491,7 @@ class AdminOverviewResponse(PublicStatusResponse):
 
 class WorkerView(BaseModel):
     worker_id: str
+    hostname: str = ""
     trust: TrustLevel
     tier: str
     jti: str
@@ -483,6 +505,12 @@ class WorkerView(BaseModel):
     mem_used_mb: int
     mem_total_mb: int
     disk_free_gb: float
+    worker_cpu_cores: float = 0.0
+    worker_cpu_limit: float = 0.0
+    worker_mem_mb: float = 0.0
+    worker_peak_mem_mb: float = 0.0
+    worker_mem_limit_mb: int = 0
+    active_sandboxes: int = 0
     active_job_id: str | None = None
     active_stage: str
     active_progress: str

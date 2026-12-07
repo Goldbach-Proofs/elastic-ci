@@ -105,3 +105,111 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
         d = await client.get("/ci/v4/jobs/v4-page-0", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
         assert d.status_code == 200
         assert d.json()["job_id"] == "v4-page-0"
+
+
+@pytest.mark.asyncio
+async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> None:
+    from goldbach_ci.master.jwt_auth import issue_worker_jwt
+    from goldbach_ci.shared.protocol import TrustLevel
+
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+    )
+    cfg.ensure_runtime_secrets()
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+
+    std_tok = issue_worker_jwt(
+        secret=cfg.jwt_secret,
+        worker_id="std-1",
+        tier="standard",
+        trust=TrustLevel.TRUSTED,
+        days=30,
+        master_url=cfg.public_url,
+    ).jwt
+    grh_tok = issue_worker_jwt(
+        secret=cfg.jwt_secret,
+        worker_id="grh-1",
+        tier="grh",
+        trust=TrustLevel.TRUSTED,
+        days=30,
+        master_url=cfg.public_url,
+    ).jwt
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # Both workers live on the same physical host "goldbach-main-ci"
+        r1 = await client.post(
+            "/api/worker/v1/heartbeat",
+            json={
+                "hostname": "goldbach-main-ci",
+                "cpu_cores": 48,
+                "cpu_pct": 12.5,
+                "mem_used_mb": 20480,
+                "mem_total_mb": 257700,
+                "disk_free_gb": 602.2,
+                "worker_cpu_cores": 3.45,
+                "worker_mem_mb": 4200.5,
+                "worker_peak_mem_mb": 5120.0,
+                "active_sandboxes": 2,
+                "lean_version": "4.36.0",
+                "leck_version": "0.3.6",
+            },
+            headers={"Authorization": f"Bearer {std_tok}"},
+        )
+        assert r1.status_code == 200, r1.text
+
+        r2 = await client.post(
+            "/api/worker/v1/heartbeat",
+            json={
+                "hostname": "goldbach-main-ci",
+                "cpu_cores": 48,
+                "cpu_pct": 13.0,
+                "mem_used_mb": 21000,
+                "mem_total_mb": 257700,
+                "disk_free_gb": 601.9,
+                "worker_cpu_cores": 0.02,
+                "worker_mem_mb": 48.0,
+                "worker_peak_mem_mb": 48.0,
+                "active_sandboxes": 0,
+                "lean_version": "4.36.0",
+                "leck_version": "0.3.6",
+            },
+            headers={"Authorization": f"Bearer {grh_tok}"},
+        )
+        assert r2.status_code == 200, r2.text
+
+        # Cluster Status deduplicates host telemetry to 1 host
+        pub = (await client.get("/api/public/v1/status")).json()
+        assert len(pub["hosts"]) == 1
+        host = pub["hosts"][0]
+        assert host["hostname"] == "goldbach-main-ci"
+        assert host["workers_online"] == 2
+        assert set(host["tiers"]) == {"standard", "grh"}
+        assert host["cpu_cores"] == 48
+        assert host["cpu_pct"] == 13.0
+        assert host["mem_used_mb"] == 21000
+
+        # Admin Workers list shows per-worker live usage + resolved tier quotas
+        adm = {"Authorization": f"Bearer {cfg.admin_token}"}
+        workers = {w["worker_id"]: w for w in (await client.get("/api/admin/v1/workers", headers=adm)).json()}
+        assert workers["std-1"]["hostname"] == "goldbach-main-ci"
+        assert workers["std-1"]["worker_cpu_cores"] == 3.45
+        assert workers["std-1"]["worker_cpu_limit"] == 6.0
+        assert workers["std-1"]["worker_mem_mb"] == 4200.5
+        assert workers["std-1"]["worker_peak_mem_mb"] == 5120.0
+        assert workers["std-1"]["worker_mem_limit_mb"] == 32768
+        assert workers["std-1"]["active_sandboxes"] == 2
+
+        assert workers["grh-1"]["worker_cpu_cores"] == 0.02
+        assert workers["grh-1"]["worker_cpu_limit"] == 16.0
+        assert workers["grh-1"]["worker_mem_mb"] == 48.0
+        assert workers["grh-1"]["worker_mem_limit_mb"] == 49152
+        assert workers["grh-1"]["active_sandboxes"] == 0

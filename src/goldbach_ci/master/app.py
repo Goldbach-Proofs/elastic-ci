@@ -688,7 +688,7 @@ def create_app(
 
     @app.get("/api/admin/v1/workers", dependencies=[Depends(require_admin)], response_model=list[WorkerView])
     async def admin_workers() -> list[WorkerView]:
-        return master_store.list_workers()
+        return master_store.list_workers(cfg.tiers)
 
     @app.post("/api/admin/v1/workers/{worker_id}/drain", dependencies=[Depends(require_admin)])
     async def admin_drain_worker(worker_id: str, req: WorkerDrainRequest) -> dict[str, Any]:

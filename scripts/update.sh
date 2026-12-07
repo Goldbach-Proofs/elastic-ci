@@ -49,7 +49,7 @@ if [[ -f /etc/goldbach-ci-v4/master.env ]]; then
 fi
 
 echo "[update] Fetching origin (target ref: ${REF})..."
-git fetch origin --tags --prune
+git fetch origin --tags --force --prune
 
 if git show-ref --verify --quiet "refs/tags/${REF}"; then
   echo "[update] Checking out release tag ${REF}..."

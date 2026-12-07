@@ -63,6 +63,18 @@ function fmtPct(rate: number | null | undefined): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
+function fmtMemMb(mb: number | null | undefined): string {
+  if (mb == null || mb <= 0) return "0M";
+  if (mb < 1024) return `${Math.round(mb)}M`;
+  return `${(mb / 1024).toFixed(2)}G`;
+}
+
+function fmtQuotaG(mb: number | null | undefined): string {
+  if (!mb || mb <= 0) return "-";
+  const g = mb / 1024;
+  return Number.isInteger(g) ? `${g}G` : `${g.toFixed(1)}G`;
+}
+
 function fmtHourShort(iso: string): string {
   const d = new Date(iso);
   return `${String(d.getHours()).padStart(2, "0")}:00`;
@@ -381,7 +393,56 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="grid-2">
+      <div class="card mt">
+        <div class="row-between" style="margin-bottom: 10px">
+          <h3 style="margin: 0">宿主机性能采样 ({{ pubStatus.hosts.length }} 台在线物理机)</h3>
+          <span class="sub" style="margin: 0">按物理主机去重聚合 · 来自在线 Worker 心跳</span>
+        </div>
+        <div v-if="!pubStatus.hosts.length" class="empty-hint">暂无在线宿主机上报采样</div>
+        <div v-else class="host-grid">
+          <div v-for="h in pubStatus.hosts" :key="h.hostname" class="host-card">
+            <div class="row-between" style="margin-bottom: 10px">
+              <div class="mono" style="font-weight: 600">
+                {{ h.hostname }}
+                <span v-for="tr in h.tiers" :key="tr" class="badge b-info" style="margin-left: 6px">{{ tr }}</span>
+              </div>
+              <div class="sub mono" style="margin: 0">
+                {{ h.workers_online }} 在线 / {{ h.workers_busy }} 忙碌 · {{ fmtTime(h.sampled_at) }}
+              </div>
+            </div>
+            <div class="host-metrics">
+              <div>
+                <div class="host-metric-label">
+                  <span>CPU</span>
+                  <span class="mono">{{ h.cpu_pct.toFixed(1) }}% ({{ h.cpu_cores }}C)</span>
+                </div>
+                <div class="bar"><span :style="{ width: Math.min(100, h.cpu_pct) + '%' }"></span></div>
+              </div>
+              <div>
+                <div class="host-metric-label">
+                  <span>内存</span>
+                  <span class="mono">
+                    {{ (h.mem_used_mb / 1024).toFixed(1) }} / {{ (h.mem_total_mb / 1024).toFixed(1) }} GiB
+                    ({{ h.mem_total_mb ? ((h.mem_used_mb / h.mem_total_mb) * 100).toFixed(1) : '0.0' }}%)
+                  </span>
+                </div>
+                <div class="bar">
+                  <span :style="{ width: Math.min(100, h.mem_total_mb ? (h.mem_used_mb / h.mem_total_mb) * 100 : 0) + '%' }"></span>
+                </div>
+              </div>
+              <div>
+                <div class="host-metric-label">
+                  <span>工作盘可用空间</span>
+                  <span class="mono">{{ h.disk_free_gb.toFixed(1) }} GiB</span>
+                </div>
+                <div class="sub" style="margin-top: 4px">用于共享 .olean 缓存与临时作业目录</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2 mt">
         <div class="card">
           <div class="row-between" style="margin-bottom: 10px">
             <h3 style="margin: 0">24h 按小时吞吐趋势</h3>
@@ -539,12 +600,15 @@ onUnmounted(() => {
             <thead>
               <tr>
                 <th>Worker ID</th><th>档位 / 信任</th><th>状态</th><th>当前任务与阶段</th>
-                <th>CPU / 内存 / 磁盘</th><th>完成 / 失败</th><th>最近心跳</th><th>操作</th>
+                <th>单 Worker 用量 / 配额</th><th>完成 / 失败</th><th>最近心跳</th><th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="w in workers" :key="w.worker_id">
-                <td class="mono">{{ w.worker_id }}</td>
+                <td class="mono">
+                  <div>{{ w.worker_id }}</div>
+                  <div v-if="w.hostname" class="sub" style="margin-top: 2px">@{{ w.hostname }}</div>
+                </td>
                 <td>
                   <span class="badge b-info">{{ w.tier }}</span>
                   <span class="badge b-muted" style="margin-left: 4px">{{ w.trust }}</span>
@@ -558,9 +622,22 @@ onUnmounted(() => {
                   <span v-else class="sub">空闲</span>
                 </td>
                 <td class="mono">
-                  <div>CPU {{ w.cpu_pct }}% ({{ w.cpu_cores }}C)</div>
-                  <div>RAM {{ (w.mem_used_mb / 1024).toFixed(1) }}/{{ (w.mem_total_mb / 1024).toFixed(1) }}G · Disk {{ w.disk_free_gb }}G</div>
-                  <div class="bar"><span :style="{ width: Math.min(100, w.mem_total_mb ? (w.mem_used_mb / w.mem_total_mb) * 100 : 0) + '%' }"></span></div>
+                  <div>
+                    CPU {{ w.worker_cpu_cores.toFixed(2) }} / {{ w.worker_cpu_limit ? w.worker_cpu_limit + 'C' : '-' }}
+                    <span v-if="w.active_sandboxes > 0" class="badge b-warn" style="margin-left: 6px">
+                      沙箱 ×{{ w.active_sandboxes }}
+                    </span>
+                    <span v-else class="badge b-muted" style="margin-left: 6px">待机</span>
+                  </div>
+                  <div>
+                    RAM {{ fmtMemMb(w.worker_mem_mb) }} / {{ fmtQuotaG(w.worker_mem_limit_mb) }}
+                    <span v-if="w.active_job_id && w.worker_peak_mem_mb > w.worker_mem_mb + 16" style="color: var(--muted)">
+                      · 峰值 {{ fmtMemMb(w.worker_peak_mem_mb) }}
+                    </span>
+                  </div>
+                  <div class="bar">
+                    <span :style="{ width: Math.min(100, w.worker_mem_limit_mb ? (w.worker_mem_mb / w.worker_mem_limit_mb) * 100 : 0) + '%' }"></span>
+                  </div>
                 </td>
                 <td class="mono">{{ w.jobs_completed }} / {{ w.jobs_failed }}</td>
                 <td class="sub">{{ fmtTime(w.last_heartbeat_at) }}</td>

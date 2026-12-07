@@ -19,6 +19,7 @@ from ..shared.protocol import (
     ArtifactKind,
     BaseSnapshotRef,
     ErrorCountItem,
+    HostTelemetryView,
     HourlyBucket,
     JobDetailResponse,
     JobKind,
@@ -30,6 +31,7 @@ from ..shared.protocol import (
     ProofManifest,
     PublicStatusResponse,
     PublicTierSummary,
+    ResourceLimits,
     StageLatencySummary,
     TrustLevel,
     Verdict,
@@ -123,26 +125,33 @@ CREATE TABLE IF NOT EXISTS job_metrics (
 CREATE INDEX IF NOT EXISTS idx_metrics_recorded ON job_metrics(recorded_at);
 
 CREATE TABLE IF NOT EXISTS workers (
-    worker_id         TEXT PRIMARY KEY,
-    trust             TEXT NOT NULL,
-    tier              TEXT NOT NULL,
-    jti               TEXT NOT NULL DEFAULT '',
-    status            TEXT NOT NULL,
-    drain_requested   INTEGER NOT NULL DEFAULT 0,
-    lean_version      TEXT NOT NULL DEFAULT '',
-    leck_version      TEXT NOT NULL DEFAULT '',
-    base_snapshot_id  TEXT,
-    cpu_cores         INTEGER NOT NULL DEFAULT 0,
-    cpu_pct           REAL NOT NULL DEFAULT 0.0,
-    mem_used_mb       INTEGER NOT NULL DEFAULT 0,
-    mem_total_mb      INTEGER NOT NULL DEFAULT 0,
-    disk_free_gb      REAL NOT NULL DEFAULT 0.0,
-    active_job_id     TEXT,
-    active_stage      TEXT NOT NULL DEFAULT '',
-    active_progress   TEXT NOT NULL DEFAULT '',
-    jobs_completed    INTEGER NOT NULL DEFAULT 0,
-    jobs_failed       INTEGER NOT NULL DEFAULT 0,
-    last_heartbeat_at REAL NOT NULL
+    worker_id           TEXT PRIMARY KEY,
+    hostname            TEXT NOT NULL DEFAULT '',
+    trust               TEXT NOT NULL,
+    tier                TEXT NOT NULL,
+    jti                 TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL,
+    drain_requested     INTEGER NOT NULL DEFAULT 0,
+    lean_version        TEXT NOT NULL DEFAULT '',
+    leck_version        TEXT NOT NULL DEFAULT '',
+    base_snapshot_id    TEXT,
+    cpu_cores           INTEGER NOT NULL DEFAULT 0,
+    cpu_pct             REAL NOT NULL DEFAULT 0.0,
+    mem_used_mb         INTEGER NOT NULL DEFAULT 0,
+    mem_total_mb        INTEGER NOT NULL DEFAULT 0,
+    disk_free_gb        REAL NOT NULL DEFAULT 0.0,
+    worker_cpu_cores    REAL NOT NULL DEFAULT 0.0,
+    worker_mem_mb       REAL NOT NULL DEFAULT 0.0,
+    worker_peak_mem_mb  REAL NOT NULL DEFAULT 0.0,
+    active_sandboxes    INTEGER NOT NULL DEFAULT 0,
+    worker_cpu_limit    REAL,
+    worker_mem_limit_mb INTEGER,
+    active_job_id       TEXT,
+    active_stage        TEXT NOT NULL DEFAULT '',
+    active_progress     TEXT NOT NULL DEFAULT '',
+    jobs_completed      INTEGER NOT NULL DEFAULT 0,
+    jobs_failed         INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_at   REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS cache_objects (
@@ -224,6 +233,13 @@ class MasterStore:
             ("jobs", "phase_updated_at", "TEXT"),
             ("jobs", "compiled_at", "TEXT"),
             ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
+            ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_peak_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "active_sandboxes", "INTEGER NOT NULL DEFAULT 0"),
+            ("workers", "worker_cpu_limit", "REAL"),
+            ("workers", "worker_mem_limit_mb", "INTEGER"),
         ]
         for table, col, ddl in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -655,12 +671,15 @@ class MasterStore:
             self._conn.execute(
                 """
                 INSERT INTO workers (
-                    worker_id, trust, tier, jti, status, drain_requested,
+                    worker_id, hostname, trust, tier, jti, status, drain_requested,
                     lean_version, leck_version, base_snapshot_id,
                     cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
+                    worker_cpu_cores, worker_mem_mb, worker_peak_mem_mb, active_sandboxes,
+                    worker_cpu_limit, worker_mem_limit_mb,
                     active_job_id, active_stage, active_progress, last_heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
+                    hostname = excluded.hostname,
                     trust = excluded.trust,
                     tier = excluded.tier,
                     jti = excluded.jti,
@@ -673,6 +692,12 @@ class MasterStore:
                     mem_used_mb = excluded.mem_used_mb,
                     mem_total_mb = excluded.mem_total_mb,
                     disk_free_gb = excluded.disk_free_gb,
+                    worker_cpu_cores = excluded.worker_cpu_cores,
+                    worker_mem_mb = excluded.worker_mem_mb,
+                    worker_peak_mem_mb = excluded.worker_peak_mem_mb,
+                    active_sandboxes = excluded.active_sandboxes,
+                    worker_cpu_limit = excluded.worker_cpu_limit,
+                    worker_mem_limit_mb = excluded.worker_mem_limit_mb,
                     active_job_id = excluded.active_job_id,
                     active_stage = excluded.active_stage,
                     active_progress = excluded.active_progress,
@@ -680,6 +705,7 @@ class MasterStore:
                 """,
                 (
                     claims.sub,
+                    req.hostname,
                     claims.trust.value,
                     claims.tier,
                     claims.jti,
@@ -693,6 +719,12 @@ class MasterStore:
                     req.mem_used_mb,
                     req.mem_total_mb,
                     req.disk_free_gb,
+                    req.worker_cpu_cores,
+                    req.worker_mem_mb,
+                    req.worker_peak_mem_mb,
+                    req.active_sandboxes,
+                    req.worker_cpu_limit,
+                    req.worker_mem_limit_mb,
                     active_job_id,
                     active_stage,
                     active_progress,
@@ -741,34 +773,60 @@ class MasterStore:
             self._conn.commit()
             return True
 
-    def list_workers(self) -> list[WorkerView]:
+    def list_workers(self, tier_limits: dict[str, ResourceLimits] | None = None) -> list[WorkerView]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM workers ORDER BY tier, worker_id").fetchall()
-        return [
-            WorkerView(
-                worker_id=r["worker_id"],
-                trust=TrustLevel(r["trust"]),
-                tier=r["tier"],
-                jti=r["jti"],
-                status=WorkerStatus(r["status"]),
-                drain_requested=bool(r["drain_requested"]),
-                lean_version=r["lean_version"],
-                leck_version=r["leck_version"],
-                base_snapshot_id=r["base_snapshot_id"],
-                cpu_cores=int(r["cpu_cores"]),
-                cpu_pct=float(r["cpu_pct"]),
-                mem_used_mb=int(r["mem_used_mb"]),
-                mem_total_mb=int(r["mem_total_mb"]),
-                disk_free_gb=float(r["disk_free_gb"]),
-                active_job_id=r["active_job_id"],
-                active_stage=r["active_stage"],
-                active_progress=r["active_progress"],
-                jobs_completed=int(r["jobs_completed"]),
-                jobs_failed=int(r["jobs_failed"]),
-                last_heartbeat_at=datetime.fromtimestamp(float(r["last_heartbeat_at"]), tz=UTC),
+        views: list[WorkerView] = []
+        for r in rows:
+            tcfg = tier_limits.get(r["tier"]) if tier_limits else None
+            tier_cpus = float(tcfg.cpus) if tcfg is not None else 0.0
+            tier_mem_mb = int(tcfg.memory_mb) if tcfg is not None else 0
+            raw_cpu_lim = r["worker_cpu_limit"]
+            raw_mem_lim = r["worker_mem_limit_mb"]
+            if raw_cpu_lim is not None and tier_cpus > 0:
+                eff_cpu_lim = min(float(raw_cpu_lim), tier_cpus)
+            elif raw_cpu_lim is not None:
+                eff_cpu_lim = float(raw_cpu_lim)
+            else:
+                eff_cpu_lim = tier_cpus
+            if raw_mem_lim is not None and tier_mem_mb > 0:
+                eff_mem_lim = min(int(raw_mem_lim), tier_mem_mb)
+            elif raw_mem_lim is not None:
+                eff_mem_lim = int(raw_mem_lim)
+            else:
+                eff_mem_lim = tier_mem_mb
+            views.append(
+                WorkerView(
+                    worker_id=r["worker_id"],
+                    hostname=r["hostname"] or "",
+                    trust=TrustLevel(r["trust"]),
+                    tier=r["tier"],
+                    jti=r["jti"],
+                    status=WorkerStatus(r["status"]),
+                    drain_requested=bool(r["drain_requested"]),
+                    lean_version=r["lean_version"],
+                    leck_version=r["leck_version"],
+                    base_snapshot_id=r["base_snapshot_id"],
+                    cpu_cores=int(r["cpu_cores"]),
+                    cpu_pct=float(r["cpu_pct"]),
+                    mem_used_mb=int(r["mem_used_mb"]),
+                    mem_total_mb=int(r["mem_total_mb"]),
+                    disk_free_gb=float(r["disk_free_gb"]),
+                    worker_cpu_cores=float(r["worker_cpu_cores"] or 0.0),
+                    worker_cpu_limit=round(eff_cpu_lim, 2),
+                    worker_mem_mb=float(r["worker_mem_mb"] or 0.0),
+                    worker_peak_mem_mb=float(r["worker_peak_mem_mb"] or 0.0),
+                    worker_mem_limit_mb=eff_mem_lim,
+                    active_sandboxes=int(r["active_sandboxes"] or 0),
+                    active_job_id=r["active_job_id"],
+                    active_stage=r["active_stage"],
+                    active_progress=r["active_progress"],
+                    jobs_completed=int(r["jobs_completed"]),
+                    jobs_failed=int(r["jobs_failed"]),
+                    last_heartbeat_at=datetime.fromtimestamp(float(r["last_heartbeat_at"]), tz=UTC),
+                )
             )
-            for r in rows
-        ]
+        return views
 
     # ── logs ──────────────────────────────────────────────────────────
 
@@ -1089,7 +1147,13 @@ class MasterStore:
         now = utc_now()
         cutoff = utc_iso(now - timedelta(hours=24))
         with self._lock:
-            workers = self._conn.execute("SELECT tier, status, active_job_id FROM workers").fetchall()
+            workers = self._conn.execute(
+                """
+                SELECT worker_id, hostname, tier, status, active_job_id,
+                       cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb, last_heartbeat_at
+                FROM workers
+                """
+            ).fetchall()
             active_jobs = self._conn.execute(
                 "SELECT tier, status, COUNT(*) as cnt FROM jobs WHERE status IN ('queued', 'running') GROUP BY tier, status"
             ).fetchall()
@@ -1153,6 +1217,34 @@ class MasterStore:
                 )
             )
 
+        # Deduplicate physical hosts from online workers (pick freshest heartbeat per host)
+        host_groups: dict[str, list[sqlite3.Row]] = {}
+        for w in workers:
+            if w["status"] == "offline":
+                continue
+            hkey = (w["hostname"] or "").strip() or str(w["worker_id"])
+            host_groups.setdefault(hkey, []).append(w)
+
+        hosts: list[HostTelemetryView] = []
+        for hname in sorted(host_groups.keys()):
+            group = host_groups[hname]
+            freshest = max(group, key=lambda r: float(r["last_heartbeat_at"]))
+            host_tiers = list(dict.fromkeys(str(r["tier"]) for r in group))
+            hosts.append(
+                HostTelemetryView(
+                    hostname=hname,
+                    workers_online=len(group),
+                    workers_busy=sum(1 for r in group if r["active_job_id"]),
+                    tiers=host_tiers,
+                    cpu_cores=int(freshest["cpu_cores"]),
+                    cpu_pct=float(freshest["cpu_pct"]),
+                    mem_used_mb=int(freshest["mem_used_mb"]),
+                    mem_total_mb=int(freshest["mem_total_mb"]),
+                    disk_free_gb=float(freshest["disk_free_gb"]),
+                    sampled_at=datetime.fromtimestamp(float(freshest["last_heartbeat_at"]), tz=UTC),
+                )
+            )
+
         # Build 24 fixed 1-hour UTC buckets ending at current hour
         hour_end = now.replace(minute=0, second=0, microsecond=0)
         bucket_map: dict[str, HourlyBucket] = {}
@@ -1213,6 +1305,7 @@ class MasterStore:
             current_main_sha=main_sha,
             target_base_snapshot_id=target_snap,
             tiers=tiers,
+            hosts=hosts,
             jobs_24h_total=sum(vmap.values()),
             jobs_24h_accepted=vmap.get("accepted", 0),
             jobs_24h_rejected=vmap.get("rejected", 0),

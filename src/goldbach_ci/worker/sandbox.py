@@ -39,6 +39,13 @@ class ExecResult:
     cancelled: bool = False
 
 
+@dataclass
+class _LiveSandboxStats:
+    cpu_cores: float = 0.0
+    cur_mem_bytes: int = 0
+    peak_mem_bytes: int = 0
+
+
 class SandboxRunner:
     """Runs lean / leck inside a per-command cgroup v2 transient service (systemd-run) or subprocess."""
 
@@ -50,6 +57,17 @@ class SandboxRunner:
     ) -> None:
         self.mode = mode
         self.sandbox_user = sandbox_user
+        self._active_sandboxes: dict[str, _LiveSandboxStats] = {}
+
+    def get_live_usage(self) -> tuple[float, float, float, int]:
+        """Return (live_cpu_cores, live_mem_mb, peak_mem_mb, active_count) across all running sandboxes."""
+        if not self._active_sandboxes:
+            return 0.0, 0.0, 0.0, 0
+        items = list(self._active_sandboxes.values())
+        cpu_cores = round(sum(s.cpu_cores for s in items), 2)
+        cur_mb = round(sum(s.cur_mem_bytes for s in items) / (1024 * 1024), 1)
+        peak_mb = round(sum(s.peak_mem_bytes for s in items) / (1024 * 1024), 1)
+        return cpu_cores, cur_mb, peak_mb, len(items)
 
     def build_command(
         self,
@@ -79,6 +97,7 @@ class SandboxRunner:
             "--collect",
             "--quiet",
             f"--working-directory={cwd}",
+            "--property=CPUAccounting=yes",
             "--property=MemoryAccounting=yes",
             f"--property=CPUQuota={cpu_quota}%",
             f"--property=MemoryMax={mem_mb}M",
@@ -150,31 +169,62 @@ class SandboxRunner:
         timed_out = False
         cancelled = False
         cgroup_dir = Path(f"/sys/fs/cgroup/system.slice/{unit}.service") if unit else None
+        run_key = unit or f"proc-{proc.pid}-{uuid.uuid4().hex[:6]}"
+        live_stats = _LiveSandboxStats()
+        self._active_sandboxes[run_key] = live_stats
 
         async def monitor_proc() -> None:
             nonlocal peak_rss_bytes, oom_detected, timed_out, cancelled
             deadline = t0 + timeout_s
+            prev_cpu_us: int | None = None
+            prev_cpu_ts: float | None = None
+            prev_proc_cpu_s: float | None = None
             while proc.returncode is None:
+                now_mono = time.monotonic()
                 if cgroup_dir is not None:
-                    # Read exact kernel cgroup v2 peak memory & OOM event counter
+                    # Read exact kernel cgroup v2 memory & CPU accounting
                     cg_peak = _read_int(cgroup_dir / "memory.peak")
                     cg_cur = _read_int(cgroup_dir / "memory.current")
                     best = max(cg_peak, cg_cur)
                     if best > peak_rss_bytes:
                         peak_rss_bytes = best
+                    live_stats.cur_mem_bytes = cg_cur
+                    live_stats.peak_mem_bytes = peak_rss_bytes
+
+                    usage_us = _read_cgroup_cpu_usec(cgroup_dir / "cpu.stat")
+                    if usage_us is not None:
+                        if prev_cpu_us is not None and prev_cpu_ts is not None:
+                            dt = now_mono - prev_cpu_ts
+                            if dt > 0.01:
+                                live_stats.cpu_cores = max(0.0, (usage_us - prev_cpu_us) / (dt * 1_000_000.0))
+                        prev_cpu_us = usage_us
+                        prev_cpu_ts = now_mono
+
                     if _check_cgroup_oom(cgroup_dir / "memory.events"):
                         oom_detected = True
                 else:
                     try:
                         p = psutil.Process(proc.pid)
                         rss = p.memory_info().rss
+                        ct = p.cpu_times()
+                        cpu_s = ct.user + ct.system
                         for child in p.children(recursive=True):
                             try:
                                 rss += child.memory_info().rss
+                                cct = child.cpu_times()
+                                cpu_s += cct.user + cct.system
                             except psutil.Error:
                                 pass
                         if rss > peak_rss_bytes:
                             peak_rss_bytes = rss
+                        live_stats.cur_mem_bytes = rss
+                        live_stats.peak_mem_bytes = peak_rss_bytes
+                        if prev_proc_cpu_s is not None and prev_cpu_ts is not None:
+                            dt = now_mono - prev_cpu_ts
+                            if dt > 0.01:
+                                live_stats.cpu_cores = max(0.0, (cpu_s - prev_proc_cpu_s) / dt)
+                        prev_proc_cpu_s = cpu_s
+                        prev_cpu_ts = now_mono
                     except psutil.Error:
                         pass
 
@@ -182,7 +232,7 @@ class SandboxRunner:
                     cancelled = True
                     _terminate(proc.pid, unit)
                     return
-                if time.monotonic() >= deadline:
+                if now_mono >= deadline:
                     timed_out = True
                     _terminate(proc.pid, unit)
                     return
@@ -192,6 +242,7 @@ class SandboxRunner:
         try:
             out_b, err_b = await proc.communicate()
         finally:
+            self._active_sandboxes.pop(run_key, None)
             mon.cancel()
             try:
                 await mon
@@ -218,6 +269,17 @@ def _read_int(path: Path) -> int:
         return int(path.read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return 0
+
+
+def _read_cgroup_cpu_usec(path: Path) -> int | None:
+    try:
+        for line in path.read_text(encoding="ascii").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "usage_usec":
+                return int(parts[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _check_cgroup_oom(path: Path) -> bool:
