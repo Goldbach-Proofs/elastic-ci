@@ -101,9 +101,9 @@ sudo chmod 600 /etc/goldbach-ci-v4/master.env
 在 `/etc/goldbach-ci-v4/master.env`（`chmod 600`）填入密钥：
 - `CI_WEB_TOKEN`（必填，>= 16 字符）：与 `goldbach-web` 约定的唯一共享密钥（入站 Bearer 鉴权 + 出站回调 HMAC-SHA256 签名）
 - `CI_ADMIN_TOKEN`（可选，>= 8 字符）：`/admin` 面板登录密码（留空首次启动自动生成至 `/var/lib/goldbach-ci-v4/.admin_token`）
-- `GITHUB_TOKEN`（开启 `github_sync` 时必填）：Fine-grained PAT，仅授目标证明仓 `Contents` + `Pull requests` 读写
 - `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`（开启 OSS 且未挂 ECS RAM Role 时必填）
 - `CI_JWT_SECRET`：**无需手配**，首次启动自动生成并持久化在 `/var/lib/goldbach-ci-v4/.jwt_secret`（`0600`）
+- **GitHub 归档/合入认证**：在 `/etc/goldbach-ci-v4/master.toml` 的 `[github_sync]` 段配置 `app_id`、`installation_id` 与 `private_key_path = "/etc/goldbach-ci/github-app.pem"`（直接复用现网 GitHub App 私钥，自动换取短时 installation token，无需静态 PAT）
 
 ### 4.2 启动前自检与拉起 Master
 

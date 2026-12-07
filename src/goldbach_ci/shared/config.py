@@ -50,7 +50,9 @@ class GitHubSyncConfig(BaseModel):
             "lean/Migrated/",
         ]
     )
-    github_token: str = ""
+    app_id: int = 0
+    installation_id: int = 0
+    private_key_path: str = ""
 
 
 class AlertsConfig(BaseModel):
@@ -162,10 +164,14 @@ class MasterConfig(BaseModel):
             cfg.storage.oss_region = os.environ["OSS_REGION"].strip()
         if os.environ.get("OSS_PREFIX"):
             cfg.storage.oss_prefix = os.environ["OSS_PREFIX"].strip()
-        if os.environ.get("GITHUB_TOKEN"):
-            cfg.github_sync.github_token = os.environ["GITHUB_TOKEN"].strip()
         if os.environ.get("GITHUB_REPO"):
             cfg.github_sync.repo = os.environ["GITHUB_REPO"].strip()
+        if os.environ.get("GITHUB_APP_ID"):
+            cfg.github_sync.app_id = int(os.environ["GITHUB_APP_ID"].strip())
+        if os.environ.get("GITHUB_APP_INSTALLATION_ID"):
+            cfg.github_sync.installation_id = int(os.environ["GITHUB_APP_INSTALLATION_ID"].strip())
+        if os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH"):
+            cfg.github_sync.private_key_path = os.environ["GITHUB_APP_PRIVATE_KEY_PATH"].strip()
         if os.environ.get("CI_ALERT_WEBHOOK_URL"):
             cfg.alerts.webhook_url = os.environ["CI_ALERT_WEBHOOK_URL"].strip()
 

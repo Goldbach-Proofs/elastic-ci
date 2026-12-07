@@ -5,9 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
-
 from ..shared.config import MasterConfig
+from .git_repo import GitHubAppAuth
 from .storage import build_storage
 
 
@@ -82,23 +81,59 @@ async def run_master_preflight(cfg: MasterConfig, *, verify_remotes: bool = True
         ok, msg = await build_storage(cfg).health_check()
         items.append(CheckItem("storage.local", ok, msg))
 
-    # 5. GitHub sync / Merge Train checks
+    # 5. GitHub sync / Merge Train checks (GitHub App .pem auth)
     if cfg.github_sync.enabled:
         if not cfg.github_sync.repo and not cfg.github_sync.remote_url:
             items.append(CheckItem("github_sync", False, "enabled but repo/remote_url is empty"))
-        elif cfg.github_sync.repo and not cfg.github_sync.github_token:
-            items.append(CheckItem("github_sync", False, f"GITHUB_TOKEN missing for repo {cfg.github_sync.repo}"))
-        elif verify_remotes and cfg.github_sync.repo and cfg.github_sync.github_token:
-            ok, msg = await _probe_github_write_access(
-                cfg.github_sync.repo, cfg.github_sync.github_token, cfg.github_sync.target_branch
-            )
-            items.append(CheckItem("github_sync", ok, msg))
+        elif cfg.github_sync.repo:
+            missing_app = [
+                k
+                for k, v in [
+                    ("app_id", cfg.github_sync.app_id),
+                    ("installation_id", cfg.github_sync.installation_id),
+                    ("private_key_path", cfg.github_sync.private_key_path),
+                ]
+                if not v
+            ]
+            if missing_app:
+                items.append(
+                    CheckItem(
+                        "github_sync",
+                        False,
+                        f"GitHub App config missing for {cfg.github_sync.repo}: {', '.join(missing_app)}",
+                    )
+                )
+            elif not Path(cfg.github_sync.private_key_path).is_file():
+                items.append(
+                    CheckItem(
+                        "github_sync",
+                        False,
+                        f"GitHub App private key not found: {cfg.github_sync.private_key_path}",
+                    )
+                )
+            elif verify_remotes:
+                auth = GitHubAppAuth(
+                    app_id=cfg.github_sync.app_id,
+                    installation_id=cfg.github_sync.installation_id,
+                    private_key_path=Path(cfg.github_sync.private_key_path),
+                    repo=cfg.github_sync.repo,
+                )
+                ok, msg = await auth.probe_write_access(cfg.github_sync.target_branch)
+                items.append(CheckItem("github_sync", ok, msg))
+            else:
+                items.append(
+                    CheckItem(
+                        "github_sync",
+                        True,
+                        f"GitHub App #{cfg.github_sync.app_id} configured ({cfg.github_sync.repo} -> {cfg.github_sync.target_branch})",
+                    )
+                )
         else:
             items.append(
                 CheckItem(
                     "github_sync",
                     True,
-                    f"configured ({cfg.github_sync.repo or cfg.github_sync.remote_url} -> {cfg.github_sync.target_branch})",
+                    f"read-only sync ({cfg.github_sync.remote_url} -> {cfg.github_sync.target_branch})",
                 )
             )
     else:
@@ -119,26 +154,6 @@ async def run_master_preflight(cfg: MasterConfig, *, verify_remotes: bool = True
         items.append(CheckItem("admin_ui_static", False, "ui not built yet (run npm run build in ui/)", fatal=False))
 
     return items
-
-
-async def _probe_github_write_access(repo: str, token: str, branch: str) -> tuple[bool, str]:
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "goldbach-ci-v2",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"https://api.github.com/repos/{repo}", headers=headers)
-        if resp.status_code != 200:
-            return False, f"GitHub API returned HTTP {resp.status_code} for {repo}"
-        data = resp.json()
-        perms = data.get("permissions") or {}
-        if not perms.get("push"):
-            return False, f"token lacks push/write permission on {repo} (got {perms})"
-        return True, f"write access verified on {repo} (target branch: {branch})"
-    except Exception as exc:
-        return False, f"GitHub probe failed for {repo}: {exc}"
 
 
 def format_preflight_report(items: list[CheckItem]) -> tuple[bool, str]:
