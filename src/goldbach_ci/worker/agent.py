@@ -64,7 +64,12 @@ class WorkerAgent:
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
         self.cache = SharedLocalCache(Path(cfg.cache_dir), max_gb=cfg.max_cache_gb)
-        self.sandbox = SandboxRunner(mode=cfg.sandbox, sandbox_user=cfg.sandbox_user)
+        self.sandbox = SandboxRunner(
+            mode=cfg.sandbox,
+            sandbox_user=cfg.sandbox_user,
+            sandbox_slice=cfg.sandbox_slice,
+            sandbox_swap_mb=cfg.sandbox_swap_mb,
+        )
         self.compiler = DagCompiler(
             sandbox=self.sandbox,
             lean_bin=cfg.lean_bin,

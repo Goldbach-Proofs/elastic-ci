@@ -365,3 +365,31 @@ async def test_128m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeyp
     )
     assert res.ok is True
     assert captured_cmds and "--tstack=131072" in captured_cmds[0]
+
+
+def test_sandbox_slice_and_swap_cushion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Optional sandbox_slice and sandbox_swap_mb wire systemd-run into host guardrail slice."""
+    from goldbach_ci.worker import sandbox as sandbox_mod
+
+    monkeypatch.setattr(sandbox_mod.platform, "system", lambda: "Linux")
+    runner = sandbox_mod.SandboxRunner(
+        mode="systemd",
+        sandbox_user="goldbach-sandbox",
+        sandbox_slice="goldbach-ci-workers.slice",
+        sandbox_swap_mb=4096,
+    )
+    limits = ResourceLimits(cpus=16.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
+    cmd, _ = runner.build_command(
+        ["lean", "Foo.lean"],
+        cwd=tmp_path,
+        env={},
+        limits=limits,
+        readonly_paths=[],
+        readwrite_paths=[tmp_path],
+    )
+    assert "--slice=goldbach-ci-workers.slice" in cmd
+    assert "--property=MemorySwapMax=4096M" in cmd
+    assert sandbox_mod._slice_cgroup_dir("goldbach-ci-workers.slice") == Path(
+        "/sys/fs/cgroup/goldbach.slice/goldbach-ci.slice/goldbach-ci-workers.slice"
+    )
+    assert sandbox_mod._slice_cgroup_dir("system.slice") == Path("/sys/fs/cgroup/system.slice")

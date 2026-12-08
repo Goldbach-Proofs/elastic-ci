@@ -58,9 +58,13 @@ class SandboxRunner:
         *,
         mode: Literal["systemd", "subprocess"] = "systemd",
         sandbox_user: str = "goldbach-sandbox",
+        sandbox_slice: str = "",
+        sandbox_swap_mb: int = 0,
     ) -> None:
         self.mode = mode
         self.sandbox_user = sandbox_user
+        self.sandbox_slice = sandbox_slice.strip()
+        self.sandbox_swap_mb = max(0, int(sandbox_swap_mb))
         self._active_sandboxes: dict[str, _LiveSandboxStats] = {}
 
     def get_live_usage(self) -> tuple[float, float, float, int]:
@@ -93,6 +97,7 @@ class SandboxRunner:
         mem_mb = max(256, int(memory_mb_override)) if memory_mb_override is not None else limits.memory_mb
         cpu_quota = max(25, int(cpus * 100))
         fsize_bytes = limits.fsize_mb * 1024 * 1024
+        swap_prop = f"--property=MemorySwapMax={self.sandbox_swap_mb}M" if self.sandbox_swap_mb > 0 else "--property=MemorySwapMax=0"
         wrapped = [
             "systemd-run",
             f"--unit={unit}",
@@ -105,7 +110,7 @@ class SandboxRunner:
             "--property=MemoryAccounting=yes",
             f"--property=CPUQuota={cpu_quota}%",
             f"--property=MemoryMax={mem_mb}M",
-            "--property=MemorySwapMax=0",
+            swap_prop,
             "--property=TasksMax=4096",
             f"--property=LimitFSIZE={fsize_bytes}",
             f"--property=LimitSTACK={DEFAULT_STACK_LIMIT_BYTES}",
@@ -115,6 +120,8 @@ class SandboxRunner:
             "--property=ProtectSystem=strict",
             "--property=NoNewPrivileges=yes",
         ]
+        if self.sandbox_slice:
+            wrapped.insert(2, f"--slice={self.sandbox_slice}")
         if self.sandbox_user:
             wrapped.append(f"--uid={self.sandbox_user}")
         for key in FORWARDED_ENV_KEYS:
@@ -174,7 +181,7 @@ class SandboxRunner:
         oom_detected = False
         timed_out = False
         cancelled = False
-        cgroup_dir = Path(f"/sys/fs/cgroup/system.slice/{unit}.service") if unit else None
+        cgroup_dir = (_slice_cgroup_dir(self.sandbox_slice or "system.slice") / f"{unit}.service") if unit else None
         run_key = unit or f"proc-{proc.pid}-{uuid.uuid4().hex[:6]}"
         live_stats = _LiveSandboxStats()
         self._active_sandboxes[run_key] = live_stats
@@ -268,6 +275,20 @@ class SandboxRunner:
             oom_killed=oom,
             cancelled=cancelled,
         )
+
+
+def _slice_cgroup_dir(slice_name: str) -> Path:
+    """Resolve systemd dash-nested slice names (e.g. goldbach-ci-workers.slice) to cgroup v2 directory."""
+    clean = slice_name.strip() or "system.slice"
+    base = clean[:-6] if clean.endswith(".slice") else clean
+    cur = Path("/sys/fs/cgroup")
+    prefix: list[str] = []
+    for part in base.split("-"):
+        if not part:
+            continue
+        prefix.append(part)
+        cur = cur / f"{'-'.join(prefix)}.slice"
+    return cur
 
 
 def _read_int(path: Path) -> int:
