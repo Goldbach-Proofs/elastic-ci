@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +192,67 @@ def create_app(
         views = await _attach_worker_points(master_store.list_workers(cfg.tiers))
         return [v.model_copy(update={"jti": ""}) for v in views]
 
+    _VALID_JOB_SORTS = {"created_desc", "created_asc", "points_desc", "points_asc"}
+
+    def _normalize_iso_utc(raw: str | None) -> str | None:
+        if not raw or not raw.strip():
+            return None
+        s = raw.strip()
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        else:
+            dt = dt.astimezone(UTC)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    async def _list_jobs_filtered(
+        *,
+        status: str | None,
+        kind: str | None,
+        tier: str | None,
+        worker_id: str | None,
+        submitter: str | None,
+        task_id: str | None,
+        q: str | None,
+        since_hours: float | None,
+        created_after: str | None,
+        created_before: str | None,
+        sort: str,
+        page: int | None,
+        page_size: int | None,
+        limit: int,
+        offset: int,
+    ) -> JobListResponse:
+        eff_limit = page_size if page_size is not None else limit
+        eff_offset = ((page - 1) * eff_limit) if page is not None else offset
+        eff_sort = sort if sort in _VALID_JOB_SORTS else "created_desc"
+        eff_after = _normalize_iso_utc(created_after)
+        if eff_after is None and since_hours is not None and since_hours > 0:
+            eff_after = (utc_now() - timedelta(hours=since_hours)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        eff_before = _normalize_iso_utc(created_before)
+        pts_lookup: dict[str, int] | None = None
+        if eff_sort in ("points_desc", "points_asc"):
+            pts_lookup = await runtime.get_known_task_points()
+        res = master_store.list_jobs(
+            status=status,
+            kind=kind,
+            tier=tier,
+            worker_id=worker_id,
+            submitter=submitter,
+            task_id=task_id,
+            q=q,
+            created_after=eff_after,
+            created_before=eff_before,
+            sort=eff_sort,
+            points_lookup=pts_lookup,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+        return await _attach_job_points(res)
+
     @app.get("/api/public/v1/jobs", response_model=JobListResponse)
     async def public_list_jobs(
         status: str | None = None,
@@ -201,14 +262,16 @@ def create_app(
         submitter: str | None = None,
         task_id: str | None = None,
         q: str | None = None,
+        since_hours: float | None = Query(default=None, gt=0, le=720),
+        created_after: str | None = None,
+        created_before: str | None = None,
+        sort: str = Query(default="created_desc"),
         page: int | None = Query(default=None, ge=1),
         page_size: int | None = Query(default=None, ge=1, le=200),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> JobListResponse:
-        eff_limit = page_size if page_size is not None else limit
-        eff_offset = ((page - 1) * eff_limit) if page is not None else offset
-        res = master_store.list_jobs(
+        return await _list_jobs_filtered(
             status=status,
             kind=kind,
             tier=tier,
@@ -216,10 +279,15 @@ def create_app(
             submitter=submitter,
             task_id=task_id,
             q=q,
-            limit=eff_limit,
-            offset=eff_offset,
+            since_hours=since_hours,
+            created_after=created_after,
+            created_before=created_before,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            offset=offset,
         )
-        return await _attach_job_points(res)
 
     @app.get("/api/public/v1/jobs/{job_id}", response_model=JobDetailResponse)
     async def public_get_job(job_id: str) -> JobDetailResponse:
@@ -862,14 +930,16 @@ def create_app(
         submitter: str | None = None,
         task_id: str | None = None,
         q: str | None = None,
+        since_hours: float | None = Query(default=None, gt=0, le=720),
+        created_after: str | None = None,
+        created_before: str | None = None,
+        sort: str = Query(default="created_desc"),
         page: int | None = Query(default=None, ge=1),
         page_size: int | None = Query(default=None, ge=1, le=200),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> JobListResponse:
-        eff_limit = page_size if page_size is not None else limit
-        eff_offset = ((page - 1) * eff_limit) if page is not None else offset
-        res = master_store.list_jobs(
+        return await _list_jobs_filtered(
             status=status,
             kind=kind,
             tier=tier,
@@ -877,10 +947,15 @@ def create_app(
             submitter=submitter,
             task_id=task_id,
             q=q,
-            limit=eff_limit,
-            offset=eff_offset,
+            since_hours=since_hours,
+            created_after=created_after,
+            created_before=created_before,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            limit=limit,
+            offset=offset,
         )
-        return await _attach_job_points(res)
 
     @app.get("/api/admin/v1/jobs/{job_id}", dependencies=[Depends(require_admin)], response_model=JobDetailResponse)
     async def admin_get_job(job_id: str) -> JobDetailResponse:

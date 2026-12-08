@@ -61,6 +61,10 @@ function parseInitialParams() {
     kind: qs.get("kind") || "",
     tier: qs.get("tier") || "",
     worker: qs.get("worker") || "",
+    window: qs.get("window") || "",
+    after: qs.get("after") || "",
+    before: qs.get("before") || "",
+    sort: qs.get("sort") || "created_desc",
     q: qs.get("q") || "",
     page: Math.max(1, Number(qs.get("page") || 1) || 1),
   };
@@ -92,6 +96,10 @@ const jobFilterStatus = ref(init.status);
 const jobFilterKind = ref(init.kind);
 const jobFilterTier = ref(init.tier);
 const jobFilterWorker = ref(init.worker);
+const jobFilterWindow = ref(init.window);
+const jobFilterAfter = ref(init.after);
+const jobFilterBefore = ref(init.before);
+const jobSort = ref(init.sort);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
 
 const workerFilterOptions = computed(() => {
@@ -127,6 +135,12 @@ function syncUrlState() {
     if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
     if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
     if (jobFilterWorker.value) qs.set("worker", jobFilterWorker.value);
+    if (jobFilterWindow.value) qs.set("window", jobFilterWindow.value);
+    if (jobFilterWindow.value === "custom") {
+      if (jobFilterAfter.value) qs.set("after", jobFilterAfter.value);
+      if (jobFilterBefore.value) qs.set("before", jobFilterBefore.value);
+    }
+    if (jobSort.value && jobSort.value !== "created_desc") qs.set("sort", jobSort.value);
     if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
     if (jobPage.value > 1) qs.set("page", String(jobPage.value));
   }
@@ -499,6 +513,13 @@ const parsedLogLines = computed<ParsedLogLine[]>(() => {
   return out;
 });
 
+function localDateTimeToUtcIso(val: string): string | null {
+  if (!val || !val.trim()) return null;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
 function buildJobsUrl(): string {
   const qs = new URLSearchParams();
   qs.set("page", String(jobPage.value));
@@ -507,6 +528,17 @@ function buildJobsUrl(): string {
   if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
   if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
   if (jobFilterWorker.value) qs.set("worker_id", jobFilterWorker.value);
+  if (jobFilterWindow.value === "custom") {
+    const afterIso = localDateTimeToUtcIso(jobFilterAfter.value);
+    const beforeIso = localDateTimeToUtcIso(jobFilterBefore.value);
+    if (afterIso) qs.set("created_after", afterIso);
+    if (beforeIso) qs.set("created_before", beforeIso);
+  } else if (jobFilterWindow.value) {
+    qs.set("since_hours", jobFilterWindow.value);
+  }
+  if (jobSort.value && jobSort.value !== "created_desc") {
+    qs.set("sort", jobSort.value);
+  }
   if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
   const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
   return `${prefix}?${qs.toString()}`;
@@ -790,11 +822,24 @@ watch(tab, () => {
   syncUrlState();
 });
 
-watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobFilterWorker, jobPageSize], () => {
-  jobPage.value = 1;
-  syncUrlState();
-  refreshJobsOnly();
-});
+watch(
+  [
+    jobFilterStatus,
+    jobFilterKind,
+    jobFilterTier,
+    jobFilterWorker,
+    jobFilterWindow,
+    jobFilterAfter,
+    jobFilterBefore,
+    jobSort,
+    jobPageSize,
+  ],
+  () => {
+    jobPage.value = 1;
+    syncUrlState();
+    refreshJobsOnly();
+  },
+);
 
 onMounted(() => {
   refreshAll();
@@ -1314,6 +1359,21 @@ onUnmounted(() => {
               <option value="">全部 Worker</option>
               <option v-for="wid in workerFilterOptions" :key="wid" :value="wid">{{ wid }}</option>
             </select>
+            <select v-model="jobFilterWindow" class="input" title="按创建时间筛选">
+              <option value="">全部时间</option>
+              <option value="1">近 1 小时</option>
+              <option value="6">近 6 小时</option>
+              <option value="24">近 24 小时</option>
+              <option value="72">近 3 天</option>
+              <option value="168">近 7 天</option>
+              <option value="custom">自定义时段</option>
+            </select>
+            <select v-model="jobSort" class="input" title="排序方式">
+              <option value="created_desc">按时间（最新）</option>
+              <option value="points_desc">按积分（高→低）</option>
+              <option value="points_asc">按积分（低→高）</option>
+              <option value="created_asc">按时间（最早）</option>
+            </select>
             <button class="btn secondary" @click="jobPage = 1; refreshJobsOnly()">
               <Search :size="14" />查询
             </button>
@@ -1321,6 +1381,23 @@ onUnmounted(() => {
               <RefreshCw :size="14" :class="{ spin: refreshing }" />立即刷新
             </button>
           </div>
+        </div>
+        <div
+          v-if="jobFilterWindow === 'custom'"
+          class="form-row"
+          style="margin: 0 0 12px 0; justify-content: flex-end; align-items: center"
+        >
+          <span class="sub" style="margin: 0">创建时间范围：</span>
+          <input v-model="jobFilterAfter" type="datetime-local" class="input mono" title="起始时间" />
+          <span class="sub" style="margin: 0">至</span>
+          <input v-model="jobFilterBefore" type="datetime-local" class="input mono" title="结束时间" />
+          <button
+            v-if="jobFilterAfter || jobFilterBefore"
+            class="btn secondary sm"
+            @click="jobFilterAfter = ''; jobFilterBefore = ''"
+          >
+            清空时段
+          </button>
         </div>
         <div class="table-wrap">
           <table class="jobs-table">

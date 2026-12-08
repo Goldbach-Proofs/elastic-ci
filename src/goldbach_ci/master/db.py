@@ -1340,6 +1340,10 @@ class MasterStore:
         submitter: str | None = None,
         task_id: str | None = None,
         q: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+        sort: str = "created_desc",
+        points_lookup: dict[str, int] | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> JobListResponse:
@@ -1367,15 +1371,43 @@ class MasterStore:
             like = f"%{q.strip()}%"
             clauses.append("(job_id LIKE ? OR task_id LIKE ? OR module LIKE ? OR submitter LIKE ? OR worker_id LIKE ?)")
             params.extend([like, like, like, like, like])
+        if created_after:
+            clauses.append("created_at >= ?")
+            params.append(created_after)
+        if created_before:
+            clauses.append("created_at <= ?")
+            params.append(created_before)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         eff_limit = max(1, min(limit, 200))
         eff_offset = max(0, offset)
         with self._lock:
             total = int(self._conn.execute(f"SELECT COUNT(*) FROM jobs {where}", params).fetchone()[0])
-            rows = self._conn.execute(
-                f"SELECT * FROM jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                [*params, eff_limit, eff_offset],
-            ).fetchall()
+            if sort in ("points_desc", "points_asc") and points_lookup is not None:
+                # Cap in-memory sort scan to newest 5000 matching jobs for bounded latency;
+                # rows arrive in created_at DESC so Python's stable sort breaks point ties by newest first.
+                raw_rows = self._conn.execute(
+                    f"SELECT * FROM jobs {where} ORDER BY created_at DESC LIMIT 5000",
+                    params,
+                ).fetchall()
+                if sort == "points_desc":
+                    raw_rows.sort(
+                        key=lambda r: (
+                            (0, -points_lookup[r["task_id"]]) if r["task_id"] in points_lookup else (1, 0)
+                        )
+                    )
+                else:
+                    raw_rows.sort(
+                        key=lambda r: (
+                            (0, points_lookup[r["task_id"]]) if r["task_id"] in points_lookup else (1, 0)
+                        )
+                    )
+                rows = raw_rows[eff_offset : eff_offset + eff_limit]
+            else:
+                order_sql = "created_at ASC" if sort == "created_asc" else "created_at DESC"
+                rows = self._conn.execute(
+                    f"SELECT * FROM jobs {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    [*params, eff_limit, eff_offset],
+                ).fetchall()
         total_pages = max(1, (total + eff_limit - 1) // eff_limit)
         page = (eff_offset // eff_limit) + 1
         return JobListResponse(
