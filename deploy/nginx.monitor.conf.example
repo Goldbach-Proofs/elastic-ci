@@ -1,0 +1,105 @@
+# Goldbach CI v4 public monitoring dashboard (https://monitor.goldbach.tech/)
+# Exposes CI v4 public status + Bearer-gated /admin panel while blocking internal machine APIs
+# and preserving the Web admin console (/console/, /api/hourly-pass*) on 127.0.0.1:18950.
+limit_req_zone $binary_remote_addr zone=goldbach_monitor:1m rate=8r/s;
+
+server {
+    listen 80;
+    server_name monitor.goldbach.tech;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/goldbach-monitor-acme; }
+    location / { return 301 https://monitor.goldbach.tech$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    server_name monitor.goldbach.tech;
+    ssl_certificate /etc/letsencrypt/live/monitor.goldbach.tech/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/monitor.goldbach.tech/privkey.pem;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy no-referrer always;
+
+    # Preserved Goldbach Web Admin Console (18950)
+    location = /console {
+        return 301 /console/;
+    }
+
+    location ^~ /console/ {
+        limit_except GET POST HEAD { deny all; }
+        limit_req zone=goldbach_monitor burst=30 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:18950;
+        proxy_read_timeout 65s;
+    }
+
+    location = /api/hourly-pass {
+        limit_except GET { deny all; }
+        limit_req zone=goldbach_monitor burst=20 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:18950;
+        proxy_read_timeout 30s;
+    }
+
+    location = /api/hourly-pass.csv {
+        limit_except GET { deny all; }
+        limit_req zone=goldbach_monitor burst=10 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:18950;
+        proxy_read_timeout 30s;
+    }
+
+    # Block internal machine-to-machine CI v4 endpoints on public monitor domain
+    location ^~ /ci/ {
+        return 404;
+    }
+    location ^~ /api/worker/ {
+        return 404;
+    }
+    location ^~ /api/storage/ {
+        return 404;
+    }
+    location = /metrics {
+        return 404;
+    }
+
+    # CI v4 Admin API (Bearer CI_ADMIN_TOKEN enforced by FastAPI)
+    location ^~ /api/admin/v1/ {
+        limit_except GET POST HEAD { deny all; }
+        limit_req zone=goldbach_monitor burst=30 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8780;
+        proxy_read_timeout 60s;
+    }
+
+    # CI v4 Public Status API & Vue Control Panel SPA
+    location / {
+        limit_except GET HEAD { deny all; }
+        limit_req zone=goldbach_monitor burst=40 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8780;
+        proxy_read_timeout 60s;
+    }
+}

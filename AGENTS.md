@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`4.0.0-beta.1`) — Agent 与开发者交接指南 (`AGENTS.md`)
+# Goldbach Elastic CI v4 (`4.0.4`) — Agent 与开发者交接指南 (`AGENTS.md`)
 
 本文件面向在 `Goldbach-Proofs/elastic-ci`（`main` 分支，CI v4）进行开发、运维、升级或跨仓联调的 AI Agent 与人类开发者。
 
@@ -28,10 +28,10 @@
 
 ```text
 elastic-ci/
-├── pyproject.toml                  # Python 3.14+ 项目元数据（PEP 440 版本号如 4.0.0b1）
+├── pyproject.toml                  # Python 3.14+ 项目元数据（当前版本 4.0.4）
 ├── uv.lock                         # 锁定的可复现依赖树
 ├── src/goldbach_ci/
-│   ├── __init__.py                 # __version__ = "4.0.0-beta.1"
+│   ├── __init__.py                 # __version__ = "4.0.4"
 │   ├── cli.py                      # 统一 CLI：`goldbach-ci master|worker ...`（含 import-legacy-cache）
 │   ├── shared/
 │   │   ├── protocol.py             # 全系统 Pydantic v2 契约（含 PublicStatusResponse 24h 聚合分析）
@@ -52,15 +52,15 @@ elastic-ci/
 │       ├── agent.py                # 心跳、长轮询领单、四段超时+总上限、阶段上报、.olean/.leck.tar.gz 并排同步
 │       ├── compiler.py             # 纯 `lean` 动态 DAG 编译器 + 自适应 OOM 阶梯降级与断点续编
 │       ├── leck_runner.py          # `leck match` 执行器、跨机可移植 baseline.identity、.leck.tar.gz 打包/校验安装
-│       ├── sandbox.py              # Linux `systemd-run` cgroup v2 硬墙（支持动态 memory_mb_override）
+│       ├── sandbox.py              # Linux `systemd-run` cgroup v2 硬墙（128M 栈、TasksMax=4096、LimitCORE=0、支持 sandbox_slice / sandbox_swap_mb）
 │       ├── cache.py                # 共享本地缓存：olean/{key}.olean 与 {key}.leck.tar.gz 同名并排（隔离于 leck/）
 │       ├── sysinfo.py              # 宿主机 CPU/RAM/Disk 遥测
 │       └── preflight.py            # Worker 启动预检
 ├── ui/                             # Vue 3 + TypeScript + Vite 集群状态与管理面板（零外部图表库）
-├── deploy/                         # master.prod.toml / worker.toml / nginx / systemd 模板
+├── deploy/                         # master.prod.toml / worker.toml / nginx / systemd / slice / zram / sysctl 模板
 ├── scripts/                        # bootstrap.sh / update.sh（支持 --ref <tag> / --role，必须 LF 换行）
 ├── docs/                           # deployment.md / web-api-spec.md / architecture.md
-└── tests/                          # 23 个单元与端到端异步测试
+└── tests/                          # 30 个单元与端到端异步测试
 ```
 
 ---
@@ -69,14 +69,15 @@ elastic-ci/
 
 | 组件 / 路径 | 现网真实配置 | 说明 |
 | --- | --- | --- |
-| **主 CI 宿主机** | `goldbach-main-ci`（XUPT 校园网，48C / 251 GiB RAM / 984G 单盘） | 通过 `ssh -J goldbach-web -p 2222 -i ~/.ssh/goldbach_ci_ed25519 root@127.0.0.1` 登录 |
-| **代码与配置目录** | `/opt/goldbach-ci-v4`、`/etc/goldbach-ci-v4`、`/var/lib/goldbach-ci-v4` | 与老版 `/opt/goldbach-ci`、`/etc/goldbach-ci` 完全物理隔离，零目录冲突 |
-| **已运行 systemd 服务** | `goldbach-ci-master`、`goldbach-ci-worker@std-1`、`goldbach-ci-worker@grh-1`、`goldbach-ci-v4-tunnel` | 全部 `active (enabled)`；旧版 `goldbach-xupt-tunnel` 未受影响 |
-| **Web ↔ Master 通道** | `goldbach-ci-v4-tunnel.service` (`-R 127.0.0.1:8780:127.0.0.1:8780 xupt-ci-tunnel@47.108.30.3`) | 主站 `goldbach-web` 本机直接访问 `http://127.0.0.1:8780/ci/v4/*`；本机看面板：`ssh -N -L 18780:127.0.0.1:8780 goldbach-web` |
+| **主 CI 宿主机** | `goldbach-main-ci`（XUPT 校园网，48C Xeon Gold 6330 / 251 GiB RAM / 984G 单盘） | 优先 `ssh -J goldbach-web ...`（`127.0.0.1:2222`）登录；已禁用 Ubuntu `apport`（`kernel.core_pattern=core`） |
+| **代码与配置目录** | `/opt/goldbach-ci-v4`、`/etc/goldbach-ci-v4`、`/var/lib/goldbach-ci-v4` | 老 CI v3 服务/定时器/5 个 Jenkins 容器已全部停用并取消自启（运行中 Docker 容器数为 0） |
+| **在跑 Worker 与护栏** | **`5 standard`（`std-1..5`）+ `5 grh`（`grh-1..5`）** 共 10 个 Worker；全部归属 `goldbach-ci-workers.slice`（`MemoryHigh=205G` / `MemoryMax=230G` / `MemorySwapMax=64G`）+ **128G `zstd` ZRAM**（`goldbach-zram-swap.service`，prio `100`） | `worker.toml` 配置 `sandbox_slice = "goldbach-ci-workers.slice"`、`sandbox_swap_mb = 4096`；详见 [docs/deployment.md](docs/deployment.md) §6.4 |
+| **Web ↔ Master 与公网面板** | `goldbach-ci-v4-tunnel.service` (`-R 127.0.0.1:8780:127.0.0.1:8780 xupt-ci-tunnel@47.108.30.3`) | 主站 `goldbach-web` 本机直连 `http://127.0.0.1:8780/ci/v4/*`；公网监控面板已切至 **`https://monitor.goldbach.tech/`**（`/admin` Bearer 鉴权，`/console/` 保留 `18950`，`/ci/`、`/api/worker/`、`/api/storage/`、`/metrics` 均 `404`） |
+| **超时与沙箱上限** | `standard` (`6C/32G`) 与 `grh` (`16C/48G`) 均校准为 `5m / 90m / 90m / 90m`（`job_timeout = 270m`） | 沙箱内置 `LimitSTACK=128 MiB` + `--tstack=131072` + `RUST_MIN_STACK=128 MiB` + `TasksMax=4096` + `LimitCORE=0` |
 | **GitHub 归档认证** | GitHub App `#5932842` / Installation `#186036038` / `/etc/goldbach-ci/github-app.pem` | 目标仓 `CGandGameEngineLearner/goldbach-proofs` (`main`)，`contents:write` + `pull_requests:write` 已验通 |
 | **OSS 缓存布局** | Bucket `ai4s-artifacts-hz-69e8sdcn`（公网 `https://oss-cn-hangzhou.aliyuncs.com`） | 新产物：`maintenance/goldbach-main/ci-v4/artifacts/<ModPath>/{key}.{olean,leck.tar.gz}`；老缓存零拷贝透传：`maintenance/goldbach-main/cache-pool/v1/main/...` |
-| **工具链与基座** | `lean`: `/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean`<br>`leck`/`leck-worker`: `/opt/goldbach-ci-v4/bin/`<br>`base_dir`: `/var/lib/goldbach-ci-v4/base`（806 GRH + 9,135 Mathlib 硬链接） | 本机缓存已硬链接导入 4,695 个老 `.olean`（60.85 GiB，0 额外占盘）；`master.sqlite` 已入库 4,616 条老 OSS 索引（60.75 GiB） |
-| **校园网代理规则** | `master.env` 配 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` 供 GitHub 使用；`NO_PROXY` 排除本机与 OSS | 跑 `uv sync` 时走直连清华源（`update.sh` 已自动处理 `unset HTTP_PROXY`） |
+| **工具链与基座** | `lean`: `/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean`<br>`leck`/`leck-worker`: `/opt/goldbach-ci-v4/bin/`<br>`base_dir`: `/var/lib/goldbach-ci-v4/base`（806 GRH + 9,135 Mathlib 硬链接） | 物理清理 `/opt/goldbach-ci` 前，务必先迁移 `lean-4.36.0` 与 `github-app.pem` |
+| **校园网代理规则** | `goldbach-ci-relay-tunnel.service` 提供 `127.0.0.1:3128`；`master.env` 配 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:3128` 供 GitHub 使用，`NO_PROXY` 排除本机与 OSS | 跑 `uv sync` 时走直连清华源（`update.sh` 已自动处理 `unset HTTP_PROXY`） |
 
 ---
 

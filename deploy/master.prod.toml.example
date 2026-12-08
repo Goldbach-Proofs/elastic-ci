@@ -19,24 +19,23 @@ grh_tier = "grh"
 [tiers.standard]
 cpus = 6
 memory_mb = 32768
-# 四段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（60m 源码编译 / 40m 内核复核 / 32G RAM）
-# 上线预热期将 dep_compile_timeout_s 放宽至 3600s (60m)，缓存热起来后可按需收回到 1800s (30m)
+# 四段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（5m 拉取 / 90m 冷依赖 / 90m 源码编译 / 90m 内核复核 / 270m 总硬限）
 cache_fetch_timeout_s = 300
-dep_compile_timeout_s = 3600
-compile_timeout_s = 3600
-replay_timeout_s = 2400
-job_timeout_s = 10800
+dep_compile_timeout_s = 5400
+compile_timeout_s = 5400
+replay_timeout_s = 5400
+job_timeout_s = 16200
 fsize_mb = 1024
 
 [tiers.grh]
 cpus = 16
 memory_mb = 49152
-# GRH 档位对齐现网 16C/48G 与 60m 编译 / 75m 内核复核；预热期 dep_compile 同为 3600s
+# GRH 档位对齐现网 16C/48G 与 90m/90m/90m/270m 超时预算
 cache_fetch_timeout_s = 300
-dep_compile_timeout_s = 3600
-compile_timeout_s = 3600
-replay_timeout_s = 4500
-job_timeout_s = 12600
+dep_compile_timeout_s = 5400
+compile_timeout_s = 5400
+replay_timeout_s = 5400
+job_timeout_s = 16200
 fsize_mb = 1024
 
 [storage]
