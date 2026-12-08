@@ -299,6 +299,7 @@ class LeckRunner:
         env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
         env["LECK_WORKER"] = self.leck_worker_bin
         env["LEAN_NUM_THREADS"] = "1"
+        env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
         env["TMPDIR"] = str(work_dir)
 
         # Build controller-owned prepared manifest so Leck never invokes `lake`
@@ -486,6 +487,7 @@ class LeckRunner:
         cmd = [
             self.lean_bin,
             "--threads=2",
+            "--tstack=131072",
             "-DautoImplicit=false",
             "-DrelaxedAutoImplicit=false",
             str(check_file),
