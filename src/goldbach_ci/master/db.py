@@ -981,7 +981,13 @@ class MasterStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT w.*, j.started_at AS active_job_started_at, j.compiled_at AS active_job_compiled_at
+                SELECT w.*,
+                       j.task_id AS active_job_task_id,
+                       j.submitter AS active_job_submitter,
+                       j.file_count AS active_job_file_count,
+                       j.phase_detail AS active_job_phase_detail,
+                       j.started_at AS active_job_started_at,
+                       j.compiled_at AS active_job_compiled_at
                 FROM workers w
                 LEFT JOIN jobs j ON j.job_id = w.active_job_id
                 ORDER BY w.tier, w.worker_id
@@ -1039,10 +1045,13 @@ class MasterStore:
                     worker_swap_limit_mb=int(r["worker_swap_limit_mb"] or 0),
                     active_sandboxes=int(r["active_sandboxes"] or 0),
                     active_job_id=r["active_job_id"],
+                    active_job_task_id=r["active_job_task_id"],
+                    active_job_submitter=r["active_job_submitter"],
+                    active_job_file_count=int(r["active_job_file_count"] or 0),
                     active_job_started_at=parse_dt(r["active_job_started_at"]),
                     active_job_compiled_at=parse_dt(r["active_job_compiled_at"]),
                     active_stage=r["active_stage"],
-                    active_progress=r["active_progress"],
+                    active_progress=str(r["active_job_phase_detail"] or r["active_progress"] or ""),
                     jobs_completed=int(r["jobs_completed"]),
                     jobs_failed=int(r["jobs_failed"]),
                     last_heartbeat_at=datetime.fromtimestamp(float(r["last_heartbeat_at"]), tz=UTC),

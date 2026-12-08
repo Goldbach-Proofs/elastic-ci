@@ -592,7 +592,18 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert "diagnostic" not in j_items[0]
         assert "frozen_statement" not in j_items[0]
 
-        # Admin-only detail & log endpoints remain protected without token
+        # Public job detail & live progress log work without admin token (with URL query redaction)
+        pub_detail = await client.get("/api/public/v1/jobs/job-b1")
+        assert pub_detail.status_code == 200
+        assert pub_detail.json()["submitter"] == "bob"
+        assert pub_detail.json()["task_id"] == "L-race-task"
+
+        pub_log = await client.get("/api/public/v1/jobs/job-b1/log")
+        assert pub_log.status_code == 200
+        assert pub_log.json()["job_id"] == "job-b1"
+
+        # Admin-only endpoints remain protected without token
         assert (await client.get("/api/admin/v1/jobs/job-b1")).status_code == 401
         assert (await client.get("/api/admin/v1/jobs/job-b1/log")).status_code == 401
+        assert (await client.post("/api/admin/v1/jobs/job-b1/cancel", json={"reason": "x"})).status_code == 401
     store.close()

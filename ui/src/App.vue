@@ -657,9 +657,12 @@ async function deleteWorker(w: WorkerView) {
 }
 
 async function openJob(jobId: string) {
-  if (!authed.value) return;
   try {
-    selectedJob.value = await apiFetch<JobDetail>(`/api/admin/v1/jobs/${encodeURIComponent(jobId)}`, adminToken.value);
+    const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
+    selectedJob.value = await apiFetch<JobDetail>(
+      `${prefix}/${encodeURIComponent(jobId)}`,
+      authed.value ? adminToken.value : undefined,
+    );
     logContent.value = "";
     logOffset.value = 0;
     logFinished.value = false;
@@ -672,14 +675,18 @@ async function openJob(jobId: string) {
 }
 
 async function fetchLogChunk() {
-  if (!selectedJob.value || !authed.value) return;
+  if (!selectedJob.value) return;
+  const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
   const resp = await apiFetch<{
     offset: number;
     next_offset: number;
     total_bytes: number;
     content: string;
     finished: boolean;
-  }>(`/api/admin/v1/jobs/${encodeURIComponent(selectedJob.value.job_id)}/log?offset=${logOffset.value}`, adminToken.value);
+  }>(
+    `${prefix}/${encodeURIComponent(selectedJob.value.job_id)}/log?offset=${logOffset.value}`,
+    authed.value ? adminToken.value : undefined,
+  );
   if (resp.content) {
     logContent.value += resp.content;
     if (logAutoScroll.value) {
@@ -693,8 +700,8 @@ async function fetchLogChunk() {
   logFinished.value = resp.finished;
   if (resp.finished && selectedJob.value && ["queued", "running"].includes(selectedJob.value.status)) {
     selectedJob.value = await apiFetch<JobDetail>(
-      `/api/admin/v1/jobs/${encodeURIComponent(selectedJob.value.job_id)}`,
-      adminToken.value,
+      `${prefix}/${encodeURIComponent(selectedJob.value.job_id)}`,
+      authed.value ? adminToken.value : undefined,
     );
   }
 }
@@ -1137,6 +1144,12 @@ onUnmounted(() => {
                         已跑 {{ fmtElapsed(w.active_job_started_at) }}
                       </span>
                     </div>
+                    <div v-if="w.active_job_submitter || w.active_job_task_id" class="sub" style="margin-top: 2px; color: var(--text)">
+                      <span v-if="w.active_job_submitter">@{{ w.active_job_submitter }}</span>
+                      <span v-if="w.active_job_submitter && w.active_job_task_id"> · </span>
+                      <span v-if="w.active_job_task_id" :title="w.active_job_task_id">{{ w.active_job_task_id }}</span>
+                      <span v-if="w.active_job_file_count > 0" style="color: var(--muted)"> ({{ w.active_job_file_count }}f)</span>
+                    </div>
                     <div class="sub">
                       {{ w.active_stage }} {{ w.active_progress }}
                       <span
@@ -1246,7 +1259,7 @@ onUnmounted(() => {
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
             <h3 style="margin: 0"><ListChecks :size="15" />作业队列与历史 ({{ jobsTotal }})</h3>
             <span v-if="!authed" class="sub" style="margin: 0">
-              公开只读视图（脱敏隐藏编译日志与报错源码；管理员登录后可查看完整日志并取消任务）
+              公开只读视图 · 点击任意作业可查看提交人、题目与实时编译进度日志（取消任务等写操作需管理员登录）
             </span>
           </div>
           <div class="form-row" style="margin: 0">
@@ -1317,8 +1330,8 @@ onUnmounted(() => {
               <tr
                 v-for="j in jobs"
                 :key="j.job_id"
-                :class="{ clickable: authed }"
-                @click="authed && openJob(j.job_id)"
+                class="clickable"
+                @click="openJob(j.job_id)"
               >
                 <td class="mono">
                   <div style="display: flex; align-items: center; gap: 4px">
@@ -1495,7 +1508,7 @@ onUnmounted(() => {
           </div>
           <div style="display: flex; gap: 8px; align-items: center">
             <button
-              v-if="['queued', 'running'].includes(selectedJob.status)"
+              v-if="authed && ['queued', 'running'].includes(selectedJob.status)"
               class="btn danger sm"
               @click="cancelJob(selectedJob.job_id)"
             >
@@ -1591,12 +1604,12 @@ onUnmounted(() => {
 
     <!-- Admin Login Modal -->
     <div v-if="showLoginModal" class="modal-backdrop" @click.self="closeLoginModal">
-      <div class="modal" style="max-width: 460px">
-        <div class="modal-head">
-          <h3 style="margin: 0; display: inline-flex; align-items: center; gap: 6px">
+      <div class="modal-dialog" style="max-width: 460px; max-height: auto" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 style="margin: 0; display: inline-flex; align-items: center; gap: 6px; color: var(--text)">
             <Lock :size="15" />管理员登录
           </h3>
-          <button class="icon-btn" @click="closeLoginModal"><X :size="16" /></button>
+          <button class="btn secondary sm" @click="closeLoginModal"><X :size="14" /></button>
         </div>
         <div class="modal-body">
           <p class="sub" style="margin-top: 0; margin-bottom: 12px">
