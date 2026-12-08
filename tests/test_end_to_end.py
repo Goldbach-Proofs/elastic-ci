@@ -547,7 +547,8 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert lease_a2["job_id"] == "job-a2"
         assert (await submit_job(client, "job-c1", "charlie")).status_code == 202
 
-        # 4. Bob's job-b1 finishes ACCEPTED -> Alice's running job-a2 AND Charlie's queued job-c1 are auto-cancelled!
+        # 4. Bob's job-b1 finishes ACCEPTED -> Alice's running job-a2 AND Charlie's queued job-c1
+        # MUST NOT be cancelled (1-hour shared reward pool window lets competing submitters finish!).
         acc_res = await client.post(
             "/api/worker/v1/jobs/job-b1/result",
             headers={"Authorization": f"Bearer {w2_tok}"},
@@ -560,12 +561,10 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert acc_res.status_code == 200
         assert acc_res.json()["recorded"] is True
         assert store.get_job_row("job-b1")["status"] == "accepted"
-        assert store.get_job_row("job-a2")["status"] == "cancelled"
-        assert "task_already_resolved:job-b1" in store.get_job_row("job-a2")["diagnostic"]
-        assert store.get_job_row("job-c1")["status"] == "cancelled"
-        assert "task_already_resolved:job-b1" in store.get_job_row("job-c1")["diagnostic"]
+        assert store.get_job_row("job-a2")["status"] == "running"
+        assert store.get_job_row("job-c1")["status"] == "queued"
 
-        # Worker 1 heartbeat receives cancel_jobs=['job-a2'] to kill its running container.
+        # Worker 1 heartbeat receives NO cancel_jobs for Alice's job-a2.
         hb1_after = await client.post(
             "/api/worker/v1/heartbeat",
             headers={"Authorization": f"Bearer {w1_tok}"},
@@ -575,7 +574,7 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
             },
         )
         assert hb1_after.status_code == 200
-        assert "job-a2" in hb1_after.json()["cancel_jobs"]
+        assert hb1_after.json()["cancel_jobs"] == []
 
         # 5. Public read-only dashboard APIs work without admin token and strip sensitive fields
         pub_w = await client.get("/api/public/v1/workers")
@@ -608,6 +607,16 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert (await client.post("/api/admin/v1/jobs/job-b1/cancel", json={"reason": "x"})).status_code == 401
 
         # 6. Master startup / stall lease grace protects active running jobs from false reaping
+        # First lease picks up Charlie's still-queued job-c1 (which was NOT cancelled on Bob's accept!)
+        lease_c1 = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w2_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_c1["job_id"] == "job-c1"
+
         assert (await submit_job(client, "job-grace-1", "dave")).status_code == 202
         lease_d = (
             await client.post(

@@ -766,18 +766,9 @@ def create_app(
             trust=claims.trust,
         )
         runtime.enqueue_job_event(row, "completed")
-        if (
-            req.verdict == Verdict.ACCEPTED
-            and row["kind"] in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value)
-            and row["task_id"]
-        ):
-            competing_rows = master_store.cancel_competing_jobs_for_task(
-                winner_job_id=job_id,
-                task_id=row["task_id"],
-                reason=f"task_already_resolved:{job_id}",
-            )
-            for crow in competing_rows:
-                runtime.enqueue_job_event(crow, "cancelled")
+        # NOTE: Do NOT cancel competing submitters' queued/running jobs on ACCEPTED!
+        # Goldbach Desk runs a 1-hour shared reward pool window after the first ACCEPTED proof;
+        # other submitters who are already queued/compiling/replaying must finish and receive shared points.
         return JobResultResponse(recorded=True, upload_grants=grants)
 
     @app.post("/api/worker/v1/jobs/{job_id}/cache-uploaded", response_model=CacheUploadedResponse)
