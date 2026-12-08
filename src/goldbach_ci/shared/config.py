@@ -252,9 +252,9 @@ class WorkerConfig(BaseModel):
     # Optional per-host hard ceiling (takes min with Master tier limits)
     max_cpus: float | None = None
     max_memory_mb: int | None = None
-    max_parallel_modules: int = 4
+    max_parallel_modules: int = 8
     oom_backoff_ladder: list[tuple[int, int]] = Field(
-        default_factory=lambda: [(4, 4), (2, 4), (2, 2), (1, 2), (1, 1)]
+        default_factory=lambda: [(8, 4), (4, 4), (2, 4), (2, 2), (1, 2), (1, 1)]
     )
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20

@@ -68,6 +68,14 @@ def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
 
 
 def test_build_effective_ladder_clamps_and_deduplicates() -> None:
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0) == [
+        (8, 4),
+        (4, 4),
+        (2, 4),
+        (2, 2),
+        (1, 2),
+        (1, 1),
+    ]
     assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
         (4, 4),
         (2, 4),

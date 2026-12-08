@@ -16,6 +16,7 @@ from .sandbox import SandboxRunner, format_mem_peak
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
 # On OOM, already-compiled .oleans are preserved and remaining modules resume at the next rung.
 DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
+    (8, 4),
     (4, 4),
     (2, 4),
     (2, 2),
@@ -73,7 +74,7 @@ class DagCompileResult:
 class DagCompiler:
     """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
 
-    Uses AIMD-style adaptive concurrency over the ladder: 4j 4t <-> 2j 4t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
+    Uses AIMD-style adaptive concurrency over the ladder: 8j 4t <-> 4j 4t <-> 2j 4t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
     - On cgroup/kernel OOM: preserves every already-compiled module on disk, aborts sibling in-flight
       processes cleanly, and steps DOWN one rung. Only if 1j 1t still hits OOM does it report OOM.
     - On module success while below the top rung: lets already-in-flight siblings finish naturally
@@ -85,7 +86,7 @@ class DagCompiler:
         *,
         sandbox: SandboxRunner,
         lean_bin: str,
-        max_parallel: int = 4,
+        max_parallel: int = 8,
         oom_ladder: Sequence[tuple[int, int]] | None = None,
     ) -> None:
         self.sandbox = sandbox
