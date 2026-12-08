@@ -347,3 +347,75 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
         )
         assert r_ok.status_code == 202
         assert (await client.get("/ci/v4/jobs/st-fast-1", headers=web_hdr)).json()["tier"] == "statement"
+
+
+@pytest.mark.asyncio
+async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldbach(tmp_path, monkeypatch) -> None:
+    cfg = MasterConfig(
+        data_dir=str(tmp_path / "data"),
+        db_path=str(tmp_path / "master.sqlite"),
+        public_url="http://testserver",
+        web_callback_base_url="https://www.goldbach.tech/api/v1/ci-v4",
+    )
+    cfg.ensure_runtime_secrets()
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    rt = app.state.runtime
+
+    called_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, object]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str) -> _FakeResp:
+            called_urls.append(url)
+            if "/api/tasks?" in url:
+                if "offset=0" in url:
+                    return _FakeResp(
+                        200,
+                        {
+                            "available": 2,
+                            "tasks": [
+                                {"id": "L-goldbach-cut-live", "points": 4743},
+                                {"id": "L-goldbach-small", "points": 255},
+                            ],
+                        },
+                    )
+                return _FakeResp(200, {"available": 2, "tasks": []})
+            if url.endswith("/api/v1/tasks/L-erdos-42"):
+                return _FakeResp(200, {"id": "L-erdos-42", "points": 610})
+            if url.endswith("/api/v1/tasks/L-goldbach-cut-retired"):
+                return _FakeResp(200, {"id": "L-goldbach-cut-retired", "points": 284})
+            return _FakeResp(404, {})
+
+    import goldbach_ci.master.scheduler as sched_mod
+
+    monkeypatch.setattr(sched_mod.httpx, "AsyncClient", _FakeAsyncClient)
+
+    pts = await rt.resolve_task_points(
+        ["L-goldbach-cut-live", "L-goldbach-small", "L-goldbach-cut-retired", "L-erdos-42"]
+    )
+    assert pts == {
+        "L-goldbach-cut-live": 4743,
+        "L-goldbach-small": 255,
+        "L-goldbach-cut-retired": None,
+        "L-erdos-42": 610,
+    }
+    assert not any("/api/task?" in u for u in called_urls)
+    assert not any("L-goldbach-cut-retired" in u for u in called_urls)
