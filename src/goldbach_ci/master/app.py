@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -66,6 +67,12 @@ from .scheduler import PROM_JOBS_FINISHED, PROM_JOBS_SUBMITTED, MasterRuntime
 from .storage import LocalStorage, StorageBackend, build_storage
 
 LOG = logging.getLogger("goldbach_ci.master")
+
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
+
+
+def _redact_log_urls(text: str) -> str:
+    return _URL_QUERY_RE.sub(r"\1?<redacted>", text) if text else ""
 
 
 def _extract_bearer(authorization: str | None) -> str:
@@ -177,6 +184,39 @@ def create_app(
             q=q,
             limit=eff_limit,
             offset=eff_offset,
+        )
+
+    @app.get("/api/public/v1/jobs/{job_id}", response_model=JobDetailResponse)
+    async def public_get_job(job_id: str) -> JobDetailResponse:
+        detail = master_store.get_job_detail(job_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        return detail.model_copy(
+            update={
+                "diagnostic": _redact_log_urls(detail.diagnostic),
+                "archive_error": None,
+                "submission_dag": {},
+                "external_dag": {},
+            }
+        )
+
+    @app.get("/api/public/v1/jobs/{job_id}/log", response_model=JobLogReadResponse)
+    async def public_get_job_log(
+        job_id: str,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=131_072, ge=1, le=524_288),
+    ) -> JobLogReadResponse:
+        res = master_store.read_job_log(job_id, offset=offset, limit=limit)
+        if res is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        content, next_offset, total_bytes, finished = res
+        return JobLogReadResponse(
+            job_id=job_id,
+            offset=offset,
+            next_offset=next_offset,
+            total_bytes=total_bytes,
+            content=_redact_log_urls(content),
+            finished=finished,
         )
 
     @app.get("/metrics")
