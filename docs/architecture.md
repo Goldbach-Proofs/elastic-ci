@@ -1,6 +1,6 @@
 # Goldbach Elastic CI v4 (`4.0.0-beta.1`) — 系统架构设计
 
-本文档描述 `elastic-ci`（CI v4）的内部架构、通信协议、四段独立超时模型 + 总硬限、自适应 OOM 降级并发（`4j4t → 4j2t → 2j2t → 1j2t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、资源隔离与数据持久化设计。
+本文档描述 `elastic-ci`（CI v4）的内部架构、通信协议、四段独立超时模型 + 总硬限、自适应 OOM 降级并发（`4j4t → 2j4t → 2j2t → 1j2t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、资源隔离与数据持久化设计。
 
 ---
 

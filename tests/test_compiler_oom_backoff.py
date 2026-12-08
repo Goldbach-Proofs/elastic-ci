@@ -1,4 +1,4 @@
-"""Unit tests for DagCompiler adaptive OOM concurrency backoff (4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t)."""
+"""Unit tests for DagCompiler adaptive OOM concurrency backoff (4j4t -> 2j4t -> 2j2t -> 1j2t -> 1j1t)."""
 
 from __future__ import annotations
 
@@ -63,14 +63,14 @@ def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
 def test_build_effective_ladder_clamps_and_deduplicates() -> None:
     assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
         (4, 4),
-        (4, 2),
+        (2, 4),
         (2, 2),
         (1, 2),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=12.0) == [
         (4, 4),
-        (4, 2),
+        (2, 4),
         (2, 2),
         (1, 2),
         (1, 1),
@@ -85,7 +85,7 @@ def test_build_effective_ladder_clamps_and_deduplicates() -> None:
 
 @pytest.mark.asyncio
 async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path: Path) -> None:
-    # 4 independent helpers + 1 root module => exercises full 4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t ladder!
+    # 4 independent helpers + 1 root module => exercises full 4j4t -> 2j4t -> 2j2t -> 1j2t -> 1j1t ladder!
     dag = {
         "Conjectures.Test.M1": [],
         "Conjectures.Test.M2": [],
@@ -114,20 +114,20 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
             rec["olean"].write_bytes(b"olean-M1")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1024.0)
 
-        # M2 hits OOM on 4j 4t (threads=4), succeeds on 4j 2t (threads=2, mem=4096)
+        # M2 needs >4096 MiB -> OOMs on 4j 4t (mem=4096), succeeds on 2j 4t (mem=8192, threads=4)
         if name == "M2":
-            if threads >= 4:
+            if mem < 8192:
                 await asyncio.sleep(0.02)
                 rec["olean"].write_bytes(b"corrupt-partial")
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=4096.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M2")
-            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=3200.0)
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
 
-        # M3 needs >4096 MiB -> OOMs on 4j 2t (mem=4096), succeeds on 2j 2t (mem=8192)
+        # M3 OOMs at threads=4 on 2j 4t (mem=8192), succeeds on 2j 2t (threads=2, mem=8192)
         if name == "M3":
-            if mem < 8192:
+            if threads >= 4:
                 await asyncio.sleep(0.02)
-                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=4096.0, oom_killed=True)
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=8192.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M3")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
 
@@ -257,7 +257,7 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
         name = rec["src"]
         mem = rec["memory_mb_override"]
         if name == "Heavy":
-            # Needs > 24576 MiB, so it OOMs at 4j/4t (12G), 4j/2t (12G), 2j/2t (24G), succeeds at 1j/2t (48G)
+            # Needs > 24576 MiB, so it OOMs at 4j/4t (12G), 2j/4t (24G), 2j/2t (24G), succeeds at 1j/2t (48G)
             if mem < 40000:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=float(mem), oom_killed=True)
             rec["olean"].write_bytes(b"olean-heavy")

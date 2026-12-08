@@ -17,7 +17,7 @@ from .sandbox import SandboxRunner
 # On OOM, already-compiled .oleans are preserved and remaining modules resume at the next rung.
 DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
     (4, 4),
-    (4, 2),
+    (2, 4),
     (2, 2),
     (1, 2),
     (1, 1),
@@ -71,7 +71,7 @@ class DagCompileResult:
 class DagCompiler:
     """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
 
-    Uses AIMD-style adaptive concurrency over the ladder: 4j 4t <-> 4j 2t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
+    Uses AIMD-style adaptive concurrency over the ladder: 4j 4t <-> 2j 4t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
     - On cgroup/kernel OOM: preserves every already-compiled module on disk, aborts sibling in-flight
       processes cleanly, and steps DOWN one rung. Only if 1j 1t still hits OOM does it report OOM.
     - On module success while below the top rung: lets already-in-flight siblings finish naturally
@@ -178,8 +178,8 @@ class DagCompiler:
 
                 fwd_task = asyncio.create_task(_forward_cancel(cancel_event, step_cancel))
 
-            in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float]], str] = {}
-            oom_trigger: tuple[str, float, str] | None = None
+            in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float, int]], str] = {}
+            oom_trigger: tuple[str, float, str, int] | None = None
             requeue_mods: list[str] = []
             step_up_pending = False
 
@@ -191,7 +191,7 @@ class DagCompiler:
                 _step_cancel: asyncio.Event = step_cancel,
                 _per_proc_cpus: float = per_proc_cpus,
                 _per_proc_mem_mb: int = per_proc_mem_mb,
-            ) -> tuple[str, CompiledModule | None, str | None, str, float]:
+            ) -> tuple[str, CompiledModule | None, str | None, str, float, int]:
                 dyn_slots = max(1, min(eff_j, total - done_count))
                 dyn_mem_mb = max(512, limits.memory_mb // dyn_slots)
                 rel = relpath_from_module(mod).removeprefix("lean/")
@@ -231,7 +231,7 @@ class DagCompiler:
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     olean_file.unlink(missing_ok=True)
-                    return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb
+                    return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb, dyn_slots
                 if res.oom_killed and not (_step_cancel.is_set() and res.cancelled):
                     olean_file.unlink(missing_ok=True)
                     code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
@@ -239,18 +239,19 @@ class DagCompiler:
                         mod,
                         None,
                         code,
-                        f"OOM compiling {mod} at {eff_j}j {_eff_t}t (exit {res.returncode})",
+                        f"OOM compiling {mod} at {dyn_slots}j {_eff_t}t (exit {res.returncode})",
                         res.peak_mem_mb,
+                        dyn_slots,
                     )
                 if res.cancelled or (_step_cancel.is_set() and res.returncode != 0):
                     # Aborted cleanly because a sibling hit OOM and triggered concurrency step-down
                     olean_file.unlink(missing_ok=True)
-                    return mod, None, "step_aborted", "", res.peak_mem_mb
+                    return mod, None, "step_aborted", "", res.peak_mem_mb, dyn_slots
                 if res.timed_out:
                     olean_file.unlink(missing_ok=True)
                     code = "dep_compile_timeout" if is_dependency_phase else "compile_timeout"
                     log_fn(f"[FAIL] TIME {mod}  wall={res.wall_s:.2f}s  timeout ({code})")
-                    return mod, None, code, f"{code} on {mod} (budget={effective_budget:.0f}s)", res.peak_mem_mb
+                    return mod, None, code, f"{code} on {mod} (budget={effective_budget:.0f}s)", res.peak_mem_mb, dyn_slots
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
@@ -259,7 +260,7 @@ class DagCompiler:
                         f"[FAIL] ERR  {mod}  wall={res.wall_s:.2f}s  "
                         f"peak={res.peak_mem_mb / 1024:.2f}GiB  exit={res.returncode}\n{diag}"
                     )
-                    return mod, None, "compile_error", f"lean compile failed on {mod}: {diag}", res.peak_mem_mb
+                    return mod, None, "compile_error", f"lean compile failed on {mod}: {diag}", res.peak_mem_mb, dyn_slots
                 size = olean_file.stat().st_size
                 cm = CompiledModule(
                     module=mod,
@@ -268,7 +269,7 @@ class DagCompiler:
                     peak_mem_mb=res.peak_mem_mb,
                     olean_bytes=size,
                 )
-                return mod, cm, None, "", res.peak_mem_mb
+                return mod, cm, None, "", res.peak_mem_mb, dyn_slots
 
             try:
                 while (
@@ -295,7 +296,7 @@ class DagCompiler:
                     done_set, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED)
                     for task in done_set:
                         in_flight.pop(task, None)
-                        mod, cm, err_code, err_diag, task_peak = task.result()
+                        mod, cm, err_code, err_diag, task_peak, task_slots = task.result()
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
                         if err_code is None:
@@ -304,7 +305,7 @@ class DagCompiler:
                             compiled[mod] = cm
                             phase_tag = "DEP" if is_dependency_phase else f"{done_count}/{total}"
                             log_fn(
-                                f"[{phase_tag}] OK   {mod}  ({eff_j}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
+                                f"[{phase_tag}] OK   {mod}  ({task_slots}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
                                 f"peak={cm.peak_mem_mb / 1024:.2f}GiB  olean={cm.olean_bytes / (1024 * 1024):.2f}MiB"
                             )
                             if progress_fn is not None:
@@ -318,7 +319,7 @@ class DagCompiler:
                         elif err_code in ("oom_killed", "dep_compile_oom"):
                             requeue_mods.append(mod)
                             if oom_trigger is None:
-                                oom_trigger = (mod, task_peak, err_diag)
+                                oom_trigger = (mod, task_peak, err_diag, task_slots)
                             step_cancel.set()
                         elif err_code == "step_aborted":
                             requeue_mods.append(mod)
@@ -333,7 +334,7 @@ class DagCompiler:
                     for res_item in drained:
                         if isinstance(res_item, BaseException):
                             continue
-                        mod, cm, err_code, err_diag, task_peak = res_item
+                        mod, cm, err_code, err_diag, task_peak, task_slots = res_item
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
                         if err_code is None and cm is not None and mod not in compiled:
@@ -341,7 +342,7 @@ class DagCompiler:
                             compiled[mod] = cm
                             phase_tag = "DEP" if is_dependency_phase else f"{done_count}/{total}"
                             log_fn(
-                                f"[{phase_tag}] OK   {mod}  ({eff_j}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
+                                f"[{phase_tag}] OK   {mod}  ({task_slots}j/{eff_t}t)  wall={cm.wall_s:.2f}s  "
                                 f"peak={cm.peak_mem_mb / 1024:.2f}GiB  olean={cm.olean_bytes / (1024 * 1024):.2f}MiB"
                             )
                             if progress_fn is not None:
@@ -368,7 +369,7 @@ class DagCompiler:
             if oom_trigger is not None:
                 # Re-queue all OOM'd and aborted modules deterministically
                 ready = sorted(set(ready) | {m for m in requeue_mods if m not in compiled})
-                oom_mod, oom_peak, oom_diag = oom_trigger
+                oom_mod, oom_peak, oom_diag, oom_actual_j = oom_trigger
                 new_remaining = total - done_count
                 if new_remaining <= 0:
                     break
@@ -378,18 +379,19 @@ class DagCompiler:
                 for cand in range(rung_idx + 1, len(ladder)):
                     cj = max(1, min(ladder[cand][0], new_remaining))
                     ct = max(1, ladder[cand][1])
-                    if (cj, ct) != (eff_j, eff_t):
+                    if (cj, ct) != (oom_actual_j, eff_t):
                         next_idx = cand
                         break
 
                 if next_idx is None:
                     code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
+                    final_profile = (oom_actual_j, eff_t)
                     log_fn(
-                        f"[FAIL] OOM  {oom_mod}  ({eff_j}j/{eff_t}t, final rung exhausted)  "
+                        f"[FAIL] OOM  {oom_mod}  ({oom_actual_j}j/{eff_t}t, final rung exhausted)  "
                         f"peak={oom_peak / 1024:.2f}GiB"
                     )
                     error_code = code
-                    diagnostic = f"{oom_diag} (exhausted OOM backoff down to {eff_j}j {eff_t}t)"
+                    diagnostic = f"{oom_diag} (exhausted OOM backoff down to {oom_actual_j}j {eff_t}t)"
                     break
 
                 rung_idx = next_idx
@@ -398,7 +400,7 @@ class DagCompiler:
                 next_eff_t = max(1, ladder[rung_idx][1])
                 next_mem = max(512, limits.memory_mb // next_eff_j)
                 log_fn(
-                    f"[OOM-BACKOFF] {oom_mod} hit OOM at {eff_j}j {eff_t}t (peak={oom_peak / 1024:.2f}GiB); "
+                    f"[OOM-BACKOFF] {oom_mod} hit OOM at {oom_actual_j}j {eff_t}t (peak={oom_peak / 1024:.2f}GiB); "
                     f"preserved {done_count}/{total} compiled modules, resuming with {next_eff_j}j {next_eff_t}t "
                     f"(per-proc MemoryMax={next_mem}MiB)"
                 )
