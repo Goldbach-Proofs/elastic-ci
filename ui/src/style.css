@@ -156,8 +156,12 @@ tr.clickable:hover { background: var(--surface-hover); }
 .log-line.log-oom { color: #e9d5ff; background: rgba(192, 132, 252, 0.1); }
 .log-line.log-meta { color: #7dd3fc; font-weight: 600; }
 
-.bar { height: 6px; background: var(--bg); border-radius: 999px; overflow: hidden; margin-top: 5px; }
+.bar { height: 6px; background: var(--bg); border-radius: 999px; overflow: hidden; margin-top: 5px; position: relative; }
 .bar > span { display: block; height: 100%; background: var(--accent); transition: width 0.3s ease; }
+.bar.bar-stacked { display: flex; }
+.bar.bar-stacked > .bar-seg-ram { background: var(--accent); height: 100%; transition: width 0.3s ease; }
+.bar.bar-stacked > .bar-seg-zram { background: var(--warn); height: 100%; transition: width 0.3s ease; }
+.bar.bar-stacked > .bar-divider { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, 0.35); pointer-events: none; }
 .error-banner {
   background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4);
   color: #fecaca; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;

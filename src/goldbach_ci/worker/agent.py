@@ -163,12 +163,14 @@ class WorkerAgent:
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
         telem = sample_host_telemetry(self.work_dir, sandbox_slice=self.cfg.sandbox_slice)
         self_telem = sample_self_process_telemetry()
-        sb_cpu_cores, sb_mem_mb, sb_peak_mb, sb_count = self.sandbox.get_live_usage()
-        worker_cpu_cores = round(self_telem.cpu_cores + sb_cpu_cores, 2)
-        worker_mem_mb = round(self_telem.mem_mb + sb_mem_mb, 1)
+        sb = self.sandbox.get_live_usage_detail()
+        worker_cpu_cores = round(self_telem.cpu_cores + sb.cpu_cores, 2)
+        worker_ram_mb = round(self_telem.mem_mb + sb.ram_mb, 1)
+        worker_swap_mb = round(sb.swap_mb, 1)
+        worker_mem_mb = round(self_telem.mem_mb + sb.mem_mb, 1)
         if self._current_job is not None:
             self._current_job_peak_mem_mb = round(
-                max(self._current_job_peak_mem_mb, sb_peak_mb, worker_mem_mb), 1
+                max(self._current_job_peak_mem_mb, sb.peak_mem_mb, worker_mem_mb), 1
             )
             self._current_job.peak_mem_mb = self._current_job_peak_mem_mb
             worker_peak_mem_mb = self._current_job_peak_mem_mb
@@ -183,10 +185,13 @@ class WorkerAgent:
             disk_free_gb=telem.disk_free_gb,
             worker_cpu_cores=worker_cpu_cores,
             worker_mem_mb=worker_mem_mb,
+            worker_ram_mb=worker_ram_mb,
+            worker_swap_mb=worker_swap_mb,
             worker_peak_mem_mb=worker_peak_mem_mb,
-            active_sandboxes=sb_count,
+            active_sandboxes=sb.active_count,
             worker_cpu_limit=self.cfg.max_cpus,
             worker_mem_limit_mb=self.cfg.max_memory_mb,
+            worker_swap_limit_mb=self.cfg.sandbox_swap_mb,
             lean_version=self.cfg.expected_lean_version,
             leck_version="0.3.6",
             worker_version=__version__,

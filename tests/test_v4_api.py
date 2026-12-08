@@ -175,7 +175,10 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
                 "disk_free_gb": 602.2,
                 "worker_cpu_cores": 3.45,
                 "worker_mem_mb": 4200.5,
+                "worker_ram_mb": 3100.5,
+                "worker_swap_mb": 1100.0,
                 "worker_peak_mem_mb": 5120.0,
+                "worker_swap_limit_mb": 32768,
                 "active_sandboxes": 2,
                 "lean_version": "4.36.0",
                 "leck_version": "0.3.6",
@@ -232,12 +235,17 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         assert workers["std-1"]["worker_cpu_cores"] == 3.45
         assert workers["std-1"]["worker_cpu_limit"] == 6.0
         assert workers["std-1"]["worker_mem_mb"] == 4200.5
+        assert workers["std-1"]["worker_ram_mb"] == 3100.5
+        assert workers["std-1"]["worker_swap_mb"] == 1100.0
         assert workers["std-1"]["worker_peak_mem_mb"] == 5120.0
         assert workers["std-1"]["worker_mem_limit_mb"] == 32768
+        assert workers["std-1"]["worker_swap_limit_mb"] == 32768
         assert workers["std-1"]["active_sandboxes"] == 2
 
         assert workers["grh-1"]["worker_cpu_cores"] == 0.02
         assert workers["grh-1"]["worker_cpu_limit"] == 16.0
         assert workers["grh-1"]["worker_mem_mb"] == 48.0
+        assert workers["grh-1"]["worker_ram_mb"] == 48.0
+        assert workers["grh-1"]["worker_swap_mb"] == 0.0
         assert workers["grh-1"]["worker_mem_limit_mb"] == 49152
         assert workers["grh-1"]["active_sandboxes"] == 0

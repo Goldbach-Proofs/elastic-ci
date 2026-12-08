@@ -150,10 +150,13 @@ CREATE TABLE IF NOT EXISTS workers (
     disk_free_gb        REAL NOT NULL DEFAULT 0.0,
     worker_cpu_cores    REAL NOT NULL DEFAULT 0.0,
     worker_mem_mb       REAL NOT NULL DEFAULT 0.0,
+    worker_ram_mb       REAL NOT NULL DEFAULT 0.0,
+    worker_swap_mb      REAL NOT NULL DEFAULT 0.0,
     worker_peak_mem_mb  REAL NOT NULL DEFAULT 0.0,
     active_sandboxes    INTEGER NOT NULL DEFAULT 0,
     worker_cpu_limit    REAL,
     worker_mem_limit_mb INTEGER,
+    worker_swap_limit_mb INTEGER NOT NULL DEFAULT 0,
     active_job_id       TEXT,
     active_stage        TEXT NOT NULL DEFAULT '',
     active_progress     TEXT NOT NULL DEFAULT '',
@@ -246,10 +249,13 @@ class MasterStore:
             ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "worker_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_ram_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_swap_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "worker_peak_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "active_sandboxes", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "worker_cpu_limit", "REAL"),
             ("workers", "worker_mem_limit_mb", "INTEGER"),
+            ("workers", "worker_swap_limit_mb", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "worker_version", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "zram_used_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "zram_total_mb", "REAL NOT NULL DEFAULT 0.0"),
@@ -693,10 +699,10 @@ class MasterStore:
                     slice_mem_used_mb, slice_mem_max_mb,
                     base_snapshot_id,
                     cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
-                    worker_cpu_cores, worker_mem_mb, worker_peak_mem_mb, active_sandboxes,
-                    worker_cpu_limit, worker_mem_limit_mb,
+                    worker_cpu_cores, worker_mem_mb, worker_ram_mb, worker_swap_mb, worker_peak_mem_mb, active_sandboxes,
+                    worker_cpu_limit, worker_mem_limit_mb, worker_swap_limit_mb,
                     active_job_id, active_stage, active_progress, last_heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     hostname = excluded.hostname,
                     trust = excluded.trust,
@@ -719,10 +725,13 @@ class MasterStore:
                     disk_free_gb = excluded.disk_free_gb,
                     worker_cpu_cores = excluded.worker_cpu_cores,
                     worker_mem_mb = excluded.worker_mem_mb,
+                    worker_ram_mb = excluded.worker_ram_mb,
+                    worker_swap_mb = excluded.worker_swap_mb,
                     worker_peak_mem_mb = excluded.worker_peak_mem_mb,
                     active_sandboxes = excluded.active_sandboxes,
                     worker_cpu_limit = excluded.worker_cpu_limit,
                     worker_mem_limit_mb = excluded.worker_mem_limit_mb,
+                    worker_swap_limit_mb = excluded.worker_swap_limit_mb,
                     active_job_id = excluded.active_job_id,
                     active_stage = excluded.active_stage,
                     active_progress = excluded.active_progress,
@@ -752,10 +761,13 @@ class MasterStore:
                     req.disk_free_gb,
                     req.worker_cpu_cores,
                     req.worker_mem_mb,
+                    req.worker_ram_mb,
+                    req.worker_swap_mb,
                     req.worker_peak_mem_mb,
                     req.active_sandboxes,
                     req.worker_cpu_limit,
                     req.worker_mem_limit_mb,
+                    int(req.worker_swap_limit_mb or 0),
                     active_job_id,
                     active_stage,
                     active_progress,
@@ -850,6 +862,11 @@ class MasterStore:
                 eff_mem_lim = int(raw_mem_lim)
             else:
                 eff_mem_lim = tier_mem_mb
+            tot_mem = float(r["worker_mem_mb"] or 0.0)
+            ram_mb = float(r["worker_ram_mb"] or 0.0)
+            swap_mb = float(r["worker_swap_mb"] or 0.0)
+            if ram_mb <= 0.0 and swap_mb <= 0.0 and tot_mem > 0.0:
+                ram_mb = tot_mem
             views.append(
                 WorkerView(
                     worker_id=r["worker_id"],
@@ -870,9 +887,12 @@ class MasterStore:
                     disk_free_gb=float(r["disk_free_gb"]),
                     worker_cpu_cores=float(r["worker_cpu_cores"] or 0.0),
                     worker_cpu_limit=round(eff_cpu_lim, 2),
-                    worker_mem_mb=float(r["worker_mem_mb"] or 0.0),
+                    worker_mem_mb=tot_mem,
+                    worker_ram_mb=ram_mb,
+                    worker_swap_mb=swap_mb,
                     worker_peak_mem_mb=float(r["worker_peak_mem_mb"] or 0.0),
                     worker_mem_limit_mb=eff_mem_lim,
+                    worker_swap_limit_mb=int(r["worker_swap_limit_mb"] or 0),
                     active_sandboxes=int(r["active_sandboxes"] or 0),
                     active_job_id=r["active_job_id"],
                     active_stage=r["active_stage"],
