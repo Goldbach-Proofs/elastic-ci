@@ -36,7 +36,7 @@ elastic-ci/
 │   ├── shared/
 │   │   ├── protocol.py             # 全系统 Pydantic v2 契约（含 PublicStatusResponse 24h 聚合分析）
 │   │   ├── config.py               # TOML + ENV 配置加载器（默认路径全部隔离在 goldbach-ci-v4）
-│   │   ├── policy.py               # Policy v4 静态预检（tar.gz、128KiB、<=64 文件、深度<=3、主干依赖闭包<=32）
+│   │   ├── policy.py               # Policy v4 静态预检（tar.gz、128KiB、<=96 文件/12MiB、深度<=3、主干依赖闭包<=128）
 │   │   └── hashing.py              # SHA-256、MD5-B64、DAG 传递 cache_key、Webhook/LocalStorage HMAC
 │   ├── master/
 │   │   ├── app.py                  # FastAPI：/ci/v4/*、/api/worker/v1/*、/api/public/v1/status、/api/admin/v1/*、SPA

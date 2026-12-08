@@ -12,11 +12,11 @@ from typing import Any
 LEAN_TOOLCHAIN_LOCKED = "4.36.0"
 
 MAX_SINGLE_FILE_BYTES = 128 * 1024  # 128 KiB hard ceiling per .lean file
-MAX_BUNDLE_FILES = 64  # <= 64 .lean files per submission
-MAX_BUNDLE_UNCOMPRESSED_BYTES = 8 * 1024 * 1024  # 8 MiB total source
-MAX_BUNDLE_ARCHIVE_BYTES = 10 * 1024 * 1024  # 10 MiB compressed .tar.gz cap
+MAX_BUNDLE_FILES = 96  # <= 96 .lean files per submission
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 12 * 1024 * 1024  # 12 MiB total source
+MAX_BUNDLE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB compressed .tar.gz cap
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
-MAX_EXTERNAL_CLOSURE = 32  # <= 32 transitive external Conjectures.* modules
+MAX_EXTERNAL_CLOSURE = 128  # <= 128 transitive external Conjectures.* modules
 
 SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
@@ -202,7 +202,7 @@ def extract_and_validate_tar_gz(raw_archive: bytes) -> tuple[dict[str, bytes], l
                         GuardViolation(
                             raw_name,
                             "bundle_too_large",
-                            f"uncompressed source exceeds {MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes (8 MiB)",
+                            f"uncompressed source exceeds {MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes (12 MiB)",
                         )
                     )
                     break
