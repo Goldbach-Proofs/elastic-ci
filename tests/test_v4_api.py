@@ -249,3 +249,23 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         assert workers["grh-1"]["worker_swap_mb"] == 0.0
         assert workers["grh-1"]["worker_mem_limit_mb"] == 49152
         assert workers["grh-1"]["active_sandboxes"] == 0
+
+        # Deleting an online worker is rejected (409); deleting once offline succeeds (200), then 404
+        r_del_online = await client.delete("/api/admin/v1/workers/std-1", headers=adm)
+        assert r_del_online.status_code == 409
+
+        import sqlite3
+
+        with sqlite3.connect(cfg.db_path) as conn:
+            conn.execute("UPDATE workers SET status = 'offline', active_job_id = NULL WHERE worker_id = 'std-1'")
+            conn.commit()
+
+        r_del_ok = await client.delete("/api/admin/v1/workers/std-1", headers=adm)
+        assert r_del_ok.status_code == 200
+        assert r_del_ok.json() == {"worker_id": "std-1", "deleted": True}
+
+        r_del_missing = await client.delete("/api/admin/v1/workers/std-1", headers=adm)
+        assert r_del_missing.status_code == 404
+
+        remaining_ids = [w["worker_id"] for w in (await client.get("/api/admin/v1/workers", headers=adm)).json()]
+        assert remaining_ids == ["grh-1"]

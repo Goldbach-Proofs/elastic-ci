@@ -680,6 +680,23 @@ def create_app(
             )
         return {"worker_id": worker_id, "drain_requested": req.drain}
 
+    @app.delete("/api/admin/v1/workers/{worker_id}", dependencies=[Depends(require_admin)])
+    async def admin_delete_worker(worker_id: str) -> dict[str, Any]:
+        outcome = master_store.delete_offline_worker(worker_id)
+        if outcome == "not_found":
+            raise HTTPException(
+                status_code=404, detail={"code": "worker_not_found", "message": f"unknown worker {worker_id}"}
+            )
+        if outcome == "not_offline":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "worker_not_offline",
+                    "message": f"worker {worker_id} must be offline and idle before deletion",
+                },
+            )
+        return {"worker_id": worker_id, "deleted": True}
+
     @app.post("/api/admin/v1/tokens/issue", dependencies=[Depends(require_admin)], response_model=IssueTokenResponse)
     async def admin_issue_token(req: IssueTokenRequest) -> IssueTokenResponse:
         if req.tier not in cfg.tiers:

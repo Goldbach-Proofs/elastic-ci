@@ -840,6 +840,24 @@ class MasterStore:
             self._conn.commit()
             return True
 
+    def delete_offline_worker(self, worker_id: str) -> str:
+        """Delete an offline idle worker row from the registry (preserves historical jobs).
+
+        Returns one of: 'deleted', 'not_found', 'not_offline'.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, active_job_id FROM workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["status"] != WorkerStatus.OFFLINE.value or row["active_job_id"]:
+                return "not_offline"
+            self._conn.execute("DELETE FROM workers WHERE worker_id = ?", (worker_id,))
+            self._conn.commit()
+            return "deleted"
+
     def list_workers(self, tier_limits: dict[str, ResourceLimits] | None = None) -> list[WorkerView]:
         with self._lock:
             rows = self._conn.execute(

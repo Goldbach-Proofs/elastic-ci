@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Trash2,
   X,
 } from "lucide-vue-next";
 import EChart from "./components/EChart.vue";
@@ -564,6 +565,14 @@ async function toggleDrain(w: WorkerView) {
   await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}/drain`, adminToken.value, {
     method: "POST",
     body: JSON.stringify({ drain: !w.drain_requested }),
+  });
+  await refreshAll();
+}
+
+async function deleteWorker(w: WorkerView) {
+  if (!window.confirm(`确认删除离线节点 ${w.worker_id}？（历史任务记录会保留）`)) return;
+  await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}`, adminToken.value, {
+    method: "DELETE",
   });
   await refreshAll();
 }
@@ -1125,7 +1134,11 @@ onUnmounted(() => {
                 <td class="mono">{{ w.jobs_completed }} / {{ w.jobs_failed }}</td>
                 <td class="sub mono" :title="fmtTime(w.last_heartbeat_at)">{{ fmtRelative(w.last_heartbeat_at) }}</td>
                 <td>
-                  <button class="btn secondary sm" @click="toggleDrain(w)">
+                  <button v-if="w.status === 'offline'" class="btn danger sm" @click="deleteWorker(w)">
+                    <Trash2 :size="14" />
+                    删除节点
+                  </button>
+                  <button v-else class="btn secondary sm" @click="toggleDrain(w)">
                     <PlayCircle v-if="w.drain_requested" :size="14" />
                     <PauseCircle v-else :size="14" />
                     {{ w.drain_requested ? "恢复接客" : "排空维护" }}
