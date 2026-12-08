@@ -14,11 +14,13 @@ from goldbach_ci.worker.sandbox import ExecResult
 
 
 class FakeSandbox:
-    """Controllable sandbox double that records (cmd, env, cpus, mem) and simulates OOM/errors."""
+    """Controllable sandbox double that records (cmd, env, cpus, mem, active_count) and simulates OOM/errors."""
 
-    def __init__(self, handler: Any) -> None:
+    def __init__(self, handler: Any, *, sandbox_swap_mb: int = 0) -> None:
         self.handler = handler
+        self.sandbox_swap_mb = sandbox_swap_mb
         self.calls: list[dict[str, Any]] = []
+        self.active: int = 0
 
     async def run(
         self,
@@ -37,6 +39,7 @@ class FakeSandbox:
         olean_path = Path(cmd[cmd.index("-o") + 1])
         src_path = Path(cmd[-1])
         threads = int(env.get("LEAN_NUM_THREADS", "1"))
+        self.active += 1
         rec = {
             "src": src_path.stem,
             "olean": olean_path,
@@ -44,9 +47,13 @@ class FakeSandbox:
             "j_flag": [a for a in cmd if a.startswith("-j")][0],
             "cpus_override": cpus_override,
             "memory_mb_override": memory_mb_override,
+            "active_concurrency": self.active,
         }
         self.calls.append(rec)
-        return await self.handler(rec, cancel_event)
+        try:
+            return await self.handler(rec, cancel_event)
+        finally:
+            self.active -= 1
 
 
 def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
@@ -106,40 +113,58 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
     async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
         name = rec["src"]
         threads = rec["threads"]
-        mem = rec["memory_mb_override"]
+        # Shared pool: every process gets full limits.memory_mb (16384), while active concurrency competes for the pool!
+        assert rec["memory_mb_override"] == 16384
         compile_counts[name] = compile_counts.get(name, 0) + 1
 
-        # M1 succeeds immediately on 4j 4t (mem=4096, threads=4) -> MUST NEVER be recompiled!
+        # M1 succeeds immediately on 4j 4t -> MUST NEVER be recompiled!
         if name == "M1":
             rec["olean"].write_bytes(b"olean-M1")
-            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1024.0)
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1024.0, peak_ram_mb=1024.0)
 
-        # M2 needs >4096 MiB -> OOMs on 4j 4t (mem=4096), succeeds on 2j 4t (mem=8192, threads=4)
+        # M2 + siblings blow shared pool at 4j 4t (active >= 3), succeeds on 2j 4t (active <= 2, threads=4)
         if name == "M2":
-            if mem < 8192:
-                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.02)
+            if rec["active_concurrency"] > 2:
                 rec["olean"].write_bytes(b"corrupt-partial")
-                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=4096.0, oom_killed=True)
+                return ExecResult(
+                    returncode=137,
+                    stdout="",
+                    stderr="",
+                    wall_s=0.02,
+                    peak_mem_mb=18432.0,
+                    peak_ram_mb=12288.0,
+                    peak_swap_mb=6144.0,
+                    oom_killed=True,
+                )
             rec["olean"].write_bytes(b"olean-M2")
-            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
+            return ExecResult(
+                returncode=0,
+                stdout="",
+                stderr="",
+                wall_s=0.01,
+                peak_mem_mb=10240.0,
+                peak_ram_mb=8192.0,
+                peak_swap_mb=2048.0,
+            )
 
-        # M3 OOMs at threads=4 on 2j 4t (mem=8192), succeeds on 2j 2t (threads=2, mem=8192)
+        # M3 OOMs at threads=4 on 2j 4t, succeeds on 2j 2t (threads=2)
         if name == "M3":
             if threads >= 4:
                 await asyncio.sleep(0.02)
-                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=8192.0, oom_killed=True)
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M3")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
 
-        # M4 needs >8192 MiB -> OOMs on 2j 2t (mem=8192), succeeds on 1j 2t (mem=16384)
+        # M4 + sibling blow shared pool at 2j 2t (active >= 2), succeeds alone on 1j 2t
         if name == "M4":
-            if mem < 16384:
-                await asyncio.sleep(0.02)
-                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=8192.0, oom_killed=True)
+            await asyncio.sleep(0.02)
+            if rec["active_concurrency"] > 1:
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M4")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=10000.0)
 
-        # Root needs 1j 1t -> OOMs on 1j 2t (threads=2), succeeds on 1j 1t (threads=1, mem=16384)
+        # Root needs 1j 1t -> OOMs on 1j 2t (threads=2), succeeds on 1j 1t (threads=1)
         if name == "Root":
             if threads > 1:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
@@ -148,7 +173,7 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
 
         raise AssertionError(f"Unexpected module {name}")
 
-    sandbox = FakeSandbox(handler)
+    sandbox = FakeSandbox(handler, sandbox_swap_mb=16384)
     compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
     res = await compiler.compile_dag(
         dag=dag,
@@ -166,6 +191,8 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
     assert res.backoff_steps == 4
     assert res.final_profile == (1, 1)
     assert any("[OOM-BACKOFF]" in line for line in logs)
+    assert any("ram=8.00+zram=2.00" in line for line in logs)
+    assert any("shared pool=16384MiB+16384MiB zram" in line for line in logs)
     assert all(c["j_flag"] == f"-j{c['threads']}" for c in sandbox.calls)
 
 
@@ -255,11 +282,11 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
 
     async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
         name = rec["src"]
-        mem = rec["memory_mb_override"]
+        threads = rec["threads"]
         if name == "Heavy":
-            # Needs > 24576 MiB, so it OOMs at 4j/4t (12G), 2j/4t (24G), 2j/2t (24G), succeeds at 1j/2t (48G)
-            if mem < 40000:
-                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=float(mem), oom_killed=True)
+            # Heavy needs threads <= 2 (OOMs at 4j/4t and 2j/4t, succeeds at 2j/2t)
+            if threads > 2:
+                return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=49152.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-heavy")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=26000.0)
         # All subsequent light modules succeed cleanly at any rung with low RAM
@@ -283,10 +310,10 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
     assert res.stepup_steps >= 2
     assert res.final_profile == (4, 4)
     assert any("[OOM-STEPUP]" in line for line in logs)
-    # Final 4-module wave T1..T4 must all compile at full 4j/4t (threads=4, mem=12288)
+    # Final 4-module wave T1..T4 must all compile at full 4j/4t with shared pool memory limit (49152)
     tail_calls = [c for c in sandbox.calls if c["src"] in ("T1", "T2", "T3", "T4")]
     assert len(tail_calls) == 4
-    assert all(c["threads"] == 4 and c["memory_mb_override"] == 12288 for c in tail_calls)
+    assert all(c["threads"] == 4 and c["memory_mb_override"] == 49152 for c in tail_calls)
 
 
 def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:
@@ -393,3 +420,56 @@ def test_sandbox_slice_and_swap_cushion(tmp_path: Path, monkeypatch: pytest.Monk
         "/sys/fs/cgroup/goldbach.slice/goldbach-ci.slice/goldbach-ci-workers.slice"
     )
     assert sandbox_mod._slice_cgroup_dir("system.slice") == Path("/sys/fs/cgroup/system.slice")
+
+
+def test_per_worker_shared_pool_slice_and_ram_zram_peak_formatting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker with worker_id gets a single-level nested shared pool slice enforcing total RAM+ZRAM."""
+    from types import SimpleNamespace
+
+    from goldbach_ci.worker import sandbox as sandbox_mod
+
+    monkeypatch.setattr(sandbox_mod.platform, "system", lambda: "Linux")
+    systemctl_cmds: list[list[str]] = []
+
+    def fake_subproc_run(cmd: list[str], **kwargs: Any) -> Any:
+        systemctl_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_subproc_run)
+    runner = sandbox_mod.SandboxRunner(
+        mode="systemd",
+        sandbox_user="goldbach-sandbox",
+        sandbox_slice="goldbach-ci-workers.slice",
+        sandbox_swap_mb=65536,
+        worker_id="grh-1",
+    )
+    assert runner.pool_slice == "goldbach-ci-workers-grh_1.slice"
+    assert sandbox_mod._slice_cgroup_dir(runner.pool_slice) == Path(
+        "/sys/fs/cgroup/goldbach.slice/goldbach-ci.slice/goldbach-ci-workers.slice/goldbach-ci-workers-grh_1.slice"
+    )
+
+    limits = ResourceLimits(cpus=16.0, memory_mb=65536, compile_timeout_s=300, replay_timeout_s=300)
+    runner.ensure_pool_limits(limits)
+    runner.ensure_pool_limits(limits)  # cached -> only called once!
+    assert len(systemctl_cmds) == 1
+    assert systemctl_cmds[0][:4] == ["systemctl", "set-property", "--runtime", "goldbach-ci-workers-grh_1.slice"]
+    assert "MemoryMax=65536M" in systemctl_cmds[0]
+    assert "MemorySwapMax=65536M" in systemctl_cmds[0]
+    assert "CPUQuota=1600%" in systemctl_cmds[0]
+
+    cmd, _ = runner.build_command(
+        ["lean", "Foo.lean"],
+        cwd=tmp_path,
+        env={},
+        limits=limits,
+        readonly_paths=[],
+        readwrite_paths=[tmp_path],
+    )
+    assert "--slice=goldbach-ci-workers-grh_1.slice" in cmd
+    assert "--property=MemoryMax=65536M" in cmd
+    assert "--property=MemorySwapMax=65536M" in cmd
+
+    assert sandbox_mod.format_mem_peak(14848.0, 14848.0, 0.0) == "14.50GiB"
+    assert sandbox_mod.format_mem_peak(27033.6, 16384.0, 10649.6) == "26.40GiB (ram=16.00+zram=10.40)"
