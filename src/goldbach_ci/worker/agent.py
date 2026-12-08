@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from .. import __version__
 from ..shared.config import WorkerConfig
 from ..shared.hashing import compute_cache_key, md5_b64_file, sha256_and_md5_b64_file, sha256_bytes, sha256_file
 from ..shared.policy import extract_and_validate_tar_gz, is_grh_import, parse_imports_fast, relpath_from_module
@@ -141,7 +142,7 @@ class WorkerAgent:
             await self.close()
 
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
-        telem = sample_host_telemetry(self.work_dir)
+        telem = sample_host_telemetry(self.work_dir, sandbox_slice=self.cfg.sandbox_slice)
         self_telem = sample_self_process_telemetry()
         sb_cpu_cores, sb_mem_mb, sb_peak_mb, sb_count = self.sandbox.get_live_usage()
         worker_cpu_cores = round(self_telem.cpu_cores + sb_cpu_cores, 2)
@@ -169,6 +170,12 @@ class WorkerAgent:
             worker_mem_limit_mb=self.cfg.max_memory_mb,
             lean_version=self.cfg.expected_lean_version,
             leck_version="0.3.6",
+            worker_version=__version__,
+            zram_used_mb=telem.zram_used_mb,
+            zram_total_mb=telem.zram_total_mb,
+            zram_compr_ratio=telem.zram_compr_ratio,
+            slice_mem_used_mb=telem.slice_mem_used_mb,
+            slice_mem_max_mb=telem.slice_mem_max_mb,
             base_snapshot_id=self._base_snapshot_id,
             active_jobs=[self._current_job] if self._current_job else [],
         )

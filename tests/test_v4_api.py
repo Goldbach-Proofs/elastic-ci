@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.0.4 & public status includes high-signal analytics
+        # 1. Version aligned to 4.1.0 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.0.4"
-        assert __version__ == "4.0.4"
+        assert body["service_version"] == "4.1.0"
+        assert __version__ == "4.1.0"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -186,14 +186,24 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
                 "active_sandboxes": 0,
                 "lean_version": "4.36.0",
                 "leck_version": "0.3.6",
+                "worker_version": "4.1.0",
+                "zram_used_mb": 1024.0,
+                "zram_total_mb": 131072.0,
+                "zram_compr_ratio": 2.75,
+                "slice_mem_used_mb": 40960.0,
+                "slice_mem_max_mb": 235520.0,
             },
             headers={"Authorization": f"Bearer {grh_tok}"},
         )
         assert r2.status_code == 200, r2.text
 
-        # Cluster Status deduplicates host telemetry to 1 host
+        # Cluster Status deduplicates host telemetry to 1 host & records host_history ring buffer
         pub = (await client.get("/api/public/v1/status")).json()
         assert len(pub["hosts"]) == 1
+        assert pub["hosts"][0]["zram_total_mb"] == 131072.0
+        assert pub["hosts"][0]["zram_compr_ratio"] == 2.75
+        assert pub["hosts"][0]["slice_mem_max_mb"] == 235520.0
+        assert len(pub["host_history"]["goldbach-main-ci"]) >= 1
         host = pub["hosts"][0]
         assert host["hostname"] == "goldbach-main-ci"
         assert host["workers_online"] == 2

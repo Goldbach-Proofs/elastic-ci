@@ -293,6 +293,12 @@ class WorkerHeartbeatRequest(BaseModel):
     worker_mem_limit_mb: int | None = None
     lean_version: str = "4.36.0"
     leck_version: str = ""
+    worker_version: str = ""
+    zram_used_mb: float = 0.0
+    zram_total_mb: float = 0.0
+    zram_compr_ratio: float | None = None
+    slice_mem_used_mb: float = 0.0
+    slice_mem_max_mb: float = 0.0
     base_snapshot_id: str | None = None
     active_jobs: list[ActiveJobProgress] = Field(default_factory=list)
 
@@ -458,7 +464,21 @@ class HostTelemetryView(BaseModel):
     mem_used_mb: int
     mem_total_mb: int
     disk_free_gb: float
+    zram_used_mb: float = 0.0
+    zram_total_mb: float = 0.0
+    zram_compr_ratio: float | None = None
+    slice_mem_used_mb: float = 0.0
+    slice_mem_max_mb: float = 0.0
     sampled_at: datetime
+
+
+class HostHistoryPoint(BaseModel):
+    sampled_at: datetime
+    cpu_pct: float
+    mem_used_mb: int
+    mem_total_mb: int
+    zram_used_mb: float = 0.0
+    slice_mem_used_mb: float = 0.0
 
 
 class PublicStatusResponse(BaseModel):
@@ -467,6 +487,7 @@ class PublicStatusResponse(BaseModel):
     target_base_snapshot_id: str | None = None
     tiers: list[PublicTierSummary]
     hosts: list[HostTelemetryView] = Field(default_factory=list)
+    host_history: dict[str, list[HostHistoryPoint]] = Field(default_factory=dict)
     jobs_24h_total: int
     jobs_24h_accepted: int
     jobs_24h_rejected: int
@@ -499,6 +520,7 @@ class WorkerView(BaseModel):
     drain_requested: bool
     lean_version: str
     leck_version: str
+    worker_version: str = ""
     base_snapshot_id: str | None = None
     cpu_cores: int
     cpu_pct: float

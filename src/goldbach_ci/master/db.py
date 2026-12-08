@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from ..shared.protocol import (
     ArtifactKind,
     BaseSnapshotRef,
     ErrorCountItem,
+    HostHistoryPoint,
     HostTelemetryView,
     HourlyBucket,
     JobDetailResponse,
@@ -134,6 +136,12 @@ CREATE TABLE IF NOT EXISTS workers (
     drain_requested     INTEGER NOT NULL DEFAULT 0,
     lean_version        TEXT NOT NULL DEFAULT '',
     leck_version        TEXT NOT NULL DEFAULT '',
+    worker_version      TEXT NOT NULL DEFAULT '',
+    zram_used_mb        REAL NOT NULL DEFAULT 0.0,
+    zram_total_mb       REAL NOT NULL DEFAULT 0.0,
+    zram_compr_ratio    REAL,
+    slice_mem_used_mb   REAL NOT NULL DEFAULT 0.0,
+    slice_mem_max_mb    REAL NOT NULL DEFAULT 0.0,
     base_snapshot_id    TEXT,
     cpu_cores           INTEGER NOT NULL DEFAULT 0,
     cpu_pct             REAL NOT NULL DEFAULT 0.0,
@@ -214,6 +222,8 @@ class MasterStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         (self.logs_dir / "jobs").mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._host_history: dict[str, deque[HostHistoryPoint]] = {}
+        self._host_history_last_ts: dict[str, float] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -240,6 +250,12 @@ class MasterStore:
             ("workers", "active_sandboxes", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "worker_cpu_limit", "REAL"),
             ("workers", "worker_mem_limit_mb", "INTEGER"),
+            ("workers", "worker_version", "TEXT NOT NULL DEFAULT ''"),
+            ("workers", "zram_used_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_total_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_compr_ratio", "REAL"),
+            ("workers", "slice_mem_used_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "slice_mem_max_mb", "REAL NOT NULL DEFAULT 0.0"),
         ]
         for table, col, ddl in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -672,12 +688,15 @@ class MasterStore:
                 """
                 INSERT INTO workers (
                     worker_id, hostname, trust, tier, jti, status, drain_requested,
-                    lean_version, leck_version, base_snapshot_id,
+                    lean_version, leck_version, worker_version,
+                    zram_used_mb, zram_total_mb, zram_compr_ratio,
+                    slice_mem_used_mb, slice_mem_max_mb,
+                    base_snapshot_id,
                     cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
                     worker_cpu_cores, worker_mem_mb, worker_peak_mem_mb, active_sandboxes,
                     worker_cpu_limit, worker_mem_limit_mb,
                     active_job_id, active_stage, active_progress, last_heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     hostname = excluded.hostname,
                     trust = excluded.trust,
@@ -686,6 +705,12 @@ class MasterStore:
                     status = excluded.status,
                     lean_version = excluded.lean_version,
                     leck_version = excluded.leck_version,
+                    worker_version = excluded.worker_version,
+                    zram_used_mb = excluded.zram_used_mb,
+                    zram_total_mb = excluded.zram_total_mb,
+                    zram_compr_ratio = excluded.zram_compr_ratio,
+                    slice_mem_used_mb = excluded.slice_mem_used_mb,
+                    slice_mem_max_mb = excluded.slice_mem_max_mb,
                     base_snapshot_id = excluded.base_snapshot_id,
                     cpu_cores = excluded.cpu_cores,
                     cpu_pct = excluded.cpu_pct,
@@ -713,6 +738,12 @@ class MasterStore:
                     int(drain),
                     req.lean_version,
                     req.leck_version,
+                    req.worker_version,
+                    req.zram_used_mb,
+                    req.zram_total_mb,
+                    req.zram_compr_ratio,
+                    req.slice_mem_used_mb,
+                    req.slice_mem_max_mb,
                     req.base_snapshot_id,
                     req.cpu_cores,
                     req.cpu_pct,
@@ -731,6 +762,22 @@ class MasterStore:
                     now_ts,
                 ),
             )
+            # Record in-memory 6-hour host telemetry ring buffer (at most once per 30s per host)
+            hkey = (req.hostname or "").strip() or claims.sub
+            last_rec = self._host_history_last_ts.get(hkey, 0.0)
+            if now_ts - last_rec >= 30.0:
+                self._host_history_last_ts[hkey] = now_ts
+                buf = self._host_history.setdefault(hkey, deque(maxlen=720))
+                buf.append(
+                    HostHistoryPoint(
+                        sampled_at=datetime.fromtimestamp(now_ts, tz=UTC),
+                        cpu_pct=round(float(req.cpu_pct), 1),
+                        mem_used_mb=int(req.mem_used_mb),
+                        mem_total_mb=int(req.mem_total_mb),
+                        zram_used_mb=round(float(req.zram_used_mb), 1),
+                        slice_mem_used_mb=round(float(req.slice_mem_used_mb), 1),
+                    )
+                )
             for active in req.active_jobs:
                 jrow = self._conn.execute(
                     "SELECT status, lease_token, worker_id FROM jobs WHERE job_id = ?", (active.job_id,)
@@ -806,6 +853,7 @@ class MasterStore:
                     drain_requested=bool(r["drain_requested"]),
                     lean_version=r["lean_version"],
                     leck_version=r["leck_version"],
+                    worker_version=str(r["worker_version"] or ""),
                     base_snapshot_id=r["base_snapshot_id"],
                     cpu_cores=int(r["cpu_cores"]),
                     cpu_pct=float(r["cpu_pct"]),
@@ -1154,7 +1202,9 @@ class MasterStore:
             workers = self._conn.execute(
                 """
                 SELECT worker_id, hostname, tier, status, active_job_id,
-                       cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb, last_heartbeat_at
+                       cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
+                       zram_used_mb, zram_total_mb, zram_compr_ratio,
+                       slice_mem_used_mb, slice_mem_max_mb, last_heartbeat_at
                 FROM workers
                 """
             ).fetchall()
@@ -1245,9 +1295,19 @@ class MasterStore:
                     mem_used_mb=int(freshest["mem_used_mb"]),
                     mem_total_mb=int(freshest["mem_total_mb"]),
                     disk_free_gb=float(freshest["disk_free_gb"]),
+                    zram_used_mb=float(freshest["zram_used_mb"] or 0.0),
+                    zram_total_mb=float(freshest["zram_total_mb"] or 0.0),
+                    zram_compr_ratio=(
+                        float(freshest["zram_compr_ratio"]) if freshest["zram_compr_ratio"] is not None else None
+                    ),
+                    slice_mem_used_mb=float(freshest["slice_mem_used_mb"] or 0.0),
+                    slice_mem_max_mb=float(freshest["slice_mem_max_mb"] or 0.0),
                     sampled_at=datetime.fromtimestamp(float(freshest["last_heartbeat_at"]), tz=UTC),
                 )
             )
+
+        with self._lock:
+            host_history = {h: list(self._host_history.get(h, ())) for h in host_groups}
 
         # Build 24 fixed 1-hour UTC buckets ending at current hour
         hour_end = now.replace(minute=0, second=0, microsecond=0)
@@ -1310,6 +1370,7 @@ class MasterStore:
             target_base_snapshot_id=target_snap,
             tiers=tiers,
             hosts=hosts,
+            host_history=host_history,
             jobs_24h_total=sum(vmap.values()),
             jobs_24h_accepted=vmap.get("accepted", 0),
             jobs_24h_rejected=vmap.get("rejected", 0),

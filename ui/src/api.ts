@@ -40,7 +40,21 @@ export interface HostTelemetryView {
   mem_used_mb: number;
   mem_total_mb: number;
   disk_free_gb: number;
+  zram_used_mb: number;
+  zram_total_mb: number;
+  zram_compr_ratio: number | null;
+  slice_mem_used_mb: number;
+  slice_mem_max_mb: number;
   sampled_at: string;
+}
+
+export interface HostHistoryPoint {
+  sampled_at: string;
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  zram_used_mb: number;
+  slice_mem_used_mb: number;
 }
 
 export interface PublicStatus {
@@ -49,6 +63,7 @@ export interface PublicStatus {
   target_base_snapshot_id: string | null;
   tiers: TierSummary[];
   hosts: HostTelemetryView[];
+  host_history: Record<string, HostHistoryPoint[]>;
   jobs_24h_total: number;
   jobs_24h_accepted: number;
   jobs_24h_rejected: number;
@@ -81,6 +96,7 @@ export interface WorkerView {
   drain_requested: boolean;
   lean_version: string;
   leck_version: string;
+  worker_version: string;
   base_snapshot_id: string | null;
   cpu_cores: number;
   cpu_pct: number;
