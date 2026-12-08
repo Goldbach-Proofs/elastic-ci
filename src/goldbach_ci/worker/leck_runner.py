@@ -18,7 +18,7 @@ from pathlib import Path
 from ..shared.hashing import sha256_file
 from ..shared.policy import is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
-from .sandbox import SandboxRunner
+from .sandbox import SandboxRunner, format_mem_peak
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -388,7 +388,7 @@ class LeckRunner:
         if res.cancelled:
             return LeckOutcome(Verdict.ERROR, "cancelled", "cancelled by master", replay_ms=replay_ms)
         if res.oom_killed:
-            log_fn(f"[LECK] OOM wall={res.wall_s:.2f}s peak={res.peak_mem_mb / 1024:.2f}GiB")
+            log_fn(f"[LECK] OOM wall={res.wall_s:.2f}s peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)}")
             return LeckOutcome(
                 Verdict.REJECTED,
                 "oom_killed",
@@ -454,7 +454,10 @@ class LeckRunner:
             entry_sha256=sha256_file(entry_file),
             files_sha256=files_sha256,
         )
-        log_fn(f"[LECK] ACCEPTED {module} wall={res.wall_s:.2f}s peak={res.peak_mem_mb / 1024:.2f}GiB axioms={axioms}")
+        log_fn(
+            f"[LECK] ACCEPTED {module} wall={res.wall_s:.2f}s "
+            f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)} axioms={axioms}"
+        )
         return LeckOutcome(Verdict.ACCEPTED, manifest=manifest, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
 
     async def check_statement(

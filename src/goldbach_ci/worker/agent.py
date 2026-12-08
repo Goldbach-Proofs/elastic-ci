@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
+import os
 import shutil
 import signal
 import tempfile
@@ -55,6 +58,21 @@ from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 LOG = logging.getLogger("goldbach_ci.worker")
 
 
+def _worker_id_from_jwt(token: str) -> str:
+    """Extract the `sub` worker_id claim from a worker JWT without needing the signing secret."""
+    parts = (token or "").strip().split(".")
+    if len(parts) == 3:
+        try:
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            sub = str(payload.get("sub") or "").strip()
+            if sub:
+                return sub
+        except Exception:
+            pass
+    return f"pid{os.getpid()}"
+
+
 class WorkerAgent:
     def __init__(self, cfg: WorkerConfig, *, http_client: httpx.AsyncClient | None = None) -> None:
         self.cfg = cfg
@@ -70,6 +88,7 @@ class WorkerAgent:
             sandbox_user=cfg.sandbox_user,
             sandbox_slice=cfg.sandbox_slice,
             sandbox_swap_mb=cfg.sandbox_swap_mb,
+            worker_id=_worker_id_from_jwt(cfg.worker_jwt),
         )
         self.compiler = DagCompiler(
             sandbox=self.sandbox,
