@@ -1,8 +1,33 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import dayjs from "dayjs";
+import relativeTime from "dayjs/plugin/relativeTime";
+import "dayjs/locale/zh-cn";
+import type { EChartsCoreOption } from "echarts/core";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDownToLine,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Layers,
+  ListChecks,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Search,
+  Server,
+  X,
+} from "lucide-vue-next";
+import EChart from "./components/EChart.vue";
 import {
   apiFetch,
   type AdminOverview,
+  type HostTelemetryView,
   type IssueTokenResp,
   type JobDetail,
   type JobListResp,
@@ -11,38 +36,88 @@ import {
   type WorkerView,
 } from "./api";
 
-type Tab = "status" | "workers" | "jobs" | "tokens";
+dayjs.extend(relativeTime);
+dayjs.locale("zh-cn");
 
-const tab = ref<Tab>(window.location.pathname.startsWith("/admin") ? "workers" : "status");
+type Tab = "status" | "workers" | "jobs" | "tokens";
+const VALID_TABS: Tab[] = ["status", "workers", "jobs", "tokens"];
+
+function parseInitialParams() {
+  const qs = new URLSearchParams(window.location.search);
+  const qTab = qs.get("tab") as Tab | null;
+  const initTab: Tab =
+    qTab && VALID_TABS.includes(qTab)
+      ? qTab
+      : window.location.pathname.startsWith("/admin")
+        ? "workers"
+        : "status";
+  return {
+    tab: initTab,
+    status: qs.get("status") || "",
+    kind: qs.get("kind") || "",
+    tier: qs.get("tier") || "",
+    q: qs.get("q") || "",
+    page: Math.max(1, Number(qs.get("page") || 1) || 1),
+  };
+}
+
+const init = parseInitialParams();
+const tab = ref<Tab>(init.tab);
 const adminToken = ref<string>(sessionStorage.getItem("gb_ci_admin_token") || "");
 const tokenInput = ref("");
 const authed = computed(() => adminToken.value.length > 0);
 const errorMsg = ref("");
+const refreshing = ref(false);
+const copiedKey = ref("");
+const nowMs = ref(Date.now());
 
 const pubStatus = ref<PublicStatus | null>(null);
 const overview = ref<AdminOverview | null>(null);
 const workers = ref<WorkerView[]>([]);
 const jobs = ref<JobSummary[]>([]);
 const jobsTotal = ref(0);
-const jobPage = ref(1);
+const jobPage = ref(init.page);
 const jobPageSize = ref(15);
 const jobTotalPages = ref(1);
-const jobSearch = ref("");
-const jobFilterStatus = ref("");
-const jobFilterKind = ref("");
-const jobFilterTier = ref("");
+const jobSearch = ref(init.q);
+const jobFilterStatus = ref(init.status);
+const jobFilterKind = ref(init.kind);
+const jobFilterTier = ref(init.tier);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
 
 const selectedJob = ref<JobDetail | null>(null);
 const logContent = ref("");
 const logOffset = ref(0);
 const logFinished = ref(false);
+const logSearch = ref("");
+const logErrorsOnly = ref(false);
+const logAutoScroll = ref(true);
+const logBoxEl = ref<HTMLDivElement | null>(null);
 
-const issueForm = ref({ worker_id: "std-1", tier: "standard", trust: "trusted", days: 180 });
+const issueForm = ref({ worker_id: "std-1", tier: "standard", trust: "trusted", days: 365 });
 const issuedToken = ref<IssueTokenResp | null>(null);
 
 let pollTimer: number | null = null;
 let logTimer: number | null = null;
+let clockTimer: number | null = null;
+
+function syncUrlState() {
+  const qs = new URLSearchParams();
+  if (tab.value !== "status") qs.set("tab", tab.value);
+  if (tab.value === "jobs") {
+    if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
+    if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
+    if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
+    if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
+    if (jobPage.value > 1) qs.set("page", String(jobPage.value));
+  }
+  const query = qs.toString();
+  const basePath = tab.value === "status" ? "/" : "/admin";
+  const nextUrl = query ? `${basePath}?${query}` : basePath;
+  if (window.location.pathname + window.location.search !== nextUrl) {
+    window.history.replaceState(null, "", nextUrl);
+  }
+}
 
 function badgeClass(status: string | null): string {
   if (!status) return "b-muted";
@@ -77,13 +152,39 @@ function fmtQuotaG(mb: number | null | undefined): string {
 }
 
 function fmtHourShort(iso: string): string {
-  const d = new Date(iso);
-  return `${String(d.getHours()).padStart(2, "0")}:00`;
+  return dayjs(iso).format("HH:mm");
+}
+
+function fmtTime(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  return dayjs(iso).format("YYYY/MM/DD HH:mm:ss");
+}
+
+function fmtRelative(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  void nowMs.value;
+  return dayjs(iso).fromNow();
+}
+
+function fmtElapsed(startedAt: string | null | undefined, finishedAt?: string | null): string {
+  if (!startedAt) return "";
+  const start = Date.parse(startedAt);
+  if (Number.isNaN(start)) return "";
+  const end = finishedAt ? Date.parse(finishedAt) : nowMs.value;
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }
 
 const ERROR_LABELS: Record<string, { label: string; infra: boolean }> = {
   compile_error: { label: "Lean 编译错误", infra: false },
   statement_mismatch: { label: "定理命题不匹配", infra: false },
+  statement_type_error: { label: "命题类型检查失败", infra: false },
+  goal_mismatch: { label: "目标命题不一致", infra: false },
   axiom_violation: { label: "非法公理 / sorryAx", infra: false },
   static_guard_failed: { label: "静态守卫拦截", infra: false },
   oom_killed: { label: "提交编译 OOM", infra: true },
@@ -97,7 +198,12 @@ const ERROR_LABELS: Record<string, { label: string; infra: boolean }> = {
 };
 
 function errorMeta(code: string): { label: string; infra: boolean } {
-  return ERROR_LABELS[code] || { label: code, infra: code.includes("timeout") || code.includes("oom") || code.includes("worker") };
+  return (
+    ERROR_LABELS[code] || {
+      label: code,
+      infra: code.includes("timeout") || code.includes("oom") || code.includes("worker"),
+    }
+  );
 }
 
 const passRate24h = computed(() => {
@@ -116,17 +222,179 @@ const hourlyMax = computed(() => {
   return max;
 });
 
-const hourlyScale = computed(() => {
-  const max = hourlyMax.value;
-  if (max <= 0) return { max: 3, ticks: [3, 2, 1, 0] };
-  const rawStep = max / 3;
-  const mag = 10 ** Math.floor(Math.log10(rawStep));
-  const norm = rawStep / mag;
-  const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
-  const step = Math.max(1, Math.ceil(niceNorm * mag));
-  const top = step * 3;
-  return { max: top, ticks: [top, step * 2, step, 0] };
+const throughputChartOption = computed<EChartsCoreOption>(() => {
+  const buckets = pubStatus.value?.hourly_24h || [];
+  const labels = buckets.map((b) => fmtHourShort(b.hour_utc));
+  const accepted = buckets.map((b) => b.accepted);
+  const rejected = buckets.map((b) => b.rejected);
+  const errors = buckets.map((b) => b.error);
+  return {
+    backgroundColor: "transparent",
+    animationDuration: 260,
+    grid: { top: 30, left: 42, right: 14, bottom: 26 },
+    tooltip: {
+      trigger: "axis",
+      axisPointer: { type: "shadow", shadowStyle: { color: "rgba(56, 189, 248, 0.08)" } },
+      backgroundColor: "#0e1722",
+      borderColor: "#2f435c",
+      textStyle: { color: "#e6edf3", fontSize: 12 },
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [];
+        if (!list.length) return "";
+        const idx = Number((list[0] as { dataIndex?: number }).dataIndex ?? 0);
+        const b = buckets[idx];
+        if (!b) return "";
+        const tot = b.accepted + b.rejected + b.error;
+        const rate = tot > 0 ? `${((b.accepted / tot) * 100).toFixed(1)}%` : "-";
+        return [
+          `<div style="font-family:var(--mono);margin-bottom:4px;color:#94a3b8">${dayjs(b.hour_utc).format("MM/DD HH:00")} – ${dayjs(b.hour_utc).add(1, "hour").format("HH:00")}</div>`,
+          `<div>合计：<b>${tot}</b> 单（通过率 <b>${rate}</b>）</div>`,
+          `<div style="color:#4ade80">● 通过：${b.accepted}</div>`,
+          `<div style="color:#fbbf24">● 拒绝：${b.rejected}</div>`,
+          `<div style="color:#f87171">● 异常：${b.error}</div>`,
+        ].join("");
+      },
+    },
+    legend: {
+      top: 0,
+      right: 4,
+      itemWidth: 10,
+      itemHeight: 10,
+      textStyle: { color: "#8b9bb0", fontSize: 12 },
+    },
+    xAxis: {
+      type: "category",
+      data: labels,
+      axisLine: { lineStyle: { color: "#253445" } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: "#8b9bb0",
+        fontSize: 11,
+        fontFamily: "ui-monospace, monospace",
+        interval: (index: number) => index % 4 === 0 || index === labels.length - 1,
+      },
+    },
+    yAxis: {
+      type: "value",
+      minInterval: 1,
+      splitNumber: 3,
+      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
+    },
+    series: [
+      { name: "通过", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#22c55e", borderRadius: [0, 0, 2, 2] }, data: accepted },
+      { name: "拒绝", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#f59e0b" }, data: rejected },
+      { name: "异常", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#ef4444", borderRadius: [2, 2, 0, 0] }, data: errors },
+    ],
+  };
 });
+
+function hostHistoryOption(h: HostTelemetryView): EChartsCoreOption {
+  const pts = pubStatus.value?.host_history?.[h.hostname] || [];
+  const labels = pts.map((p) => dayjs(p.sampled_at).format("HH:mm"));
+  const cpu = pts.map((p) => p.cpu_pct);
+  const ramGb = pts.map((p) => Number((p.mem_used_mb / 1024).toFixed(1)));
+  const sliceGb = pts.map((p) => Number((p.slice_mem_used_mb / 1024).toFixed(1)));
+  const zramGb = pts.map((p) => Number((p.zram_used_mb / 1024).toFixed(1)));
+  const totalGb = Math.max(16, Math.round(h.mem_total_mb / 1024));
+  const sliceCapGb = h.slice_mem_max_mb > 0 ? Math.round(h.slice_mem_max_mb / 1024) : 0;
+
+  return {
+    backgroundColor: "transparent",
+    animationDuration: 220,
+    grid: { top: 32, left: 48, right: 44, bottom: 24 },
+    tooltip: {
+      trigger: "axis",
+      backgroundColor: "#0e1722",
+      borderColor: "#2f435c",
+      textStyle: { color: "#e6edf3", fontSize: 12 },
+    },
+    legend: {
+      top: 0,
+      left: 4,
+      itemWidth: 12,
+      itemHeight: 8,
+      textStyle: { color: "#8b9bb0", fontSize: 11 },
+    },
+    xAxis: {
+      type: "category",
+      data: labels,
+      boundaryGap: false,
+      axisLine: { lineStyle: { color: "#253445" } },
+      axisTick: { show: false },
+      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "GiB",
+        nameTextStyle: { color: "#8b9bb0", fontSize: 10 },
+        min: 0,
+        max: totalGb,
+        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+        splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
+      },
+      {
+        type: "value",
+        name: "CPU%",
+        nameTextStyle: { color: "#8b9bb0", fontSize: 10 },
+        min: 0,
+        max: 100,
+        axisLabel: { color: "#38bdf8", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "整机内存 (GiB)",
+        type: "line",
+        yAxisIndex: 0,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 2, color: "#22c55e" },
+        areaStyle: { color: "rgba(34, 197, 94, 0.10)" },
+        data: ramGb,
+      },
+      {
+        name: "Worker Slice (GiB)",
+        type: "line",
+        yAxisIndex: 0,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 2, color: "#c084fc" },
+        markLine:
+          sliceCapGb > 0
+            ? {
+                silent: true,
+                symbol: "none",
+                lineStyle: { color: "#f59e0b", type: "dashed", width: 1 },
+                label: { formatter: `护栏 ${sliceCapGb}G`, color: "#fbbf24", fontSize: 10, position: "insideEndTop" },
+                data: [{ yAxis: sliceCapGb }],
+              }
+            : undefined,
+        data: sliceGb,
+      },
+      {
+        name: "ZRAM (GiB)",
+        type: "line",
+        yAxisIndex: 0,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 1.5, color: "#f59e0b" },
+        data: zramGb,
+      },
+      {
+        name: "CPU (%)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 2, color: "#38bdf8" },
+        data: cpu,
+      },
+    ],
+  };
+}
 
 const errorTotal24h = computed(() =>
   (pubStatus.value?.error_breakdown_24h || []).reduce((acc, item) => acc + item.count, 0),
@@ -142,10 +410,50 @@ const stageCards = computed(() => {
   ];
 });
 
-function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return "-";
-  return new Date(iso).toLocaleString();
+interface ParsedLogLine {
+  no: number;
+  text: string;
+  cls: string;
+  isHighlight: boolean;
 }
+
+const parsedLogLines = computed<ParsedLogLine[]>(() => {
+  if (!logContent.value) return [];
+  const raw = logContent.value.split("\n");
+  const out: ParsedLogLine[] = [];
+  const q = logSearch.value.trim().toLowerCase();
+  for (let i = 0; i < raw.length; i++) {
+    const line = raw[i];
+    const low = line.toLowerCase();
+    let cls = "";
+    let isErrOrWarn = false;
+    if (line.includes("[OOM-BACKOFF]") || low.includes("oom")) {
+      cls = "log-oom";
+      isErrOrWarn = true;
+    } else if (
+      line.includes("[FAIL]") ||
+      low.includes("error:") ||
+      low.includes("exception") ||
+      low.includes("aborting") ||
+      low.includes("terminating") ||
+      low.includes("failed")
+    ) {
+      cls = "log-err";
+      isErrOrWarn = true;
+    } else if (low.includes("warning:") || line.includes("[WARN]")) {
+      cls = "log-warn";
+      isErrOrWarn = true;
+    } else if (line.includes("[PASS]") || line.includes("[OK]") || line.includes("ACCEPTED")) {
+      cls = "log-ok";
+    } else if (line.startsWith("===")) {
+      cls = "log-meta";
+    }
+    if (logErrorsOnly.value && !isErrOrWarn) continue;
+    if (q && !low.includes(q)) continue;
+    out.push({ no: i + 1, text: line, cls, isHighlight: isErrOrWarn });
+  }
+  return out;
+});
 
 function buildJobsUrl(): string {
   const qs = new URLSearchParams();
@@ -160,16 +468,25 @@ function buildJobsUrl(): string {
 
 async function refreshJobsOnly() {
   if (!authed.value) return;
-  const jl = await apiFetch<JobListResp>(buildJobsUrl(), adminToken.value);
-  jobs.value = jl.items;
-  jobsTotal.value = jl.total;
-  jobTotalPages.value = jl.total_pages;
-  if (jobPage.value > jl.total_pages) {
-    jobPage.value = jl.total_pages;
+  refreshing.value = true;
+  try {
+    syncUrlState();
+    const jl = await apiFetch<JobListResp>(buildJobsUrl(), adminToken.value);
+    jobs.value = jl.items;
+    jobsTotal.value = jl.total;
+    jobTotalPages.value = jl.total_pages;
+    if (jobPage.value > jl.total_pages) {
+      jobPage.value = jl.total_pages;
+    }
+  } catch (err: unknown) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    refreshing.value = false;
   }
 }
 
 async function refreshAll() {
+  refreshing.value = true;
   try {
     errorMsg.value = "";
     pubStatus.value = await apiFetch<PublicStatus>("/api/public/v1/status");
@@ -178,43 +495,38 @@ async function refreshAll() {
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
-      apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
+      apiFetch<{ tiers: Record<string, { cpus: number; memory_mb: number }> }>("/api/admin/v1/tiers", adminToken.value),
     ]);
     overview.value = ov;
     workers.value = ws;
     jobs.value = jl.items;
     jobsTotal.value = jl.total;
     jobTotalPages.value = jl.total_pages;
-    if (jobPage.value > jl.total_pages) {
-      jobPage.value = jl.total_pages;
+    tiers.value = ts.tiers;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
+      adminToken.value = "";
+      sessionStorage.removeItem("gb_ci_admin_token");
+      errorMsg.value = "管理员令牌无效或已过期，请重新登录。";
+    } else {
+      errorMsg.value = msg;
     }
-    tiers.value = ts;
-    if (selectedJob.value) {
-      selectedJob.value = await apiFetch<JobDetail>(`/api/admin/v1/jobs/${selectedJob.value.job_id}`, adminToken.value);
-    }
-  } catch (e: any) {
-    errorMsg.value = e?.message || String(e);
-    if (String(errorMsg.value).includes("HTTP 401")) {
-      logout();
-    }
+  } finally {
+    refreshing.value = false;
   }
 }
 
-async function login() {
-  const tok = tokenInput.value.trim();
-  if (!tok) return;
-  try {
-    await apiFetch<AdminOverview>("/api/admin/v1/overview", tok);
-    adminToken.value = tok;
-    sessionStorage.setItem("gb_ci_admin_token", tok);
-    tokenInput.value = "";
-    await refreshAll();
-  } catch (e: any) {
-    errorMsg.value = `登录失败: ${e?.message || e}`;
-  }
+async function loginAdmin() {
+  const t = tokenInput.value.trim();
+  if (!t) return;
+  adminToken.value = t;
+  sessionStorage.setItem("gb_ci_admin_token", t);
+  tokenInput.value = "";
+  await refreshAll();
 }
 
-function logout() {
+function logoutAdmin() {
   adminToken.value = "";
   sessionStorage.removeItem("gb_ci_admin_token");
   overview.value = null;
@@ -224,7 +536,7 @@ function logout() {
 }
 
 async function toggleDrain(w: WorkerView) {
-  await apiFetch(`/api/admin/v1/workers/${w.worker_id}/drain`, adminToken.value, {
+  await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}/drain`, adminToken.value, {
     method: "POST",
     body: JSON.stringify({ drain: !w.drain_requested }),
   });
@@ -232,63 +544,93 @@ async function toggleDrain(w: WorkerView) {
 }
 
 async function openJob(jobId: string) {
-  selectedJob.value = await apiFetch<JobDetail>(`/api/admin/v1/jobs/${jobId}`, adminToken.value);
-  logContent.value = "";
-  logOffset.value = 0;
-  logFinished.value = false;
-  await fetchLogChunk();
+  if (!authed.value) return;
+  try {
+    selectedJob.value = await apiFetch<JobDetail>(`/api/admin/v1/jobs/${encodeURIComponent(jobId)}`, adminToken.value);
+    logContent.value = "";
+    logOffset.value = 0;
+    logFinished.value = false;
+    logSearch.value = "";
+    logErrorsOnly.value = false;
+    await fetchLogChunk();
+  } catch (err: unknown) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function fetchLogChunk() {
   if (!selectedJob.value || !authed.value) return;
-  try {
-    const res = await apiFetch<{
-      offset: number;
-      next_offset: number;
-      total_bytes: number;
-      content: string;
-      finished: boolean;
-    }>(`/api/admin/v1/jobs/${selectedJob.value.job_id}/log?offset=${logOffset.value}`, adminToken.value);
-    if (res.content) {
-      logContent.value += res.content;
+  const resp = await apiFetch<{
+    offset: number;
+    next_offset: number;
+    total_bytes: number;
+    content: string;
+    finished: boolean;
+  }>(`/api/admin/v1/jobs/${encodeURIComponent(selectedJob.value.job_id)}/log?offset=${logOffset.value}`, adminToken.value);
+  if (resp.content) {
+    logContent.value += resp.content;
+    if (logAutoScroll.value) {
+      await nextTick();
+      if (logBoxEl.value) {
+        logBoxEl.value.scrollTop = logBoxEl.value.scrollHeight;
+      }
     }
-    logOffset.value = res.next_offset;
-    logFinished.value = res.finished;
-  } catch {
-    // ignore transient read errors
+  }
+  logOffset.value = resp.next_offset;
+  logFinished.value = resp.finished;
+  if (resp.finished && selectedJob.value && ["queued", "running"].includes(selectedJob.value.status)) {
+    selectedJob.value = await apiFetch<JobDetail>(
+      `/api/admin/v1/jobs/${encodeURIComponent(selectedJob.value.job_id)}`,
+      adminToken.value,
+    );
   }
 }
 
 async function cancelJob(jobId: string) {
-  await apiFetch(`/api/admin/v1/jobs/${jobId}/cancel`, adminToken.value, {
+  if (!confirm(`确认取消作业 ${jobId}？`)) return;
+  await apiFetch(`/api/admin/v1/jobs/${encodeURIComponent(jobId)}/cancel`, adminToken.value, {
     method: "POST",
-    body: JSON.stringify({ reason: "cancelled_from_admin_panel" }),
+    body: JSON.stringify({ reason: "cancelled by admin" }),
   });
   await refreshAll();
-}
-
-async function issueToken() {
-  try {
-    errorMsg.value = "";
-    issuedToken.value = await apiFetch<IssueTokenResp>("/api/admin/v1/tokens/issue", adminToken.value, {
-      method: "POST",
-      body: JSON.stringify(issueForm.value),
-    });
-  } catch (e: any) {
-    errorMsg.value = e?.message || String(e);
+  if (selectedJob.value?.job_id === jobId) {
+    await openJob(jobId);
   }
 }
 
-async function refreshBaseSnapshot() {
-  await apiFetch("/api/admin/v1/base-snapshot/refresh", adminToken.value, {
+async function issueToken() {
+  issuedToken.value = await apiFetch<IssueTokenResp>("/api/admin/v1/tokens/issue", adminToken.value, {
     method: "POST",
-    body: JSON.stringify({ reason: "admin-manual" }),
+    body: JSON.stringify(issueForm.value),
   });
+}
+
+async function refreshBaseSnapshot() {
+  const res = await apiFetch<{ job_id: string }>("/api/admin/v1/base-snapshot/refresh", adminToken.value, {
+    method: "POST",
+    body: JSON.stringify({ reason: "manual admin ui" }),
+  });
+  alert(`已派发底座刷新作业：${res.job_id}`);
   await refreshAll();
 }
 
-function copyText(text: string) {
-  navigator.clipboard?.writeText(text);
+async function copyText(text: string, key = "generic") {
+  await navigator.clipboard.writeText(text);
+  copiedKey.value = key;
+  window.setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = "";
+  }, 1600);
+}
+
+function downloadLog() {
+  if (!selectedJob.value) return;
+  const blob = new Blob([logContent.value], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${selectedJob.value.job_id}.log`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 function closeJobModal() {
@@ -308,8 +650,13 @@ function goPage(next: number) {
   refreshJobsOnly();
 }
 
+watch(tab, () => {
+  syncUrlState();
+});
+
 watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobPageSize], () => {
   jobPage.value = 1;
+  syncUrlState();
   if (authed.value) refreshJobsOnly();
 });
 
@@ -317,6 +664,9 @@ onMounted(() => {
   refreshAll();
   window.addEventListener("keydown", onKeyDown);
   pollTimer = window.setInterval(refreshAll, 5000);
+  clockTimer = window.setInterval(() => {
+    nowMs.value = Date.now();
+  }, 1000);
   logTimer = window.setInterval(() => {
     if (selectedJob.value && !logFinished.value) fetchLogChunk();
   }, 2500);
@@ -325,6 +675,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeyDown);
   if (pollTimer) clearInterval(pollTimer);
+  if (clockTimer) clearInterval(clockTimer);
   if (logTimer) clearInterval(logTimer);
 });
 </script>
@@ -335,28 +686,36 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.0.4" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.1.0" }}</span>
       </div>
-      <div class="tabs">
-        <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">集群状态</button>
-        <button class="tab" :class="{ active: tab === 'workers' }" @click="tab = 'workers'">Workers</button>
-        <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">作业 &amp; 日志</button>
-        <button class="tab" :class="{ active: tab === 'tokens' }" @click="tab = 'tokens'">JWT 签发</button>
-        <button v-if="authed" class="btn secondary" @click="logout">退出登录</button>
-      </div>
+      <nav class="tabs">
+        <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">
+          <Activity :size="15" />集群状态
+        </button>
+        <button class="tab" :class="{ active: tab === 'workers' }" @click="tab = 'workers'">
+          <Server :size="15" />节点管理
+        </button>
+        <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
+          <ListChecks :size="15" />作业与日志
+        </button>
+        <button class="tab" :class="{ active: tab === 'tokens' }" @click="tab = 'tokens'">
+          <KeyRound :size="15" />JWT 签发
+        </button>
+        <button v-if="authed" class="tab" @click="logoutAdmin">退出管理</button>
+      </nav>
     </header>
 
     <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
 
-    <!-- Public Status View -->
+    <!-- Public Cluster Status -->
     <section v-if="tab === 'status' && pubStatus">
       <div class="grid-4">
         <div class="card">
-          <h3>24h 处理量 / 通过率</h3>
+          <h3>24h 核验吞吐</h3>
           <div class="kpi">
             {{ pubStatus.jobs_24h_total }}
             <span v-if="passRate24h != null" class="badge b-ok" style="vertical-align: middle; margin-left: 6px">
-              {{ fmtPct(passRate24h) }}
+              通过率 {{ fmtPct(passRate24h) }}
             </span>
           </div>
           <div class="sub">
@@ -364,35 +723,41 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="card">
-          <h3>24h 总耗时 (P50 / P95)</h3>
+          <h3>24h 中位 / P95 耗时</h3>
           <div class="kpi" style="font-size: 22px">
             {{ fmtMs(pubStatus.median_total_ms_24h) }}
             <span style="color: var(--muted); font-size: 16px">/ {{ fmtMs(pubStatus.p95_total_ms_24h) }}</span>
           </div>
-          <div class="sub">更新于 {{ fmtTime(pubStatus.updated_at) }}</div>
-        </div>
-        <div class="card">
-          <h3>24h 缓存命中率</h3>
-          <div class="kpi">
-            {{ pubStatus.cache_hit_rate_24h != null ? fmtPct(pubStatus.cache_hit_rate_24h) : "-" }}
-          </div>
           <div class="sub">
-            命中 {{ pubStatus.cache_hits_24h }} / 未命中 {{ pubStatus.cache_misses_24h }} · 缓存池 {{ pubStatus.cache_pool_objects.toLocaleString() }} 对象 ({{ pubStatus.cache_pool_gb.toFixed(1) }} GiB)
+            单单峰值内存 P95：{{ pubStatus.stage_latency_24h.peak_mem_p95_mb != null ? `${(pubStatus.stage_latency_24h.peak_mem_p95_mb / 1024).toFixed(2)} GiB` : "-" }}
           </div>
         </div>
         <div class="card">
-          <h3>主仓 main SHA</h3>
-          <div class="kpi mono" style="font-size: 18px">{{ pubStatus.current_main_sha?.slice(0, 12) || "未同步" }}</div>
-          <div class="sub">Leck 底座: {{ pubStatus.target_base_snapshot_id?.slice(0, 12) || "本地只读基座" }}</div>
+          <h3>24h 外部依赖缓存命中</h3>
+          <div class="kpi">{{ fmtPct(pubStatus.cache_hit_rate_24h) }}</div>
+          <div class="sub">
+            Hit {{ pubStatus.cache_hits_24h }} / Miss {{ pubStatus.cache_misses_24h }} · 缓存池 {{ pubStatus.cache_pool_objects }} 对象 ({{ pubStatus.cache_pool_gb }} GB)
+          </div>
+        </div>
+        <div class="card">
+          <h3>证明主干 &amp; 底座快照</h3>
+          <div class="kpi mono" style="font-size: 18px">{{ pubStatus.current_main_sha?.slice(0, 12) || "-" }}</div>
+          <div class="sub mono">Base: {{ pubStatus.target_base_snapshot_id?.slice(0, 16) || "内置静态底座" }}</div>
         </div>
       </div>
 
       <div class="card">
-        <h3>资源档位队列与在线算力</h3>
+        <h3><Layers :size="15" />档位容量与队列深度</h3>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>逻辑档位 (Tier)</th><th>在线 Worker</th><th>忙碌中</th><th>排队作业</th><th>运行中作业</th></tr>
+              <tr>
+                <th>档位 (Tier)</th>
+                <th>在线 Worker</th>
+                <th>忙碌 Worker</th>
+                <th>排队中</th>
+                <th>运行中</th>
+              </tr>
             </thead>
             <tbody>
               <tr v-for="t in pubStatus.tiers" :key="t.tier">
@@ -409,19 +774,19 @@ onUnmounted(() => {
 
       <div class="card mt">
         <div class="row-between" style="margin-bottom: 10px">
-          <h3 style="margin: 0">宿主机性能采样 ({{ pubStatus.hosts.length }} 台在线物理机)</h3>
-          <span class="sub" style="margin: 0">按物理主机去重聚合 · 来自在线 Worker 心跳</span>
+          <h3 style="margin: 0"><Server :size="15" />物理宿主机资源遥测（含可控超售护栏）</h3>
+          <span class="sub" style="margin: 0">按宿主机去重汇总，实时监控 CPU / 内存 / Worker Slice / ZRAM</span>
         </div>
-        <div v-if="!pubStatus.hosts.length" class="empty-hint">暂无在线宿主机上报采样</div>
+        <div v-if="!pubStatus.hosts.length" class="empty-hint">暂无在线宿主机上报心跳</div>
         <div v-else class="host-grid">
           <div v-for="h in pubStatus.hosts" :key="h.hostname" class="host-card">
-            <div class="row-between" style="margin-bottom: 10px">
+            <div class="row-between" style="margin-bottom: 12px">
               <div class="mono" style="font-weight: 600">
                 {{ h.hostname }}
                 <span v-for="tr in h.tiers" :key="tr" class="badge b-info" style="margin-left: 6px">{{ tr }}</span>
               </div>
-              <div class="sub mono" style="margin: 0">
-                {{ h.workers_online }} 在线 / {{ h.workers_busy }} 忙碌 · {{ fmtTime(h.sampled_at) }}
+              <div class="sub mono" style="margin: 0" :title="fmtTime(h.sampled_at)">
+                {{ h.workers_online }} 在线 / {{ h.workers_busy }} 忙碌 · 更新于 {{ fmtRelative(h.sampled_at) }}
               </div>
             </div>
             <div class="host-metrics">
@@ -434,14 +799,53 @@ onUnmounted(() => {
               </div>
               <div>
                 <div class="host-metric-label">
-                  <span>内存</span>
+                  <span>整机内存</span>
                   <span class="mono">
                     {{ (h.mem_used_mb / 1024).toFixed(1) }} / {{ (h.mem_total_mb / 1024).toFixed(1) }} GiB
                     ({{ h.mem_total_mb ? ((h.mem_used_mb / h.mem_total_mb) * 100).toFixed(1) : '0.0' }}%)
                   </span>
                 </div>
                 <div class="bar">
-                  <span :style="{ width: Math.min(100, h.mem_total_mb ? (h.mem_used_mb / h.mem_total_mb) * 100 : 0) + '%' }"></span>
+                  <span
+                    :style="{
+                      width: Math.min(100, h.mem_total_mb ? (h.mem_used_mb / h.mem_total_mb) * 100 : 0) + '%',
+                      background: 'var(--ok)',
+                    }"
+                  ></span>
+                </div>
+              </div>
+              <div v-if="h.slice_mem_max_mb > 0">
+                <div class="host-metric-label">
+                  <span>Worker Slice 护栏</span>
+                  <span class="mono">
+                    {{ (h.slice_mem_used_mb / 1024).toFixed(1) }} / {{ (h.slice_mem_max_mb / 1024).toFixed(0) }} GiB
+                    ({{ ((h.slice_mem_used_mb / h.slice_mem_max_mb) * 100).toFixed(1) }}%)
+                  </span>
+                </div>
+                <div class="bar">
+                  <span
+                    :style="{
+                      width: Math.min(100, (h.slice_mem_used_mb / h.slice_mem_max_mb) * 100) + '%',
+                      background: (h.slice_mem_used_mb / h.slice_mem_max_mb) > 0.85 ? 'var(--warn)' : 'var(--purple)',
+                    }"
+                  ></span>
+                </div>
+              </div>
+              <div v-if="h.zram_total_mb > 0">
+                <div class="host-metric-label">
+                  <span>ZRAM 气囊</span>
+                  <span class="mono">
+                    {{ (h.zram_used_mb / 1024).toFixed(2) }} / {{ (h.zram_total_mb / 1024).toFixed(0) }} GiB
+                    <template v-if="h.zram_compr_ratio">· {{ h.zram_compr_ratio }}x</template>
+                  </span>
+                </div>
+                <div class="bar">
+                  <span
+                    :style="{
+                      width: Math.min(100, (h.zram_used_mb / h.zram_total_mb) * 100) + '%',
+                      background: 'var(--warn)',
+                    }"
+                  ></span>
                 </div>
               </div>
               <div>
@@ -449,8 +853,13 @@ onUnmounted(() => {
                   <span>工作盘可用空间</span>
                   <span class="mono">{{ h.disk_free_gb.toFixed(1) }} GiB</span>
                 </div>
-                <div class="sub" style="margin-top: 4px">用于共享 .olean 缓存与临时作业目录</div>
+                <div class="sub" style="margin-top: 4px">共享 .olean 缓存与临时作业目录</div>
               </div>
+            </div>
+
+            <div v-if="(pubStatus.host_history?.[h.hostname]?.length || 0) >= 2" style="margin-top: 14px">
+              <div class="sub" style="margin-bottom: 4px">近期资源水位趋势（最近 6 小时内存环缓冲，30s 粒度）</div>
+              <EChart :option="hostHistoryOption(h)" height="190px" />
             </div>
           </div>
         </div>
@@ -458,70 +867,17 @@ onUnmounted(() => {
 
       <div class="grid-2 mt">
         <div class="card">
-          <div class="row-between" style="margin-bottom: 10px">
+          <div class="row-between" style="margin-bottom: 6px">
             <h3 style="margin: 0">24h 按小时吞吐趋势</h3>
-            <div class="legend">
-              <span><i class="legend-dot" style="background: var(--ok)"></i>通过</span>
-              <span><i class="legend-dot" style="background: var(--warn)"></i>拒绝</span>
-              <span><i class="legend-dot" style="background: var(--err)"></i>异常</span>
-            </div>
+            <span class="sub mono" style="margin: 0">峰值 {{ hourlyMax }}/h</span>
           </div>
           <div v-if="hourlyMax === 0" class="empty-hint">近 24 小时暂无终态作业，等待任务接入</div>
-          <div v-else class="chart-frame">
-            <div class="chart-yaxis" aria-label="每小时作业数纵轴">
-              <span v-for="tick in hourlyScale.ticks" :key="tick">{{ tick }}</span>
-            </div>
-            <div class="chart-plot">
-              <svg class="chart-svg" viewBox="0 0 480 140" preserveAspectRatio="none">
-                <line x1="0" y1="8" x2="480" y2="8" stroke="#1e2d3d" stroke-dasharray="3 3" />
-                <line x1="0" y1="50" x2="480" y2="50" stroke="#1e2d3d" stroke-dasharray="3 3" />
-                <line x1="0" y1="92" x2="480" y2="92" stroke="#1e2d3d" stroke-dasharray="3 3" />
-                <line x1="0" y1="134" x2="480" y2="134" stroke="#253445" />
-                <g v-for="(b, idx) in pubStatus.hourly_24h" :key="b.hour_utc">
-                  <title>{{ fmtHourShort(b.hour_utc) }} — 合计 {{ b.accepted + b.rejected + b.error }}（通过 {{ b.accepted }} · 拒绝 {{ b.rejected }} · 异常 {{ b.error }}）</title>
-                  <rect
-                    v-if="b.accepted > 0"
-                    :x="idx * 20 + 3"
-                    :y="134 - ((b.accepted / hourlyScale.max) * 126)"
-                    width="14"
-                    :height="Math.max(2, (b.accepted / hourlyScale.max) * 126)"
-                    rx="2"
-                    fill="#22c55e"
-                  />
-                  <rect
-                    v-if="b.rejected > 0"
-                    :x="idx * 20 + 3"
-                    :y="134 - (((b.accepted + b.rejected) / hourlyScale.max) * 126)"
-                    width="14"
-                    :height="Math.max(2, (b.rejected / hourlyScale.max) * 126)"
-                    rx="2"
-                    fill="#f59e0b"
-                  />
-                  <rect
-                    v-if="b.error > 0"
-                    :x="idx * 20 + 3"
-                    :y="134 - (((b.accepted + b.rejected + b.error) / hourlyScale.max) * 126)"
-                    width="14"
-                    :height="Math.max(2, (b.error / hourlyScale.max) * 126)"
-                    rx="2"
-                    fill="#ef4444"
-                  />
-                </g>
-              </svg>
-              <div class="chart-axis">
-                <span>{{ pubStatus.hourly_24h[0] ? fmtHourShort(pubStatus.hourly_24h[0].hour_utc) : "-24h" }}</span>
-                <span>{{ pubStatus.hourly_24h[6] ? fmtHourShort(pubStatus.hourly_24h[6].hour_utc) : "-18h" }}</span>
-                <span>{{ pubStatus.hourly_24h[12] ? fmtHourShort(pubStatus.hourly_24h[12].hour_utc) : "-12h" }}</span>
-                <span>{{ pubStatus.hourly_24h[18] ? fmtHourShort(pubStatus.hourly_24h[18].hour_utc) : "-6h" }}</span>
-                <span>峰值 {{ hourlyMax }}/h · 现在</span>
-              </div>
-            </div>
-          </div>
+          <EChart v-else :option="throughputChartOption" height="205px" />
         </div>
 
         <div class="card">
           <div class="row-between" style="margin-bottom: 10px">
-            <h3 style="margin: 0">24h 失败归因分布 (Top 6)</h3>
+            <h3 style="margin: 0"><AlertTriangle :size="15" />24h 失败归因分布 (Top 6)</h3>
             <span class="sub" style="margin: 0">区分证明错误 vs 资源撞墙</span>
           </div>
           <div v-if="!pubStatus.error_breakdown_24h.length" class="empty-hint">近 24 小时无失败 / 异常记录</div>
@@ -552,18 +908,16 @@ onUnmounted(() => {
       </div>
 
       <div class="card mt">
-        <div class="row-between" style="margin-bottom: 12px">
-          <h3 style="margin: 0">四段执行耗时分布 (24h P50 / P95)</h3>
-          <span class="badge b-info" v-if="pubStatus.stage_latency_24h.peak_mem_p95_mb != null">
-            峰值内存 P95: {{ (pubStatus.stage_latency_24h.peak_mem_p95_mb / 1024).toFixed(2) }} GiB
-          </span>
+        <div class="row-between" style="margin-bottom: 10px">
+          <h3 style="margin: 0"><Clock :size="15" />24h 流水线四阶段耗时分布（P50 / P95）</h3>
+          <span class="sub" style="margin: 0">快速定位瓶颈位于下载、冷依赖、源码编译还是 Leck 内核重放</span>
         </div>
         <div class="stage-grid">
-          <div v-for="st in stageCards" :key="st.name" class="stage-cell">
-            <div class="stage-title">{{ st.name }}</div>
+          <div v-for="sc in stageCards" :key="sc.name" class="stage-cell">
+            <div class="stage-title">{{ sc.name }}</div>
             <div class="stage-val">
-              {{ fmtMs(st.p50) }}
-              <span style="color: var(--muted); font-size: 13px; font-weight: 500">/ {{ fmtMs(st.p95) }}</span>
+              {{ fmtMs(sc.p50) }}
+              <span style="font-size: 13px; color: var(--muted); font-weight: 500"> / {{ fmtMs(sc.p95) }}</span>
             </div>
           </div>
         </div>
@@ -571,19 +925,21 @@ onUnmounted(() => {
     </section>
 
     <!-- Admin Login Gate -->
-    <section v-else-if="!authed" class="card" style="max-width: 460px; margin: 40px auto">
+    <section v-else-if="!authed" class="card" style="max-width: 460px; margin: 48px auto">
       <h3>管理员鉴权</h3>
-      <p class="sub" style="margin-bottom: 14px">请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以管理 Worker、查看实时日志和签发 JWT。</p>
-      <div class="form-row">
+      <p class="sub" style="margin-bottom: 14px">
+        请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以管理 Worker、查看实时日志和签发 JWT。
+      </p>
+      <div style="display: flex; gap: 8px">
         <input
           v-model="tokenInput"
           type="password"
           class="input"
           style="flex: 1"
           placeholder="CI_ADMIN_TOKEN"
-          @keyup.enter="login"
+          @keyup.enter="loginAdmin"
         />
-        <button class="btn" @click="login">登录</button>
+        <button class="btn" @click="loginAdmin">登录</button>
       </div>
     </section>
 
@@ -614,21 +970,39 @@ onUnmounted(() => {
 
       <div class="card">
         <div class="row-between" style="margin-bottom: 10px">
-          <h3 style="margin: 0">Worker 节点列表 ({{ workers.length }})</h3>
-          <button class="btn secondary" @click="refreshAll">立即刷新</button>
+          <h3 style="margin: 0"><Server :size="15" />Worker 节点列表 ({{ workers.length }})</h3>
+          <button class="btn secondary" @click="refreshAll">
+            <RefreshCw :size="14" :class="{ spin: refreshing }" />立即刷新
+          </button>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Worker ID</th><th>档位 / 信任</th><th>状态</th><th>当前任务与阶段</th>
-                <th>单 Worker 用量 / 配额</th><th>完成 / 失败</th><th>最近心跳</th><th>操作</th>
+                <th>Worker ID / 版本</th>
+                <th>档位 / 信任</th>
+                <th>状态</th>
+                <th>当前任务与阶段</th>
+                <th>单 Worker 用量 / 配额</th>
+                <th>完成 / 失败</th>
+                <th>最近心跳</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="w in workers" :key="w.worker_id">
                 <td class="mono">
-                  <div>{{ w.worker_id }}</div>
+                  <div style="display: flex; align-items: center; gap: 6px">
+                    <span>{{ w.worker_id }}</span>
+                    <span
+                      v-if="w.worker_version"
+                      class="badge"
+                      :class="w.worker_version === pubStatus?.service_version ? 'b-ok' : 'b-warn'"
+                      :title="w.worker_version === pubStatus?.service_version ? '已对齐最新版本' : '旧版本，待平滑重启'"
+                    >
+                      v{{ w.worker_version }}
+                    </span>
+                  </div>
                   <div v-if="w.hostname" class="sub" style="margin-top: 2px">@{{ w.hostname }}</div>
                 </td>
                 <td>
@@ -643,29 +1017,34 @@ onUnmounted(() => {
                   </template>
                   <span v-else class="sub">空闲</span>
                 </td>
-                <td class="mono">
-                  <div>
-                    CPU {{ w.worker_cpu_cores.toFixed(2) }} / {{ w.worker_cpu_limit ? w.worker_cpu_limit + 'C' : '-' }}
-                    <span v-if="w.active_sandboxes > 0" class="badge b-warn" style="margin-left: 6px">
-                      沙箱 ×{{ w.active_sandboxes }}
-                    </span>
-                    <span v-else class="badge b-muted" style="margin-left: 6px">待机</span>
+                <td class="mono" style="min-width: 195px">
+                  <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                    <span>CPU {{ w.worker_cpu_cores.toFixed(2) }} / {{ w.worker_cpu_limit ? `${w.worker_cpu_limit}C` : "-" }}</span>
+                    <span v-if="w.active_sandboxes > 0" class="badge b-warn">沙箱 x{{ w.active_sandboxes }}</span>
+                    <span v-else class="badge b-muted">待机</span>
                   </div>
-                  <div>
+                  <div style="margin-top: 3px">
                     RAM {{ fmtMemMb(w.worker_mem_mb) }} / {{ fmtQuotaG(w.worker_mem_limit_mb) }}
-                    <span v-if="w.active_job_id && w.worker_peak_mem_mb > w.worker_mem_mb + 16" style="color: var(--muted)">
-                      · 峰值 {{ fmtMemMb(w.worker_peak_mem_mb) }}
+                    <span v-if="w.worker_peak_mem_mb > w.worker_mem_mb + 64" class="sub" style="margin-left: 4px">
+                      (峰 {{ fmtMemMb(w.worker_peak_mem_mb) }})
                     </span>
                   </div>
                   <div class="bar">
-                    <span :style="{ width: Math.min(100, w.worker_mem_limit_mb ? (w.worker_mem_mb / w.worker_mem_limit_mb) * 100 : 0) + '%' }"></span>
+                    <span
+                      :style="{
+                        width: Math.min(100, w.worker_mem_limit_mb ? (w.worker_mem_mb / w.worker_mem_limit_mb) * 100 : 0) + '%',
+                        background: (w.worker_mem_limit_mb && w.worker_mem_mb / w.worker_mem_limit_mb > 0.8) ? 'var(--warn)' : 'var(--accent)',
+                      }"
+                    ></span>
                   </div>
                 </td>
                 <td class="mono">{{ w.jobs_completed }} / {{ w.jobs_failed }}</td>
-                <td class="sub">{{ fmtTime(w.last_heartbeat_at) }}</td>
+                <td class="sub mono" :title="fmtTime(w.last_heartbeat_at)">{{ fmtRelative(w.last_heartbeat_at) }}</td>
                 <td>
-                  <button class="btn secondary" @click="toggleDrain(w)">
-                    {{ w.drain_requested ? "恢复接单" : "排空维护" }}
+                  <button class="btn secondary sm" @click="toggleDrain(w)">
+                    <PlayCircle v-if="w.drain_requested" :size="14" />
+                    <PauseCircle v-else :size="14" />
+                    {{ w.drain_requested ? "恢复接客" : "排空维护" }}
                   </button>
                 </td>
               </tr>
@@ -682,12 +1061,12 @@ onUnmounted(() => {
     <section v-else-if="tab === 'jobs'">
       <div class="card" style="margin-bottom: 16px">
         <div class="row-between" style="margin-bottom: 12px">
-          <h3 style="margin: 0">作业队列与历史 ({{ jobsTotal }})</h3>
+          <h3 style="margin: 0"><ListChecks :size="15" />作业队列与历史 ({{ jobsTotal }})</h3>
           <div class="form-row" style="margin: 0">
             <input
               v-model="jobSearch"
               class="input mono"
-              style="width: 220px"
+              style="width: 240px"
               placeholder="搜索 Job / 题目 / 模块 / 提交人"
               @keyup.enter="jobPage = 1; refreshJobsOnly()"
             />
@@ -711,42 +1090,92 @@ onUnmounted(() => {
               <option value="">全部档位</option>
               <option v-for="t in Object.keys(tiers)" :key="t" :value="t">{{ t }}</option>
             </select>
-            <button class="btn secondary" @click="jobPage = 1; refreshJobsOnly()">查询</button>
-            <button class="btn secondary" @click="refreshJobsOnly">立即刷新</button>
+            <button class="btn secondary" @click="jobPage = 1; refreshJobsOnly()">
+              <Search :size="14" />查询
+            </button>
+            <button class="btn secondary" @click="refreshJobsOnly">
+              <RefreshCw :size="14" :class="{ spin: refreshing }" />立即刷新
+            </button>
           </div>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="jobs-table">
+            <colgroup>
+              <col style="width: 16%" />
+              <col style="width: 28%" />
+              <col style="width: 11%" />
+              <col style="width: 10%" />
+              <col style="width: 12%" />
+              <col style="width: 9%" />
+              <col style="width: 6%" />
+              <col style="width: 8%" />
+            </colgroup>
             <thead>
               <tr>
-                <th>Job ID</th><th>题目 / 模块</th><th>类型</th><th>提交人</th>
-                <th>状态 / 裁决</th><th>Worker / 档位</th><th>归档</th><th>创建时间</th>
+                <th>Job ID</th>
+                <th>题目 / 模块</th>
+                <th>类型</th>
+                <th>提交人</th>
+                <th>状态 / 裁决</th>
+                <th>Worker / 档位</th>
+                <th>归档</th>
+                <th>创建时间</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="j in jobs" :key="j.job_id" class="clickable" @click="openJob(j.job_id)">
-                <td class="mono">{{ j.job_id }}</td>
+                <td class="mono">
+                  <div style="display: flex; align-items: center; gap: 4px">
+                    <span class="ellipsis" :title="j.job_id">{{ j.job_id }}</span>
+                    <button
+                      class="icon-btn"
+                      :title="copiedKey === j.job_id ? '已复制' : '复制 Job ID'"
+                      @click.stop="copyText(j.job_id, j.job_id)"
+                    >
+                      <Check v-if="copiedKey === j.job_id" :size="13" style="color: var(--ok)" />
+                      <Copy v-else :size="13" />
+                    </button>
+                  </div>
+                </td>
                 <td>
-                  <div class="mono">{{ j.task_id }}</div>
-                  <div class="sub mono">{{ j.module }} ({{ j.file_count }} files)</div>
+                  <div class="mono ellipsis" :title="j.task_id">{{ j.task_id }}</div>
+                  <div class="sub mono ellipsis" :title="`${j.module} (${j.file_count} files)`">
+                    {{ j.module }} ({{ j.file_count }} files)
+                  </div>
                 </td>
                 <td>
                   <span class="badge b-info">{{ j.kind }}</span>
                 </td>
-                <td class="mono">@{{ j.submitter }}</td>
+                <td class="mono">
+                  <span class="ellipsis" :title="`@${j.submitter}`">@{{ j.submitter }}</span>
+                </td>
                 <td>
-                  <span class="badge" :class="badgeClass(j.status)">{{ j.status }}</span>
-                  <div class="sub mono" style="margin-top: 2px">{{ j.phase }}<span v-if="j.phase_detail"> · {{ j.phase_detail }}</span></div>
+                  <span class="badge" :class="badgeClass(j.status)">
+                    <span v-if="j.status === 'running'" class="pulse-mini"></span>{{ j.status }}
+                  </span>
+                  <div class="sub mono ellipsis" style="margin-top: 2px" :title="`${j.phase}${j.phase_detail ? ' · ' + j.phase_detail : ''}`">
+                    {{ j.phase }}<span v-if="j.phase_detail"> · {{ j.phase_detail }}</span>
+                  </div>
                 </td>
                 <td class="mono">
-                  <div>{{ j.worker_id || "-" }}</div>
+                  <div class="ellipsis">{{ j.worker_id || "-" }}</div>
                   <div style="margin-top: 2px"><span class="badge b-muted">{{ j.tier }}</span></div>
                 </td>
                 <td>
-                  <a v-if="j.archive_pr_url" :href="j.archive_pr_url" target="_blank" class="badge b-ok" @click.stop>PR</a>
+                  <a v-if="j.archive_pr_url" :href="j.archive_pr_url" target="_blank" class="badge b-ok" @click.stop>
+                    PR <ExternalLink :size="10" />
+                  </a>
                   <span v-else class="badge" :class="badgeClass(j.archive_status)">{{ j.archive_status }}</span>
                 </td>
-                <td class="sub">{{ fmtTime(j.created_at) }}</td>
+                <td class="sub mono" :title="fmtTime(j.created_at)">
+                  <div>{{ fmtRelative(j.created_at) }}</div>
+                  <div v-if="j.status === 'running' && j.started_at" style="color: var(--warn); margin-top: 2px">
+                    已跑 {{ fmtElapsed(j.started_at) }}
+                  </div>
+                  <div v-else-if="j.started_at && j.finished_at" style="margin-top: 2px">
+                    耗时 {{ fmtElapsed(j.started_at, j.finished_at) }}
+                  </div>
+                </td>
               </tr>
               <tr v-if="!jobs.length">
                 <td colspan="8" class="sub" style="text-align: center; padding: 24px">暂无作业记录</td>
@@ -765,26 +1194,26 @@ onUnmounted(() => {
               <option :value="25">25</option>
               <option :value="50">50</option>
             </select>
-            <button class="btn secondary" :disabled="jobPage <= 1" @click="goPage(1)">首页</button>
-            <button class="btn secondary" :disabled="jobPage <= 1" @click="goPage(jobPage - 1)">上一页</button>
-            <button class="btn secondary" :disabled="jobPage >= jobTotalPages" @click="goPage(jobPage + 1)">下一页</button>
-            <button class="btn secondary" :disabled="jobPage >= jobTotalPages" @click="goPage(jobTotalPages)">末页</button>
+            <button class="btn secondary sm" :disabled="jobPage <= 1" @click="goPage(1)">首页</button>
+            <button class="btn secondary sm" :disabled="jobPage <= 1" @click="goPage(jobPage - 1)">上一页</button>
+            <button class="btn secondary sm" :disabled="jobPage >= jobTotalPages" @click="goPage(jobPage + 1)">下一页</button>
+            <button class="btn secondary sm" :disabled="jobPage >= jobTotalPages" @click="goPage(jobTotalPages)">末页</button>
           </div>
         </div>
       </div>
     </section>
 
     <!-- Admin: Stateless JWT Issuer -->
-    <section v-else-if="tab === 'tokens'" class="card" style="max-width: 720px">
-      <h3>签发无状态 Worker JWT</h3>
+    <section v-else-if="tab === 'tokens'" class="card" style="max-width: 760px">
+      <h3><KeyRound :size="15" />签发无状态 Worker JWT</h3>
       <p class="sub" style="margin-bottom: 14px">
-        v1 鉴权 100% 无状态（零查库），JWT 内置 worker_id / tier / trust / jti。将生成的两行内容写入节点
-        <span class="mono">/etc/goldbach-ci/workers/&lt;id&gt;.env</span>（chmod 600）即可启动。
+        v1 鉴权 100% 无状态（零查库），JWT 内置 worker_id / tier / trust / jti。将生成的片段写入节点
+        <span class="mono">/etc/goldbach-ci-v4/workers/&lt;id&gt;.env</span>（chmod 600）即可启动。
       </p>
       <div class="form-row">
         <div class="field">
           <label>Worker ID</label>
-          <input v-model="issueForm.worker_id" class="input mono" placeholder="std-1" />
+          <input v-model="issueForm.worker_id" class="input mono" placeholder="std-6" />
         </div>
         <div class="field">
           <label>逻辑档位 (Tier)</label>
@@ -811,13 +1240,17 @@ onUnmounted(() => {
       <div v-if="issuedToken" style="margin-top: 16px">
         <div class="row-between" style="margin-bottom: 6px">
           <span class="badge b-ok">签发成功 · 到期 {{ fmtTime(issuedToken.expires_at) }}</span>
-          <button class="btn secondary" @click="copyText(issuedToken.env_snippet)">复制 .env 片段</button>
+          <button class="btn secondary sm" @click="copyText(issuedToken.env_snippet, 'jwt')">
+            <Check v-if="copiedKey === 'jwt'" :size="14" style="color: var(--ok)" />
+            <Copy v-else :size="14" />
+            {{ copiedKey === 'jwt' ? '已复制' : '复制 .env 片段' }}
+          </button>
         </div>
         <pre class="logbox">{{ issuedToken.env_snippet }}</pre>
       </div>
     </section>
 
-    <!-- Job Detail Modal (works from both Jobs and Workers tabs) -->
+    <!-- Job Detail Modal -->
     <div v-if="selectedJob" class="modal-backdrop" @click.self="closeJobModal">
       <div class="modal-dialog" role="dialog" aria-modal="true">
         <div class="modal-header">
@@ -829,7 +1262,9 @@ onUnmounted(() => {
               <span class="badge" :class="badgeClass(selectedJob.status)">{{ selectedJob.status }}</span>
               <span class="badge b-info">{{ selectedJob.kind }}</span>
               <span class="badge b-muted">{{ selectedJob.tier }}</span>
-              <a v-if="selectedJob.archive_pr_url" :href="selectedJob.archive_pr_url" target="_blank" class="badge b-ok">查看归档 PR</a>
+              <a v-if="selectedJob.archive_pr_url" :href="selectedJob.archive_pr_url" target="_blank" class="badge b-ok">
+                查看归档 PR <ExternalLink :size="11" />
+              </a>
             </div>
             <div class="sub mono" style="margin-top: 6px">
               {{ selectedJob.task_id }} · {{ selectedJob.module }} · @{{ selectedJob.submitter }}
@@ -841,18 +1276,21 @@ onUnmounted(() => {
               创建 {{ fmtTime(selectedJob.created_at) }}
               <span v-if="selectedJob.started_at"> · 开始 {{ fmtTime(selectedJob.started_at) }}</span>
               <span v-if="selectedJob.finished_at"> · 完成 {{ fmtTime(selectedJob.finished_at) }}</span>
+              <span v-else-if="selectedJob.status === 'running' && selectedJob.started_at" style="color: var(--warn)">
+                · 已运行 {{ fmtElapsed(selectedJob.started_at) }}
+              </span>
             </div>
           </div>
           <div style="display: flex; gap: 8px; align-items: center">
             <button
               v-if="['queued', 'running'].includes(selectedJob.status)"
-              class="btn danger"
+              class="btn danger sm"
               @click="cancelJob(selectedJob.job_id)"
             >
               取消作业
             </button>
-            <button class="btn secondary" @click="fetchLogChunk">刷新日志</button>
-            <button class="btn secondary" @click="closeJobModal">关闭 (Esc)</button>
+            <button class="btn secondary sm" @click="fetchLogChunk"><RefreshCw :size="13" />刷新日志</button>
+            <button class="btn secondary sm" @click="closeJobModal"><X :size="14" />关闭 (Esc)</button>
           </div>
         </div>
 
@@ -890,11 +1328,51 @@ onUnmounted(() => {
 
           <div v-if="selectedJob.diagnostic" class="error-banner mono">{{ selectedJob.diagnostic }}</div>
 
-          <div class="row-between" style="margin-bottom: 6px">
-            <span class="sub">实时控制台日志 ({{ selectedJob.job_id }}.log · {{ logOffset }} bytes)</span>
-            <span class="badge" :class="logFinished ? 'b-muted' : 'b-info'">{{ logFinished ? "已结束" : "实时拉取中" }}</span>
+          <div class="log-toolbar">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <span class="sub" style="margin: 0">
+                实时控制台日志 ({{ selectedJob.job_id }}.log · {{ logOffset }} bytes)
+              </span>
+              <span class="badge" :class="logFinished ? 'b-muted' : 'b-info'">
+                {{ logFinished ? "已结束" : "实时拉取中" }}
+              </span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <input
+                v-model="logSearch"
+                class="input mono"
+                style="padding: 4px 8px; width: 170px; font-size: 12px"
+                placeholder="筛选日志关键字..."
+              />
+              <button
+                class="btn secondary sm"
+                :class="{ 'active-toggle': logErrorsOnly }"
+                @click="logErrorsOnly = !logErrorsOnly"
+              >
+                <AlertTriangle :size="13" />仅看错误/告警
+              </button>
+              <button
+                class="btn secondary sm"
+                :class="{ 'active-toggle': logAutoScroll }"
+                @click="logAutoScroll = !logAutoScroll"
+              >
+                <ArrowDownToLine :size="13" />自动滚底
+              </button>
+              <button class="btn secondary sm" @click="copyText(logContent, 'log')">
+                <Check v-if="copiedKey === 'log'" :size="13" style="color: var(--ok)" />
+                <Copy v-else :size="13" />{{ copiedKey === 'log' ? '已复制' : '复制' }}
+              </button>
+              <button class="btn secondary sm" @click="downloadLog">
+                <Download :size="13" />下载
+              </button>
+            </div>
           </div>
-          <pre class="logbox">{{ logContent || "(等待日志输出...)" }}</pre>
+
+          <div ref="logBoxEl" class="logbox">
+            <div v-if="!logContent" class="sub">(等待日志输出...)</div>
+            <div v-else-if="!parsedLogLines.length" class="sub">(无匹配日志行)</div>
+            <div v-for="ln in parsedLogLines" :key="ln.no" class="log-line" :class="ln.cls">{{ ln.text || " " }}</div>
+          </div>
         </div>
       </div>
     </div>
