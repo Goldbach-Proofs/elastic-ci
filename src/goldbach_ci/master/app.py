@@ -146,6 +146,39 @@ def create_app(
     async def public_status() -> PublicStatusResponse:
         return master_store.build_status(list(cfg.tiers.keys()), admin=False)
 
+    @app.get("/api/public/v1/workers", response_model=list[WorkerView])
+    async def public_workers() -> list[WorkerView]:
+        views = master_store.list_workers(cfg.tiers)
+        return [v.model_copy(update={"jti": ""}) for v in views]
+
+    @app.get("/api/public/v1/jobs", response_model=JobListResponse)
+    async def public_list_jobs(
+        status: str | None = None,
+        kind: str | None = None,
+        tier: str | None = None,
+        worker_id: str | None = None,
+        submitter: str | None = None,
+        task_id: str | None = None,
+        q: str | None = None,
+        page: int | None = Query(default=None, ge=1),
+        page_size: int | None = Query(default=None, ge=1, le=200),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> JobListResponse:
+        eff_limit = page_size if page_size is not None else limit
+        eff_offset = ((page - 1) * eff_limit) if page is not None else offset
+        return master_store.list_jobs(
+            status=status,
+            kind=kind,
+            tier=tier,
+            worker_id=worker_id,
+            submitter=submitter,
+            task_id=task_id,
+            q=q,
+            limit=eff_limit,
+            offset=eff_offset,
+        )
+
     @app.get("/metrics")
     async def prometheus_metrics() -> Response:
         return PlainTextResponse(runtime.export_prometheus_metrics(), media_type="text/plain; version=0.0.4")

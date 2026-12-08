@@ -16,16 +16,20 @@ import {
   KeyRound,
   Layers,
   ListChecks,
+  Lock,
+  LogOut,
   PauseCircle,
   PlayCircle,
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-vue-next";
 import EChart from "./components/EChart.vue";
 import {
+  BASE_PREFIX,
   apiFetch,
   type AdminOverview,
   type IssueTokenResp,
@@ -67,6 +71,9 @@ const tab = ref<Tab>(init.tab);
 const adminToken = ref<string>(sessionStorage.getItem("gb_ci_admin_token") || "");
 const tokenInput = ref("");
 const authed = computed(() => adminToken.value.length > 0);
+const showLoginModal = ref(false);
+const loginError = ref("");
+const loggingIn = ref(false);
 const errorMsg = ref("");
 const refreshing = ref(false);
 const copiedKey = ref("");
@@ -124,7 +131,7 @@ function syncUrlState() {
     if (jobPage.value > 1) qs.set("page", String(jobPage.value));
   }
   const query = qs.toString();
-  const basePath = tab.value === "status" ? "/" : "/admin";
+  const basePath = BASE_PREFIX ? `${BASE_PREFIX}/` : "/";
   const nextUrl = query ? `${basePath}?${query}` : basePath;
   if (window.location.pathname + window.location.search !== nextUrl) {
     window.history.replaceState(null, "", nextUrl);
@@ -489,15 +496,15 @@ function buildJobsUrl(): string {
   if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
   if (jobFilterWorker.value) qs.set("worker_id", jobFilterWorker.value);
   if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
-  return `/api/admin/v1/jobs?${qs.toString()}`;
+  const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
+  return `${prefix}?${qs.toString()}`;
 }
 
 async function refreshJobsOnly() {
-  if (!authed.value) return;
   refreshing.value = true;
   try {
     syncUrlState();
-    const jl = await apiFetch<JobListResp>(buildJobsUrl(), adminToken.value);
+    const jl = await apiFetch<JobListResp>(buildJobsUrl(), authed.value ? adminToken.value : undefined);
     jobs.value = jl.items;
     jobsTotal.value = jl.total;
     jobTotalPages.value = jl.total_pages;
@@ -515,8 +522,25 @@ async function refreshAll() {
   refreshing.value = true;
   try {
     errorMsg.value = "";
-    pubStatus.value = await apiFetch<PublicStatus>("/api/public/v1/status");
-    if (!authed.value) return;
+    const status = await apiFetch<PublicStatus>("/api/public/v1/status");
+    pubStatus.value = status;
+    if (!authed.value) {
+      const [ws, jl] = await Promise.all([
+        apiFetch<WorkerView[]>("/api/public/v1/workers"),
+        apiFetch<JobListResp>(buildJobsUrl()),
+      ]);
+      overview.value = null;
+      workers.value = ws;
+      jobs.value = jl.items;
+      jobsTotal.value = jl.total;
+      jobTotalPages.value = jl.total_pages;
+      const pubTiers: Record<string, { cpus: number; memory_mb: number }> = {};
+      for (const t of status.tiers || []) {
+        pubTiers[t.tier] = { cpus: 0, memory_mb: 0 };
+      }
+      tiers.value = pubTiers;
+      return;
+    }
     const [ov, ws, jl, ts] = await Promise.all([
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
@@ -534,7 +558,10 @@ async function refreshAll() {
     if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
       adminToken.value = "";
       sessionStorage.removeItem("gb_ci_admin_token");
-      errorMsg.value = "管理员令牌无效或已过期，请重新登录。";
+      overview.value = null;
+      selectedJob.value = null;
+      if (tab.value === "tokens") tab.value = "status";
+      errorMsg.value = "管理员令牌无效或已过期，已切回公开只读看板。";
     } else {
       errorMsg.value = msg;
     }
@@ -543,22 +570,48 @@ async function refreshAll() {
   }
 }
 
+function openLoginModal() {
+  loginError.value = "";
+  tokenInput.value = "";
+  showLoginModal.value = true;
+}
+
+function closeLoginModal() {
+  showLoginModal.value = false;
+  loginError.value = "";
+  tokenInput.value = "";
+}
+
 async function loginAdmin() {
   const t = tokenInput.value.trim();
-  if (!t) return;
-  adminToken.value = t;
-  sessionStorage.setItem("gb_ci_admin_token", t);
-  tokenInput.value = "";
-  await refreshAll();
+  if (!t || loggingIn.value) return;
+  loggingIn.value = true;
+  loginError.value = "";
+  try {
+    await apiFetch<AdminOverview>("/api/admin/v1/overview", t);
+    adminToken.value = t;
+    sessionStorage.setItem("gb_ci_admin_token", t);
+    showLoginModal.value = false;
+    tokenInput.value = "";
+    await refreshAll();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    loginError.value =
+      msg.includes("HTTP 401") || msg.includes("HTTP 403") ? "CI_ADMIN_TOKEN 无效，请核对后重试。" : msg;
+  } finally {
+    loggingIn.value = false;
+  }
 }
 
 function logoutAdmin() {
   adminToken.value = "";
   sessionStorage.removeItem("gb_ci_admin_token");
   overview.value = null;
-  workers.value = [];
-  jobs.value = [];
   selectedJob.value = null;
+  if (tab.value === "tokens") {
+    tab.value = "status";
+  }
+  void refreshAll();
 }
 
 const confirmDeleteWorkerId = ref<string | null>(null);
@@ -698,8 +751,12 @@ function closeJobModal() {
 }
 
 function onKeyDown(ev: KeyboardEvent) {
-  if (ev.key === "Escape" && selectedJob.value) {
-    closeJobModal();
+  if (ev.key === "Escape") {
+    if (showLoginModal.value) {
+      closeLoginModal();
+    } else if (selectedJob.value) {
+      closeJobModal();
+    }
   }
 }
 
@@ -717,7 +774,7 @@ watch(tab, () => {
 watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobFilterWorker, jobPageSize], () => {
   jobPage.value = 1;
   syncUrlState();
-  if (authed.value) refreshJobsOnly();
+  refreshJobsOnly();
 });
 
 onMounted(() => {
@@ -753,15 +810,24 @@ onUnmounted(() => {
           <Activity :size="15" />集群状态
         </button>
         <button class="tab" :class="{ active: tab === 'workers' }" @click="tab = 'workers'">
-          <Server :size="15" />节点管理
+          <Server :size="15" />{{ authed ? "节点管理" : "节点监控" }}
         </button>
         <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
-          <ListChecks :size="15" />作业与日志
+          <ListChecks :size="15" />{{ authed ? "作业与日志" : "作业队列" }}
         </button>
-        <button class="tab" :class="{ active: tab === 'tokens' }" @click="tab = 'tokens'">
+        <button v-if="authed" class="tab" :class="{ active: tab === 'tokens' }" @click="tab = 'tokens'">
           <KeyRound :size="15" />JWT 签发
         </button>
-        <button v-if="authed" class="tab" @click="logoutAdmin">退出管理</button>
+        <span v-if="authed" class="badge b-ok" style="margin-left: 6px; display: inline-flex; align-items: center; gap: 4px">
+          <ShieldCheck :size="13" />管理模式
+        </span>
+        <span v-else class="badge b-muted" style="margin-left: 6px">公开只读</span>
+        <button v-if="authed" class="tab" @click="logoutAdmin">
+          <LogOut :size="14" />退出管理
+        </button>
+        <button v-else class="tab" @click="openLoginModal">
+          <Lock :size="14" />管理员登录
+        </button>
       </nav>
     </header>
 
@@ -988,28 +1054,9 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- Admin Login Gate -->
-    <section v-else-if="!authed" class="card" style="max-width: 460px; margin: 48px auto">
-      <h3>管理员鉴权</h3>
-      <p class="sub" style="margin-bottom: 14px">
-        请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以管理 Worker、查看实时日志和签发 JWT。
-      </p>
-      <div style="display: flex; gap: 8px">
-        <input
-          v-model="tokenInput"
-          type="password"
-          class="input"
-          style="flex: 1"
-          placeholder="CI_ADMIN_TOKEN"
-          @keyup.enter="loginAdmin"
-        />
-        <button class="btn" @click="loginAdmin">登录</button>
-      </div>
-    </section>
-
-    <!-- Admin: Workers -->
+    <!-- Workers (Public Read-Only / Admin Actionable) -->
     <section v-else-if="tab === 'workers'">
-      <div class="grid-4" v-if="overview">
+      <div class="grid-4" v-if="authed && overview">
         <div class="card">
           <h3>24h P95 耗时</h3>
           <div class="kpi">{{ fmtMs(overview.p95_total_ms_24h) }}</div>
@@ -1034,7 +1081,10 @@ onUnmounted(() => {
 
       <div class="card">
         <div class="row-between" style="margin-bottom: 10px">
-          <h3 style="margin: 0"><Server :size="15" />Worker 节点列表 ({{ workers.length }})</h3>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <h3 style="margin: 0"><Server :size="15" />Worker 节点列表 ({{ workers.length }})</h3>
+            <span v-if="!authed" class="sub" style="margin: 0">公开只读视图 · 管理员登录后可执行排空、恢复与删除节点操作</span>
+          </div>
           <button class="btn secondary" @click="refreshAll">
             <RefreshCw :size="14" :class="{ spin: refreshing }" />立即刷新
           </button>
@@ -1050,7 +1100,7 @@ onUnmounted(() => {
                 <th>单 Worker 用量 / 配额</th>
                 <th>完成 / 失败</th>
                 <th>最近心跳</th>
-                <th>操作</th>
+                <th v-if="authed">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1163,7 +1213,7 @@ onUnmounted(() => {
                 </td>
                 <td class="mono">{{ w.jobs_completed }} / {{ w.jobs_failed }}</td>
                 <td class="sub mono" :title="fmtTime(w.last_heartbeat_at)">{{ fmtRelative(w.last_heartbeat_at) }}</td>
-                <td>
+                <td v-if="authed">
                   <button
                     v-if="w.status === 'offline'"
                     class="btn danger sm"
@@ -1181,7 +1231,7 @@ onUnmounted(() => {
                 </td>
               </tr>
               <tr v-if="!workers.length">
-                <td colspan="8" class="sub" style="text-align: center; padding: 24px">暂无 Worker 上报心跳</td>
+                <td :colspan="authed ? 8 : 7" class="sub" style="text-align: center; padding: 24px">暂无 Worker 上报心跳</td>
               </tr>
             </tbody>
           </table>
@@ -1189,11 +1239,16 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- Admin: Jobs & Live Logs -->
+    <!-- Jobs & Live Logs (Public Read-Only / Admin Actionable) -->
     <section v-else-if="tab === 'jobs'">
       <div class="card" style="margin-bottom: 16px">
         <div class="row-between" style="margin-bottom: 12px">
-          <h3 style="margin: 0"><ListChecks :size="15" />作业队列与历史 ({{ jobsTotal }})</h3>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <h3 style="margin: 0"><ListChecks :size="15" />作业队列与历史 ({{ jobsTotal }})</h3>
+            <span v-if="!authed" class="sub" style="margin: 0">
+              公开只读视图（脱敏隐藏编译日志与报错源码；管理员登录后可查看完整日志并取消任务）
+            </span>
+          </div>
           <div class="form-row" style="margin: 0">
             <input
               v-model="jobSearch"
@@ -1259,7 +1314,12 @@ onUnmounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="j in jobs" :key="j.job_id" class="clickable" @click="openJob(j.job_id)">
+              <tr
+                v-for="j in jobs"
+                :key="j.job_id"
+                :class="{ clickable: authed }"
+                @click="authed && openJob(j.job_id)"
+              >
                 <td class="mono">
                   <div style="display: flex; align-items: center; gap: 4px">
                     <span class="ellipsis" :title="j.job_id">{{ j.job_id }}</span>
@@ -1340,16 +1400,16 @@ onUnmounted(() => {
     </section>
 
     <!-- Admin: Stateless JWT Issuer -->
-    <section v-else-if="tab === 'tokens'" class="card" style="max-width: 760px">
+    <section v-else-if="tab === 'tokens' && authed" class="card" style="max-width: 760px">
       <h3><KeyRound :size="15" />签发无状态 Worker JWT</h3>
       <p class="sub" style="margin-bottom: 14px">
         v1 鉴权 100% 无状态（零查库），JWT 内置 worker_id / tier / trust / jti。将生成的片段写入节点
-        <span class="mono">/etc/goldbach-ci-v4/workers/&lt;id&gt;.env</span>（chmod 600）即可启动。
+        <span class="mono">/etc/goldbach-ci-v4/workers/&lt;id&gt;.env</span>（chmod 600）或使用黄金镜像一键入网脚本即可启动。
       </p>
       <div class="form-row">
         <div class="field">
           <label>Worker ID</label>
-          <input v-model="issueForm.worker_id" class="input mono" placeholder="std-6" />
+          <input v-model="issueForm.worker_id" class="input mono" placeholder="grh-t5" />
         </div>
         <div class="field">
           <label>逻辑档位 (Tier)</label>
@@ -1363,7 +1423,7 @@ onUnmounted(() => {
           <label>信任等级</label>
           <select v-model="issueForm.trust" class="input mono">
             <option value="trusted">trusted</option>
-            <option value="untrusted" disabled>untrusted (v2 预留)</option>
+            <option value="untrusted">untrusted</option>
           </select>
         </div>
         <div class="field">
@@ -1376,14 +1436,30 @@ onUnmounted(() => {
       <div v-if="issuedToken" style="margin-top: 16px">
         <div class="row-between" style="margin-bottom: 6px">
           <span class="badge b-ok">签发成功 · 到期 {{ fmtTime(issuedToken.expires_at) }}</span>
-          <button class="btn secondary sm" @click="copyText(issuedToken.env_snippet, 'jwt')">
-            <Check v-if="copiedKey === 'jwt'" :size="14" style="color: var(--ok)" />
-            <Copy v-else :size="14" />
-            {{ copiedKey === 'jwt' ? '已复制' : '复制 .env 片段' }}
-          </button>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button
+              class="btn secondary sm"
+              @click="copyText(`/usr/local/sbin/goldbach-worker-enroll.sh ${issuedToken.worker_id} '${issuedToken.jwt}'`, 'enroll')"
+            >
+              <Check v-if="copiedKey === 'enroll'" :size="14" style="color: var(--ok)" />
+              <Copy v-else :size="14" />
+              {{ copiedKey === 'enroll' ? '已复制' : '复制一键入网命令' }}
+            </button>
+            <button class="btn secondary sm" @click="copyText(issuedToken.env_snippet, 'jwt')">
+              <Check v-if="copiedKey === 'jwt'" :size="14" style="color: var(--ok)" />
+              <Copy v-else :size="14" />
+              {{ copiedKey === 'jwt' ? '已复制' : '复制 .env 片段' }}
+            </button>
+          </div>
         </div>
         <pre class="logbox">{{ issuedToken.env_snippet }}</pre>
       </div>
+    </section>
+
+    <section v-else-if="tab === 'tokens' && !authed" class="card" style="max-width: 460px; margin: 48px auto; text-align: center">
+      <h3>仅管理员可签发 Worker JWT</h3>
+      <p class="sub" style="margin: 10px 0 16px">请先登录管理员模式以签发新节点令牌。</p>
+      <button class="btn" @click="openLoginModal"><Lock :size="14" />管理员登录</button>
     </section>
 
     <!-- Job Detail Modal -->
@@ -1508,6 +1584,38 @@ onUnmounted(() => {
             <div v-if="!logContent" class="sub">(等待日志输出...)</div>
             <div v-else-if="!parsedLogLines.length" class="sub">(无匹配日志行)</div>
             <div v-for="ln in parsedLogLines" :key="ln.no" class="log-line" :class="ln.cls">{{ ln.text || " " }}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Admin Login Modal -->
+    <div v-if="showLoginModal" class="modal-backdrop" @click.self="closeLoginModal">
+      <div class="modal" style="max-width: 460px">
+        <div class="modal-head">
+          <h3 style="margin: 0; display: inline-flex; align-items: center; gap: 6px">
+            <Lock :size="15" />管理员登录
+          </h3>
+          <button class="icon-btn" @click="closeLoginModal"><X :size="16" /></button>
+        </div>
+        <div class="modal-body">
+          <p class="sub" style="margin-top: 0; margin-bottom: 12px">
+            请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以解锁节点操作、实时日志、取消任务与 JWT 签发。
+          </p>
+          <div v-if="loginError" class="error-banner" style="margin-bottom: 10px">{{ loginError }}</div>
+          <div style="display: flex; gap: 8px">
+            <input
+              v-model="tokenInput"
+              type="password"
+              class="input"
+              style="flex: 1"
+              placeholder="CI_ADMIN_TOKEN"
+              autofocus
+              @keyup.enter="loginAdmin"
+            />
+            <button class="btn" :disabled="loggingIn || !tokenInput.trim()" @click="loginAdmin">
+              {{ loggingIn ? "验证中..." : "登录" }}
+            </button>
           </div>
         </div>
       </div>
