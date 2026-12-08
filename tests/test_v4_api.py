@@ -106,6 +106,19 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
         q_kind_cs = (await client.get("/api/admin/v1/jobs?page=1&page_size=10&kind=check_statement", headers=adm)).json()
         assert q_kind_cs["total"] == 0
 
+        # Assign worker_id on two jobs and verify worker_id exact filter + q search
+        import sqlite3
+        with sqlite3.connect(cfg.db_path) as conn:
+            conn.execute("UPDATE jobs SET worker_id = 'grh-2' WHERE job_id IN ('v4-page-0', 'v4-page-2')")
+            conn.execute("UPDATE jobs SET worker_id = 'std-1' WHERE job_id = 'v4-page-1'")
+            conn.commit()
+        q_w = (await client.get("/api/admin/v1/jobs?page=1&page_size=10&worker_id=grh-2", headers=adm)).json()
+        assert q_w["total"] == 2
+        assert {item["job_id"] for item in q_w["items"]} == {"v4-page-0", "v4-page-2"}
+        q_w_search = (await client.get("/api/admin/v1/jobs?page=1&page_size=10&q=std-1", headers=adm)).json()
+        assert q_w_search["total"] == 1
+        assert q_w_search["items"][0]["job_id"] == "v4-page-1"
+
         # 4. Verify /ci/v4/jobs/{job_id} & /log
         d = await client.get("/ci/v4/jobs/v4-page-0", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
         assert d.status_code == 200
