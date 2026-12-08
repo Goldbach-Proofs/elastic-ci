@@ -19,6 +19,7 @@ MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
 MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 transitive external Conjectures.* modules
 
 SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
+MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
 IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z0-9_.]+)$")
 ANY_IMPORT_WORD_RE = re.compile(r"\bimport\b")
@@ -130,6 +131,116 @@ def relpath_from_module(module: str) -> str:
 def is_base_import(mod: str) -> bool:
     root = mod.split(".", 1)[0]
     return root in ALLOWED_BASE_IMPORT_PREFIXES
+
+
+@dataclass
+class StatementImportResolution:
+    ok: bool
+    violations: list[GuardViolation]
+    external_dag: dict[str, list[str]]
+    uses_grh: bool = False
+    has_community_deps: bool = False
+
+
+def resolve_statement_imports(
+    statement_imports: list[str],
+    main_community_graph: dict[str, list[str]],
+) -> StatementImportResolution:
+    """Validate ordered `statement_imports` and compute their transitive official Conjectures.* DAG.
+
+    Returns user-attributable GuardViolations (syntax error, disallowed prefix, unknown community
+    module, or closure limit exceeded). Callers must separately check repo snapshot availability
+    (HTTP 503) before treating an unmerged community module as a permanent user error (HTTP 422).
+    """
+    violations: list[GuardViolation] = []
+    external_roots: list[str] = []
+    external_root_set: set[str] = set()
+    uses_grh = False
+
+    for raw_imp in statement_imports:
+        imp = raw_imp.strip() if isinstance(raw_imp, str) else ""
+        if not imp or imp != raw_imp or not MODULE_NAME_RE.match(imp):
+            violations.append(
+                GuardViolation(
+                    "<statement_imports>",
+                    "invalid_statement_import",
+                    f"invalid Lean module name in statement_imports: {raw_imp!r}",
+                )
+            )
+            continue
+        if is_base_import(imp):
+            if is_grh_import(imp):
+                uses_grh = True
+            continue
+        if imp.startswith("Conjectures."):
+            if imp not in main_community_graph:
+                violations.append(
+                    GuardViolation(
+                        "<statement_imports>",
+                        "unknown_external_import",
+                        f"external module {imp!r} is not merged in main branch",
+                    )
+                )
+            elif imp not in external_root_set:
+                external_root_set.add(imp)
+                external_roots.append(imp)
+        else:
+            violations.append(
+                GuardViolation(
+                    "<statement_imports>",
+                    "disallowed_import",
+                    f"import {imp!r} is not permitted in statement_imports",
+                )
+            )
+
+    if violations:
+        return StatementImportResolution(
+            ok=False,
+            violations=violations,
+            external_dag={},
+            uses_grh=uses_grh,
+            has_community_deps=bool(external_roots),
+        )
+
+    external_dag: dict[str, list[str]] = {}
+    ext_seen: set[str] = set()
+    ext_stack = list(external_roots)
+    while ext_stack:
+        cur = ext_stack.pop()
+        if cur in ext_seen:
+            continue
+        ext_seen.add(cur)
+        all_cur_imps = main_community_graph.get(cur, [])
+        if not uses_grh and any(is_grh_import(imp) for imp in all_cur_imps):
+            uses_grh = True
+        deps = [d for d in all_cur_imps if d.startswith("Conjectures.") and d in main_community_graph]
+        external_dag[cur] = deps
+        for d in deps:
+            if d not in ext_seen:
+                ext_stack.append(d)
+
+    if len(external_dag) > MAX_EXTERNAL_CLOSURE:
+        return StatementImportResolution(
+            ok=False,
+            violations=[
+                GuardViolation(
+                    "<statement_imports>",
+                    "external_closure_exceeded",
+                    f"transitive external Conjectures.* closure is {len(external_dag)} > {MAX_EXTERNAL_CLOSURE}",
+                )
+            ],
+            external_dag={},
+            uses_grh=uses_grh,
+            has_community_deps=bool(external_dag),
+        )
+
+    return StatementImportResolution(
+        ok=True,
+        violations=[],
+        external_dag=external_dag,
+        uses_grh=uses_grh,
+        has_community_deps=bool(external_dag),
+    )
 
 
 def validate_statement_text(statement: str) -> list[GuardViolation]:

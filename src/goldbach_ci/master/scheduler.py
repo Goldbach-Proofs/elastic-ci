@@ -289,6 +289,7 @@ class MasterRuntime:
             dep_compile_timeout_s=base.dep_compile_timeout_s,
             compile_timeout_s=base.compile_timeout_s,
             replay_timeout_s=base.replay_timeout_s,
+            statement_timeout_s=base.statement_timeout_s,
             job_timeout_s=base.job_timeout_s,
             fsize_mb=base.fsize_mb,
         )
@@ -606,6 +607,11 @@ class MasterRuntime:
             await asyncio.to_thread(self.repo.sync_and_scan)
         return archived_count
 
+    def prune_unused_pins(self) -> int:
+        """Prune bare-git commit pins no longer referenced by any active job."""
+        active = self.store.list_active_pinned_shas()
+        return self.repo.prune_pins(active)
+
     async def _hygiene_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -615,6 +621,9 @@ class MasterRuntime:
                     for f in logs_dir.glob("*.log"):
                         if f.stat().st_mtime < cutoff:
                             f.unlink(missing_ok=True)
+                pruned = await asyncio.to_thread(self.prune_unused_pins)
+                if pruned:
+                    LOG.info("Pruned %d unused commit pin ref(s) from proof-repo mirror", pruned)
             except Exception:
                 LOG.exception("Disk hygiene error")
             await self._sleep(3600)

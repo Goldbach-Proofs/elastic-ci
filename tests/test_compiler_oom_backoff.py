@@ -398,7 +398,7 @@ async def test_user_compile_profile_enforces_ceiling_without_stepup_overshoot(tm
     )
     assert res.ok is True
     assert res.final_profile == (2, 1)
-    assert any("[PROFILE] user compile_profile=2j1t" in l for l in logs)
+    assert any("[PROFILE] user compile_profile=2j1t" in line for line in logs)
 
 
 def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:

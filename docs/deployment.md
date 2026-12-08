@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`4.0.4`) — 生产部署、可控超售扩容与运维交接指南
+# Goldbach Elastic CI v4 (`4.2.6`) — 生产部署、可控超售扩容与运维交接指南
 
 本指南面向生产运维与交接，完整覆盖：
 1. **全新生产部署**（Master + 多实例 `standard` / `grh` Worker + 阿里云 OSS + Nginx TLS + GitHub Merge Train）
@@ -14,14 +14,15 @@
 | 节点角色 | 必需组件 | 说明 |
 | --- | --- | --- |
 | **Master** | Linux (systemd)、`uv`（自动安装 Python 3.14）、`git`、Nginx（生产 TLS） | 无需安装 Node.js、Lean、Docker 或 Jenkins |
-| **Worker** | Linux (cgroup v2 + systemd)、`uv`、`lean` `v4.36.0`、`leck` / `leck-worker`、只读 Mathlib + GRH Base 快照目录 | 无需 Git/GitHub Token、OSS AK/SK 或 Node.js |
+| **Worker** | Linux (cgroup v2 + systemd)、`uv`、`lean` `v4.36.0`、`leck` / `leck-worker` (`>= 0.4.0`)、只读 Mathlib + GRH Base 快照目录 | 无需 Git/GitHub Token、OSS AK/SK 或 Node.js |
 
 部署前核对宿主机基础环境：
 
 ```bash
 stat -fc %T /sys/fs/cgroup     # 期望输出: cgroup2fs
 lean --version                 # 期望包含: 4.36.0
-leck --version                 # 期望 >= 0.3.6
+leck --version                 # 期望 >= 0.4.0
+leck goal --help               # 期望支持 `leck goal` 与 `leck goal warm`
 command -v leck-worker
 ```
 
@@ -38,8 +39,8 @@ sudo bash scripts/bootstrap.sh all    # 纯 Master 可传 master，纯 Worker �
 
 `bootstrap.sh` 会自动完成：
 - 安装 `uv`（若缺失）并执行 `uv sync --frozen` 创建 `/opt/goldbach-ci-v4/.venv`（Python 3.14）；
-- 创建配置与运行时目录：`/etc/goldbach-ci-v4/workers`、`/var/lib/goldbach-ci-v4/{logs,storage,work,cache,base}`；
-- 创建无登录沙箱用户 `goldbach-sandbox`，并预建 `/var/lib/goldbach-ci-v4/cache/leck/{records,objects}`（设置 `0777` 权限以兼容 `root` Worker 与 `goldbach-sandbox` `leck` 双向读写）。
+- 创建配置与运行时目录：`/etc/goldbach-ci-v4/workers`、`/var/lib/goldbach-ci-v4/{logs,storage,work,cache,base,goal-env}`；
+- 创建无登录沙箱用户 `goldbach-sandbox`，并预建 `/var/lib/goldbach-ci-v4/cache/leck/{records,objects}`（设置 `0777` 权限以兼容 `root` Worker 与 `goldbach-sandbox` `leck` 双向读写）；`/var/lib/goldbach-ci-v4/goal-env` 保持 `root:root 0755`，由宿主机 Worker 启动时预热 Mathlib 环境快照并只读挂载给题面沙箱。
 
 安装 systemd 服务单元：
 
@@ -88,12 +89,18 @@ sudo chmod 600 /etc/goldbach-ci-v4/master.env
 - `[cache]`：`remote_sync = true`、`max_artifact_upload_mb = 1024`
 - `[github_sync]`：`enabled = true`、`repo = "CGandGameEngineLearner/goldbach-proofs"`、`target_branch = "main"`、`dry_run = false`
 
-**四段独立超时预算与资源配额（`4.0.4` 现网生产标准，已与 Web 站内公告及 CLI 提示对齐）**：
+**五段独立超时预算与资源配额（`4.2.6` 现网生产标准，已与 Web 站内公告及 CLI 提示对齐）**：
 
-| 档位 | CPU / RAM | `cache_fetch` | `dep_compile` | `compile` | `replay` | `job_timeout` | `fsize_mb` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `standard` | `6C / 32G` | `300s` (5m) | `5400s` (90m) | `5400s` (90m) | `5400s` (90m) | `16200s` (270m) | `1024 MiB` |
-| `grh` | `16C / 48G` | `300s` (5m) | `5400s` (90m) | `5400s` (90m) | `5400s` (90m) | `16200s` (270m) | `1024 MiB` |
+| 档位 | CPU / RAM | `cache_fetch` | `dep_compile` | `compile` | `replay` | `statement` | `job_timeout` | `fsize_mb` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `statement` | `4C / 16G` | `120s` (2m) | `600s` (10m) | `300s` (5m) | `300s` (5m) | `120s` (2m) | `900s` (15m) | `512 MiB` |
+| `standard` | `8C / 32G` | `300s` (5m) | `5400s` (90m) | `7200s` (120m) | `7200s` (120m) | `120s` (2m) | `21600s` (360m) | `1024 MiB` |
+| `grh` | `16C / 64G` | `300s` (5m) | `5400s` (90m) | `10800s` (180m) | `10800s` (180m) | `120s` (2m) | `28800s` (480m) | `1024 MiB` |
+
+> **题面核验（`check_statement`，`4.2.6+`）路由与执行约定**：
+> - **按实际依赖自动分档**：纯基础库（如 `Mathlib` / `ResearchSupport.Defs`）优先走 `statement`（无在线节点时回落 `grh` 或 `standard`）；带普通社区依赖（`Conjectures.*` 且不传递导入 GRH）走 `standard`（若开启 `route_all_to_grh = true` 则统一走 `grh` 避免滞留）；直接或间接导入 GRH 基础库（`Main` / `Statements` / `Lib.*` / `New.*`）走 `grh`；
+> - **提交 SHA 锁定回源**：入队时记录 `target_main_sha` 并在本地 bare 镜像保留 `refs/goldbach-ci/pins/<sha>`，直至关联作业终态后再由清理循环回收；
+> - **Leck 题面核验与只读快照**：统一调用 `leck goal`（`>= v0.4.0`，官方发布包 `leck-v0.4.0-x86_64-unknown-linux-gnu.tar.gz` SHA-256 `d14ca6df4586629bf10e30bd8e939f1f81d33e49c41f4a837ea1597e0b325c55`），宿主机启动时自动将纯 Mathlib 环境预热到 `/var/lib/goldbach-ci-v4/goal-env`（`root:root 0755`），题面沙箱严格以只读方式挂载；新版 `leck` 与 `leck-worker` 建议按版本目录并存安装（如 `/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/{leck,leck-worker}`），切流时不覆盖在途作业使用的旧二进制。
 
 > **沙箱内核级硬限（自 `4.0.2` / `4.0.3` 内置，无需手配）**：
 > - **128 MiB 栈上限**：`systemd-run` 显式设置 `LimitSTACK=134217728`（消除 Linux/systemd 默认 8 MiB 主线程栈对深层 `@Nat.rec` / `decide +kernel` 的栈溢出），Lean 统一传入 `--tstack=131072`，Leck 内核重放统一注入 `RUST_MIN_STACK=134217728`；

@@ -402,6 +402,16 @@ class MasterStore:
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return dict(row) if row else None
 
+    def list_active_pinned_shas(self) -> set[str]:
+        """Return distinct `target_main_sha` values still referenced by non-terminal jobs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT target_main_sha FROM jobs "
+                "WHERE status IN ('queued', 'running') "
+                "AND target_main_sha IS NOT NULL AND target_main_sha != ''"
+            ).fetchall()
+            return {str(r["target_main_sha"]) for r in rows}
+
     def lease_next_job(
         self,
         *,
@@ -447,8 +457,11 @@ class MasterStore:
             lease_token = uuid.uuid4().hex
             new_attempt = int(row["attempt"]) + 1
             lease_exp = now_ts + lease_timeout_s
+            has_ext_deps = bool(row["external_dag_json"] and row["external_dag_json"] != "{}")
             init_phase = {
-                JobKind.CHECK_STATEMENT.value: JobPhase.CHECKING_STATEMENT.value,
+                JobKind.CHECK_STATEMENT.value: (
+                    JobPhase.FETCHING_CACHE.value if has_ext_deps else JobPhase.CHECKING_STATEMENT.value
+                ),
                 JobKind.BUILD_BASE_SNAPSHOT.value: JobPhase.BUILDING_BASE.value,
             }.get(row["kind"], JobPhase.FETCHING_BUNDLE.value)
             self._conn.execute(

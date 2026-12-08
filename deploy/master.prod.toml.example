@@ -16,28 +16,41 @@ log_retention_days = 30
 bundle_retention_days = 7
 grh_tier = "grh"
 statement_tier = "statement"
-# 开启后所有证明/反驳任务统一路由到 grh 档位（16C/64G）；check_statement 仍优先路由到 statement 档位供出题组验题
+# 开启后所有证明/反驳及带社区依赖的题面核验统一路由到 grh 档位（16C/64G）；纯基础库 check_statement 仍优先路由到 statement 档位供出题组秒级验题
 route_all_to_grh = true
+
+[tiers.statement]
+cpus = 4
+memory_mb = 16384
+cache_fetch_timeout_s = 120
+dep_compile_timeout_s = 600
+compile_timeout_s = 300
+replay_timeout_s = 300
+statement_timeout_s = 120
+job_timeout_s = 900
+fsize_mb = 512
 
 [tiers.standard]
 cpus = 8
 memory_mb = 32768
-# 四段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（5m 拉取 / 90m 冷依赖 / 120m 源码编译 / 120m 内核复核 / 360m 总硬限）
+# 五段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（5m 拉取 / 90m 冷依赖 / 120m 源码编译 / 120m 内核复核 / 2m 题面核验 / 360m 总硬限）
 cache_fetch_timeout_s = 300
 dep_compile_timeout_s = 5400
 compile_timeout_s = 7200
 replay_timeout_s = 7200
+statement_timeout_s = 120
 job_timeout_s = 21600
 fsize_mb = 1024
 
 [tiers.grh]
 cpus = 16
 memory_mb = 65536
-# GRH 档位对齐现网 16C/64G 与 90m 冷依赖 / 180m 源码编译 / 180m 内核复核 / 480m(8h) 总硬限
+# GRH 档位对齐现网 16C/64G 与 90m 冷依赖 / 180m 源码编译 / 180m 内核复核 / 2m 题面核验 / 480m(8h) 总硬限
 cache_fetch_timeout_s = 300
 dep_compile_timeout_s = 5400
 compile_timeout_s = 10800
 replay_timeout_s = 10800
+statement_timeout_s = 120
 job_timeout_s = 28800
 fsize_mb = 1024
 

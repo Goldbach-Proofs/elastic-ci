@@ -266,9 +266,17 @@ const ERROR_LABELS: Record<string, { label: string; infra: boolean }> = {
   static_guard_failed: { label: "静态守卫拦截", infra: false },
   oom_killed: { label: "提交编译 OOM", infra: true },
   dep_compile_oom: { label: "冷依赖编译 OOM", infra: true },
+  dep_compile_error: { label: "官方依赖编译失败", infra: true },
   compile_timeout: { label: "提交编译超时", infra: true },
   dep_compile_timeout: { label: "冷依赖编译超时", infra: true },
   replay_timeout: { label: "Leck 内核重放超时", infra: true },
+  statement_timeout: { label: "题面核验超时", infra: true },
+  statement_oom: { label: "题面核验 OOM", infra: true },
+  statement_resource_exhausted: { label: "题面展开资源耗尽", infra: true },
+  statement_import_error: { label: "题面导入解析异常", infra: true },
+  statement_setup_error: { label: "题面核验环境异常", infra: true },
+  statement_worker_error: { label: "Leck 题面 Worker 异常", infra: true },
+  source_revision_unavailable: { label: "锁定提交源码不可用", infra: true },
   cache_fetch_timeout: { label: "缓存/源码下载超时", infra: true },
   job_timeout: { label: "整单硬超时", infra: true },
   worker_exception: { label: "Worker 内部异常", infra: true },
@@ -899,7 +907,7 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.1.0" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.2.6" }}</span>
       </div>
       <nav class="tabs">
         <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">
@@ -1258,7 +1266,8 @@ onUnmounted(() => {
                       <span v-if="w.active_job_file_count > 0" style="color: var(--muted)"> ({{ w.active_job_file_count }}f)</span>
                     </div>
                     <div class="sub">
-                      {{ w.active_stage }} {{ w.active_progress }}
+                      <span class="badge b-muted" style="margin-right: 4px">{{ w.active_stage }}</span>
+                      <span v-if="w.active_progress">{{ w.active_progress }}</span>
                       <span
                         v-if="w.active_stage === 'replaying' && w.active_job_compiled_at"
                         style="margin-left: 4px"

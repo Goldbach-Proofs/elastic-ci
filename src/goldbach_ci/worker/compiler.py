@@ -176,6 +176,7 @@ class DagCompiler:
         limits: ResourceLimits,
         log_fn: Callable[[str], None],
         progress_fn: Callable[[int, int, str], None] | None = None,
+        profile_fn: Callable[[int, int], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         skip_modules: set[str] | None = None,
         is_dependency_phase: bool = False,
@@ -238,6 +239,8 @@ class DagCompiler:
             eff_j = max(1, min(req_j, remaining_count))
             eff_t = max(1, req_t)
             final_profile = (eff_j, eff_t)
+            if profile_fn is not None:
+                profile_fn(eff_j, eff_t)
             shared_mem_mb = max(512, limits.memory_mb)
             per_proc_cpus = min(limits.cpus, max(1.0, float(eff_t)))
 
@@ -359,10 +362,11 @@ class DagCompiler:
                         f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)}  "
                         f"exit={res.returncode}\n{diag}"
                     )
+                    err_code = "dep_compile_error" if is_dependency_phase else "compile_error"
                     return (
                         mod,
                         None,
-                        "compile_error",
+                        err_code,
                         f"lean compile failed on {mod}: {diag}",
                         res.peak_mem_mb,
                         res.peak_ram_mb,
