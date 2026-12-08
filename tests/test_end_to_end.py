@@ -607,6 +607,16 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert (await client.post("/api/admin/v1/jobs/job-b1/cancel", json={"reason": "x"})).status_code == 401
 
         # 6. Master startup / stall lease grace protects active running jobs from false reaping
+        # First lease picks up Charlie's still-queued job-c1 (which was NOT cancelled on Bob's accept!)
+        lease_c1 = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w2_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_c1["job_id"] == "job-c1"
+
         assert (await submit_job(client, "job-grace-1", "dave")).status_code == 202
         lease_d = (
             await client.post(
