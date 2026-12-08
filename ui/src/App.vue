@@ -1037,8 +1037,27 @@ onUnmounted(() => {
                 <td><span class="badge" :class="badgeClass(w.status)">{{ w.status }}</span></td>
                 <td class="mono">
                   <template v-if="w.active_job_id">
-                    <button class="link-btn" @click="openJob(w.active_job_id)">{{ w.active_job_id }}</button>
-                    <div class="sub">{{ w.active_stage }} {{ w.active_progress }}</div>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <button class="link-btn" @click="openJob(w.active_job_id)">{{ w.active_job_id }}</button>
+                      <span
+                        v-if="w.active_job_started_at"
+                        class="badge"
+                        :class="(nowMs - Date.parse(w.active_job_started_at)) >= 3600000 ? 'b-warn' : 'b-muted'"
+                        :title="`任务开始于 ${fmtTime(w.active_job_started_at)}`"
+                      >
+                        已跑 {{ fmtElapsed(w.active_job_started_at) }}
+                      </span>
+                    </div>
+                    <div class="sub">
+                      {{ w.active_stage }} {{ w.active_progress }}
+                      <span
+                        v-if="w.active_stage === 'replaying' && w.active_job_compiled_at"
+                        style="margin-left: 4px"
+                        :title="`编译完成进入 Leck 重放于 ${fmtTime(w.active_job_compiled_at)}`"
+                      >
+                        · 重放 {{ fmtElapsed(w.active_job_compiled_at) }}
+                      </span>
+                    </div>
                   </template>
                   <span v-else class="sub">空闲</span>
                 </td>

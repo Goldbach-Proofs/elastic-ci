@@ -842,7 +842,14 @@ class MasterStore:
 
     def list_workers(self, tier_limits: dict[str, ResourceLimits] | None = None) -> list[WorkerView]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM workers ORDER BY tier, worker_id").fetchall()
+            rows = self._conn.execute(
+                """
+                SELECT w.*, j.started_at AS active_job_started_at, j.compiled_at AS active_job_compiled_at
+                FROM workers w
+                LEFT JOIN jobs j ON j.job_id = w.active_job_id
+                ORDER BY w.tier, w.worker_id
+                """
+            ).fetchall()
         views: list[WorkerView] = []
         for r in rows:
             tcfg = tier_limits.get(r["tier"]) if tier_limits else None
@@ -895,6 +902,8 @@ class MasterStore:
                     worker_swap_limit_mb=int(r["worker_swap_limit_mb"] or 0),
                     active_sandboxes=int(r["active_sandboxes"] or 0),
                     active_job_id=r["active_job_id"],
+                    active_job_started_at=parse_dt(r["active_job_started_at"]),
+                    active_job_compiled_at=parse_dt(r["active_job_compiled_at"]),
                     active_stage=r["active_stage"],
                     active_progress=r["active_progress"],
                     jobs_completed=int(r["jobs_completed"]),

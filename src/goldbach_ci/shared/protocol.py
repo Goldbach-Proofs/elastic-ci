@@ -540,6 +540,8 @@ class WorkerView(BaseModel):
     worker_swap_limit_mb: int = 0
     active_sandboxes: int = 0
     active_job_id: str | None = None
+    active_job_started_at: datetime | None = None
+    active_job_compiled_at: datetime | None = None
     active_stage: str
     active_progress: str
     jobs_completed: int
