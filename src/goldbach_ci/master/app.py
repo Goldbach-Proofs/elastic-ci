@@ -150,10 +150,9 @@ def create_app(
     async def prometheus_metrics() -> Response:
         return PlainTextResponse(runtime.export_prometheus_metrics(), media_type="text/plain; version=0.0.4")
 
-    # ── Pathway 1: Web <-> Master (/ci/v4/*, with /ci/v2/* alias) ─────
+    # ── Pathway 1: Web <-> Master (/ci/v4/*) ─────────────────────────
 
     @app.post("/ci/v4/jobs", dependencies=[Depends(require_web)])
-    @app.post("/ci/v2/jobs", dependencies=[Depends(require_web)], include_in_schema=False)
     async def submit_job(
         meta: str = Form(...),
         bundle: UploadFile | None = File(default=None),
@@ -281,12 +280,6 @@ def create_app(
         return JSONResponse(status_code=202 if created else 200, content=resp.model_dump(mode="json"))
 
     @app.get("/ci/v4/jobs/{job_id}", dependencies=[Depends(require_web)], response_model=JobDetailResponse)
-    @app.get(
-        "/ci/v2/jobs/{job_id}",
-        dependencies=[Depends(require_web)],
-        response_model=JobDetailResponse,
-        include_in_schema=False,
-    )
     async def web_get_job(job_id: str) -> JobDetailResponse:
         detail = master_store.get_job_detail(job_id)
         if detail is None:
@@ -294,12 +287,6 @@ def create_app(
         return detail
 
     @app.get("/ci/v4/jobs/{job_id}/log", dependencies=[Depends(require_web)], response_model=JobLogReadResponse)
-    @app.get(
-        "/ci/v2/jobs/{job_id}/log",
-        dependencies=[Depends(require_web)],
-        response_model=JobLogReadResponse,
-        include_in_schema=False,
-    )
     async def web_get_job_log(
         job_id: str,
         offset: int = Query(default=0, ge=0),
@@ -319,12 +306,6 @@ def create_app(
         )
 
     @app.post("/ci/v4/jobs/{job_id}/cancel", dependencies=[Depends(require_web)], response_model=JobCancelResponse)
-    @app.post(
-        "/ci/v2/jobs/{job_id}/cancel",
-        dependencies=[Depends(require_web)],
-        response_model=JobCancelResponse,
-        include_in_schema=False,
-    )
     async def web_cancel_job(job_id: str, req: JobCancelRequest) -> JobCancelResponse:
         row, cancelled = master_store.cancel_job(job_id, req.reason)
         if row is None:

@@ -32,20 +32,19 @@ elastic-ci/
 ├── uv.lock                         # 锁定的可复现依赖树
 ├── src/goldbach_ci/
 │   ├── __init__.py                 # __version__ = "4.0.4"
-│   ├── cli.py                      # 统一 CLI：`goldbach-ci master|worker ...`（含 import-legacy-cache）
+│   ├── cli.py                      # 统一 CLI：`goldbach-ci master|worker ...`
 │   ├── shared/
 │   │   ├── protocol.py             # 全系统 Pydantic v2 契约（含 PublicStatusResponse 24h 聚合分析）
 │   │   ├── config.py               # TOML + ENV 配置加载器（默认路径全部隔离在 goldbach-ci-v4）
 │   │   ├── policy.py               # Policy v4 静态预检（tar.gz、128KiB、<=64 文件、深度<=3、主干依赖闭包<=32）
 │   │   └── hashing.py              # SHA-256、MD5-B64、DAG 传递 cache_key、Webhook/LocalStorage HMAC
 │   ├── master/
-│   │   ├── app.py                  # FastAPI：/ci/v4/*（+ /ci/v2/* 别名）、/api/worker/v1/*、/api/public/v1/status、/api/admin/v1/*、SPA
+│   │   ├── app.py                  # FastAPI：/ci/v4/*、/api/worker/v1/*、/api/public/v1/status、/api/admin/v1/*、SPA
 │   │   ├── db.py                   # SQLite WAL（5+1 表）、服务端分页搜索、24h 吞吐/错误归因/四段耗时聚合
 │   │   ├── scheduler.py            # 长轮询唤醒、租约回收、Outbox 指数退避回调、Git 60s 轮询、Merge Train、repo-path 对象键
 │   │   ├── git_repo.py             # GitHubAppAuth (.pem RS256)、bare proof-repo.git、batch 读源码、PR 批量合入
-│   │   ├── legacy_cache.py         # 只读导入旧版 mirror.sqlite（OSS 零拷贝）+ /var/cache/goldbach-lean-deps（硬链接）
 │   │   ├── jwt_auth.py             # 无状态 HS256 JWT 签发与校验（含 trust 闸门）
-│   │   ├── storage.py              # LocalStorage / OssStorage（对 maintenance/ 老键零拷贝透传 + CopyObject）
+│   │   ├── storage.py              # LocalStorage / OssStorage（repo-path 标准前缀读写与预签名）
 │   │   ├── preflight.py            # Master Fail-Fast 预检（OSS 探针 + GitHub App 写权限探针）
 │   │   └── static/                 # Vue 3 预编译静态产物（随仓提交）
 │   └── worker/

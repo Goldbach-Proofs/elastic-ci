@@ -1,23 +1,15 @@
-"""Unit tests for repo-path OSS layout, paired Leck bundles, trust gating, and legacy mirror.sqlite importer."""
+"""Unit tests for repo-path OSS layout, paired Leck bundles, trust gating, and local shared cache."""
 
 from __future__ import annotations
 
 import hashlib
 import io
 import json
-import sqlite3
 import tarfile
 from pathlib import Path
 
-import pytest
-
 from goldbach_ci.master.db import MasterStore
 from goldbach_ci.master.git_repo import ProofRepoManager
-from goldbach_ci.master.legacy_cache import (
-    compute_legacy_context,
-    compute_legacy_dep_key,
-    import_legacy_mirror_cache,
-)
 from goldbach_ci.master.scheduler import MasterRuntime
 from goldbach_ci.master.storage import LocalStorage, OssStorage
 from goldbach_ci.shared.config import MasterConfig
@@ -45,7 +37,7 @@ def test_repo_path_cache_storage_key_layout() -> None:
     assert MasterRuntime.cache_storage_key(ArtifactKind.LECK_RECORD, ck) == f"cache/leck/records/{ck}.leck.tar.gz"
 
 
-def test_oss_storage_full_key_legacy_passthrough() -> None:
+def test_oss_storage_full_key_prefixing() -> None:
     oss = OssStorage(
         bucket="ai4s-artifacts-hz-69e8sdcn",
         endpoint="https://oss-cn-hangzhou-internal.aliyuncs.com",
@@ -53,14 +45,13 @@ def test_oss_storage_full_key_legacy_passthrough() -> None:
         access_key_id="dummy-ak",
         access_key_secret="dummy-sk",
     )
-    # Normal CI v4 keys get prefixed
     assert (
         oss._full_key("artifacts/Conjectures/Goldbach/Thm1/abc.olean")
         == "maintenance/goldbach-main/ci-v4/artifacts/Conjectures/Goldbach/Thm1/abc.olean"
     )
-    # Legacy cache-pool keys under maintenance/ pass through untouched (zero-copy read)
-    legacy = "maintenance/goldbach-main/cache-pool/v1/main/" + ("1" * 64) + "/" + ("2" * 64) + ".olean"
-    assert oss._full_key(legacy) == legacy
+    # Already-prefixed keys are not double-prefixed
+    already = "maintenance/goldbach-main/ci-v4/artifacts/Conjectures/Goldbach/Thm1/abc.olean"
+    assert oss._full_key(already) == already
 
 
 def test_baseline_identity_is_machine_portable(tmp_path: Path) -> None:
@@ -181,79 +172,7 @@ def test_leck_upload_grants_restricted_to_trusted_workers(tmp_path: Path) -> Non
     assert [g.kind for g in untrusted_grants] == [ArtifactKind.OLEAN]
 
 
-@pytest.mark.asyncio
-async def test_import_legacy_mirror_cache_matches_and_registers(tmp_path: Path) -> None:
-    # Build synthetic lean_root with lock files and base .oleans
-    lean_root = tmp_path / "base" / "lean"
-    base_lib = lean_root / ".lake" / "build" / "lib" / "lean"
-    (base_lib / "ResearchSupport").mkdir(parents=True)
-    (lean_root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
-    (lean_root / "lake-manifest.json").write_text('{"version":"1.1.0"}\n', encoding="utf-8")
-    (lean_root / "lakefile.toml").write_text('name = "goldbach"\n', encoding="utf-8")
-    (base_lib / "ResearchSupport" / "Defs.olean").write_bytes(b"defs-olean")
-
-    src_a = b"import Mathlib\nimport ResearchSupport.Defs\ntheorem a : True := trivial\n"
-    src_b = b"import Conjectures.CITest.A\ntheorem b : True := a\n"
-
-    # Match live production v3 key formula (build_id = b"goldbach-olean-v3", project-only base scope)
-    ctx = compute_legacy_context(lean_root, b"goldbach-olean-v3", ["ResearchSupport.Defs"])
-    lkey_a = compute_legacy_dep_key(ctx, "Conjectures.CITest.A", src_a, {})
-    lkey_b = compute_legacy_dep_key(ctx, "Conjectures.CITest.B", src_b, {"Conjectures.CITest.A": lkey_a})
-
-    # Build synthetic legacy mirror.sqlite
-    mirror_db = tmp_path / "mirror.sqlite"
-    conn = sqlite3.connect(str(mirror_db))
-    conn.execute("CREATE TABLE artifacts (name TEXT PRIMARY KEY, stamp TEXT, receipt TEXT)")
-    oss_key_a = f"maintenance/goldbach-main/cache-pool/v1/main/{lkey_a}/{'e' * 64}.olean"
-    oss_key_b = f"maintenance/goldbach-main/cache-pool/v1/main/{lkey_b}/{'f' * 64}.olean"
-    conn.execute(
-        "INSERT INTO artifacts VALUES (?, ?, ?)",
-        (f"{lkey_a}.olean", "2026-01-01", json.dumps({"key": oss_key_a, "sha256": "e" * 64, "size": 4096})),
-    )
-    conn.execute(
-        "INSERT INTO artifacts VALUES (?, ?, ?)",
-        (f"{lkey_b}.olean", "2026-01-01", json.dumps({"key": oss_key_b, "sha256": "f" * 64, "size": 8192})),
-    )
-    conn.commit()
-    conn.close()
-
-    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
-    stats = await import_legacy_mirror_cache(
-        store=store,
-        storage=None,
-        mirror_db=mirror_db,
-        lean_root=lean_root,
-        community_sources={
-            "Conjectures.CITest.A": src_a,
-            "Conjectures.CITest.B": src_b,
-            "Conjectures.CITest.Unmatched": b"import Mathlib\ntheorem u : True := trivial\n",
-        },
-    )
-    assert stats.total_modules == 3
-    assert stats.matched == 2
-    assert stats.registered == 2
-    assert stats.unmatched == 1
-    assert stats.total_bytes == 12288
-
-    # Idempotent second run skips already-registered entries
-    stats2 = await import_legacy_mirror_cache(
-        store=store,
-        storage=None,
-        mirror_db=mirror_db,
-        lean_root=lean_root,
-        community_sources={
-            "Conjectures.CITest.A": src_a,
-            "Conjectures.CITest.B": src_b,
-        },
-    )
-    assert stats2.matched == 2
-    assert stats2.registered == 0
-    assert stats2.skipped_existing == 2
-
-
-@pytest.mark.asyncio
-async def test_local_side_by_side_leck_cache_and_legacy_dir_hardlink_reuse(tmp_path: Path) -> None:
-    # 1. Verify SharedLocalCache stores {key}.olean and {key}.leck.tar.gz side-by-side in olean/
+def test_local_side_by_side_leck_cache(tmp_path: Path) -> None:
     cache = SharedLocalCache(tmp_path / "worker-cache")
     ck = "9" * 64
     p_olean = cache.put_bytes(ArtifactKind.OLEAN, ck, b"olean-bytes")
@@ -263,44 +182,3 @@ async def test_local_side_by_side_leck_cache_and_legacy_dir_hardlink_reuse(tmp_p
     assert p_leck.name == f"{ck}.leck.tar.gz"
     # Live Leck records/ directory stays completely unpolluted
     assert list(cache.leck_records_dir.iterdir()) == []
-
-    # 2. Verify local legacy /var/cache/goldbach-lean-deps reuse via hardlink (zero mirror.sqlite required!)
-    lean_root = tmp_path / "base" / "lean"
-    base_lib = lean_root / ".lake" / "build" / "lib" / "lean"
-    (base_lib / "ResearchSupport").mkdir(parents=True)
-    (lean_root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
-    (lean_root / "lake-manifest.json").write_text('{"version":"1.1.0"}\n', encoding="utf-8")
-    (lean_root / "lakefile.toml").write_text('name = "goldbach"\n', encoding="utf-8")
-    (base_lib / "ResearchSupport" / "Defs.olean").write_bytes(b"defs-olean")
-
-    src_a = b"import Mathlib\nimport ResearchSupport.Defs\ntheorem a : True := trivial\n"
-    image = "docker.m.daocloud.io/jenkins/jenkins@sha256:testimage"
-    bid = f"goldbach-olean-v2:{image}:6".encode()
-    ctx = compute_legacy_context(lean_root, bid, ["ResearchSupport.Defs"])
-    lkey_a = compute_legacy_dep_key(ctx, "Conjectures.CITest.LocalHit", src_a, {})
-
-    legacy_dir = tmp_path / "legacy-deps"
-    legacy_dir.mkdir()
-    legacy_file = legacy_dir / f"{lkey_a}.olean"
-    legacy_file.write_bytes(b"prebuilt-167gb-style-olean")
-
-    target_cache = tmp_path / "v4-cache"
-    st = await import_legacy_mirror_cache(
-        store=None,
-        storage=None,
-        mirror_db=None,
-        lean_root=lean_root,
-        community_sources={"Conjectures.CITest.LocalHit": src_a},
-        legacy_images=(image,),
-        legacy_threads=(6,),
-        local_legacy_dir=legacy_dir,
-        target_local_cache=target_cache,
-    )
-    assert st.local_matched == 1
-    assert st.local_linked == 1
-    linked = list((target_cache / "olean").glob("*.olean"))
-    assert len(linked) == 1
-    assert linked[0].read_bytes() == b"prebuilt-167gb-style-olean"
-    # Hardlink preserves same inode (zero extra disk space)
-    assert linked[0].stat().st_ino == legacy_file.stat().st_ino
-

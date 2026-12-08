@@ -128,7 +128,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
             "harness_version": "1.0",
         }
         sub_resp = await client.post(
-            "/ci/v2/jobs",
+            "/ci/v4/jobs",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             data={"meta": json.dumps(meta)},
             files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
@@ -140,7 +140,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
 
         # Idempotent re-submit returns 200 without duplicating
         dup_resp = await client.post(
-            "/ci/v2/jobs",
+            "/ci/v4/jobs",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             data={"meta": json.dumps(meta)},
             files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
@@ -166,7 +166,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
 
         # 4. Verify job detail (via Web & Admin), phase/compiled_at, metrics, archive_status=pending, and streamed log
         web_detail_resp = await client.get(
-            "/ci/v2/jobs/job-e2e-001",
+            "/ci/v4/jobs/job-e2e-001",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
         )
         assert web_detail_resp.status_code == 200
@@ -182,7 +182,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         assert detail["metrics"]["compile_ms"] > 0
 
         log_resp = await client.get(
-            "/ci/v2/jobs/job-e2e-001/log?offset=0",
+            "/ci/v4/jobs/job-e2e-001/log?offset=0",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
         )
         assert log_resp.status_code == 200
@@ -204,7 +204,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         tok2 = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-2", tier="standard", trust=TrustLevel.TRUSTED)
         meta2 = dict(meta, job_id="job-e2e-002")
         sub2 = await client.post(
-            "/ci/v2/jobs",
+            "/ci/v4/jobs",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             data={"meta": json.dumps(meta2)},
             files={"bundle": ("TaskDemo.tar.gz", archive, "application/gzip")},
@@ -259,7 +259,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
             "submitted_at": datetime.now(UTC).isoformat(),
         }
         r_auto = await client.post(
-            "/ci/v2/jobs",
+            "/ci/v4/jobs",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             data={"meta": json.dumps(grh_meta)},
             files={"bundle": ("GrhAuto.tar.gz", grh_arc, "application/gzip")},
@@ -269,7 +269,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
         assert r_auto.json()["uses_grh"] is True
         # Cancel job-grh-auto so the next grh lease picks job-grh-only deterministically
         await client.post(
-            "/ci/v2/jobs/job-grh-auto/cancel",
+            "/ci/v4/jobs/job-grh-auto/cancel",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             json={"reason": "done_checking_routing"},
         )
@@ -287,7 +287,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
             "submitted_at": datetime.now(UTC).isoformat(),
         }
         r = await client.post(
-            "/ci/v2/jobs",
+            "/ci/v4/jobs",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             data={"meta": json.dumps(meta)},
         )
@@ -323,7 +323,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
         )
         assert ph_ok.status_code == 200
         live_detail = (
-            await client.get("/ci/v2/jobs/job-grh-only", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
+            await client.get("/ci/v4/jobs/job-grh-only", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
         ).json()
         assert live_detail["phase"] == "compiling"
         assert live_detail["phase_detail"] == "1/2 (M01)"
@@ -363,7 +363,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
         lease2 = r_grh2.json()["lease_token"]
 
         c_resp = await client.post(
-            "/ci/v2/jobs/job-grh-only/cancel",
+            "/ci/v4/jobs/job-grh-only/cancel",
             headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
             json={"reason": "superseded"},
         )

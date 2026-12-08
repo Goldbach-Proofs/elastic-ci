@@ -66,40 +66,6 @@ def main(argv: list[str] | None = None) -> int:
     m_tok.add_argument("--trust", choices=("trusted", "untrusted"), default="trusted")
     m_tok.add_argument("--days", type=int, default=180)
 
-    m_imp = master_sub.add_parser(
-        "import-legacy-cache",
-        help="Import legacy OSS/local .olean cache (mirror.sqlite and/or /var/cache/goldbach-lean-deps) into CI v4",
-    )
-    m_imp.add_argument("--config", help="Path to master.toml")
-    m_imp.add_argument(
-        "--mirror-db",
-        help="Read-only path to legacy mirror.sqlite (e.g. /var/lib/goldbach-ci-cache-mirror/mirror.sqlite)",
-    )
-    m_imp.add_argument(
-        "--local-legacy-dir",
-        help="Read-only path to legacy local .olean dir (e.g. /var/cache/goldbach-lean-deps)",
-    )
-    m_imp.add_argument(
-        "--target-local-cache",
-        help="Target CI v4 worker cache dir to hardlink/copy matched .oleans into (e.g. /var/lib/goldbach-ci-v4/cache)",
-    )
-    m_imp.add_argument(
-        "--copy-local",
-        action="store_true",
-        help="Copy files instead of hardlinking when populating --target-local-cache",
-    )
-    m_imp.add_argument("--base-dir", required=True, help="Path to base proof dir containing lean/")
-    m_imp.add_argument(
-        "--sources-dir",
-        help="Optional directory containing lean/Conjectures/*.lean (defaults to <base-dir>/lean or proof-repo.git)",
-    )
-    m_imp.add_argument("--dry-run", action="store_true", help="Compute hit rate without modifying DB, OSS, or disk")
-    m_imp.add_argument(
-        "--oss-copy",
-        action="store_true",
-        help="Also server-side CopyObject matched .oleans into CI v4 repo-path OSS keys",
-    )
-
     # ── worker subcommands ────────────────────────────────────────────
     worker_p = sub.add_parser("worker", help="CI Worker commands")
     worker_sub = worker_p.add_subparsers(dest="action", required=True)
@@ -145,71 +111,6 @@ def main(argv: list[str] | None = None) -> int:
                 master_url=cfg.public_url,
             )
             print(res.env_snippet, end="")
-            return 0
-
-        if args.action == "import-legacy-cache":
-            from .master.db import MasterStore
-            from .master.git_repo import ProofRepoManager
-            from .master.legacy_cache import import_legacy_mirror_cache
-            from .master.storage import build_storage
-            from .shared.policy import module_from_relpath
-
-            if not args.mirror_db and not args.local_legacy_dir:
-                print("ERROR: specify at least one of --mirror-db or --local-legacy-dir", file=sys.stderr)
-                return 1
-
-            base_lean = Path(args.base_dir) / "lean"
-            sources: dict[str, bytes] = {}
-            if args.sources_dir:
-                src_root_lean = Path(args.sources_dir)
-                if (src_root_lean / "lean" / "Conjectures").is_dir():
-                    src_root_lean = src_root_lean / "lean"
-                conjectures_dir = src_root_lean / "Conjectures"
-                if conjectures_dir.is_dir():
-                    for p in sorted(conjectures_dir.rglob("*.lean")):
-                        rel = "lean/" + p.relative_to(src_root_lean).as_posix()
-                        sources[module_from_relpath(rel)] = p.read_bytes()
-            elif cfg.github_sync.enabled and Path(cfg.github_sync.local_git_dir, "HEAD").is_file():
-                # Prefer live synced proof-repo.git (contains newest merged modules, single batched git read)
-                repo = ProofRepoManager(cfg.github_sync)
-                sources = repo.read_all_local_sources()
-            else:
-                conjectures_dir = base_lean / "Conjectures"
-                if conjectures_dir.is_dir():
-                    for p in sorted(conjectures_dir.rglob("*.lean")):
-                        rel = "lean/" + p.relative_to(base_lean).as_posix()
-                        sources[module_from_relpath(rel)] = p.read_bytes()
-
-            store = MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
-            storage = build_storage(cfg) if cfg.storage.backend == "oss" else None
-            try:
-                snap_id = store.get_kv("target_base_snapshot_id") or ""
-                st = asyncio.run(
-                    import_legacy_mirror_cache(
-                        store=store,
-                        storage=storage,
-                        mirror_db=Path(args.mirror_db) if args.mirror_db else None,
-                        lean_root=base_lean,
-                        community_sources=sources,
-                        base_snapshot_id=snap_id,
-                        dry_run=args.dry_run,
-                        oss_copy=args.oss_copy,
-                        local_legacy_dir=Path(args.local_legacy_dir) if args.local_legacy_dir else None,
-                        target_local_cache=Path(args.target_local_cache) if args.target_local_cache else None,
-                        copy_local=args.copy_local,
-                    )
-                )
-            finally:
-                store.close()
-            print(
-                f"Legacy cache import ({'dry-run' if args.dry_run else 'applied'}): "
-                f"oss_matched={st.matched}/{st.total_modules} registered={st.registered} "
-                f"skipped_existing={st.skipped_existing} copied_on_oss={st.copied_on_oss} "
-                f"oss_size={st.total_bytes / 1024 / 1024:.1f} MiB | "
-                f"local_matched={st.local_matched}/{st.total_modules} local_linked={st.local_linked} "
-                f"local_skipped={st.local_skipped_existing} "
-                f"local_size={st.local_total_bytes / 1024 / 1024:.1f} MiB"
-            )
             return 0
 
         if args.action == "run":
