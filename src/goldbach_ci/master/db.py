@@ -736,6 +736,28 @@ class MasterStore:
             updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return dict(updated), None, True
 
+    def extend_active_leases(self, grace_seconds: float) -> int:
+        """Extend lease_expires_at for all running jobs and refresh online worker heartbeats.
+
+        Called on Master startup and whenever the reaper detects a Master-side event-loop stall,
+        so healthy workers are never falsely reaped because Master itself paused or restarted.
+        """
+        if grace_seconds <= 0:
+            return 0
+        now_ts = time.time()
+        min_exp = now_ts + grace_seconds
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET lease_expires_at = MAX(COALESCE(lease_expires_at, ?), ?) WHERE status = 'running'",
+                (min_exp, min_exp),
+            )
+            self._conn.execute(
+                "UPDATE workers SET last_heartbeat_at = MAX(last_heartbeat_at, ?) WHERE status != 'offline'",
+                (now_ts,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
     def reap_expired_leases(self, lease_timeout_s: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Mark stale workers offline and recover expired running leases.
 

@@ -316,15 +316,46 @@ class MasterRuntime:
     # ── background loops ──────────────────────────────────────────────
 
     async def _reaper_loop(self) -> None:
+        # On Master startup, grant one full lease window to all currently-running jobs so
+        # restarting Master (or recovering from a brief host pause) never mass-reaps healthy workers.
+        try:
+            extended = self.store.extend_active_leases(self.cfg.lease_timeout_s)
+            if extended:
+                LOG.info(
+                    "Startup lease grace: extended %d active job lease(s) by %ds",
+                    extended,
+                    self.cfg.lease_timeout_s,
+                )
+        except Exception:
+            LOG.exception("Startup lease grace error")
+
+        stall_threshold_s = max(float(self.cfg.reaper_interval_s) * 2.5, 30.0)
+        last_tick = time.monotonic()
+        await self._sleep(self.cfg.reaper_interval_s)
+
         while not self._stop.is_set():
+            now_mono = time.monotonic()
+            elapsed = now_mono - last_tick
+            last_tick = now_mono
             try:
-                requeued, failed = self.store.reap_expired_leases(self.cfg.lease_timeout_s)
-                for j in requeued:
-                    LOG.warning("Requeued expired lease job %s (tier=%s)", j["job_id"], j["tier"])
-                    self.notify_tier(j["tier"])
-                for j in failed:
-                    LOG.error("Job %s failed permanently after expired worker leases", j["job_id"])
-                    self.enqueue_job_event(j, "completed")
+                if elapsed > stall_threshold_s:
+                    extended = self.store.extend_active_leases(self.cfg.lease_timeout_s)
+                    LOG.warning(
+                        "Reaper detected Master event-loop stall (%.1fs > %.1fs); "
+                        "extended %d active lease(s) by %ds instead of reaping",
+                        elapsed,
+                        stall_threshold_s,
+                        extended,
+                        self.cfg.lease_timeout_s,
+                    )
+                else:
+                    requeued, failed = self.store.reap_expired_leases(self.cfg.lease_timeout_s)
+                    for j in requeued:
+                        LOG.warning("Requeued expired lease job %s (tier=%s)", j["job_id"], j["tier"])
+                        self.notify_tier(j["tier"])
+                    for j in failed:
+                        LOG.error("Job %s failed permanently after expired worker leases", j["job_id"])
+                        self.enqueue_job_event(j, "completed")
             except Exception:
                 LOG.exception("Lease reaper error")
             await self._sleep(self.cfg.reaper_interval_s)
