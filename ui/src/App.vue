@@ -179,6 +179,38 @@ function pointsBadgeClass(pts: number | null | undefined): string {
   return "b-muted";
 }
 
+const PROBLEM_DESK_SLUGS = [
+  "no-three-in-line",
+  "twin-primes",
+  "square-packing",
+  "quadratic-primes",
+  "hash-collision-lab",
+  "log-rank",
+  "joshi-abc",
+  "erdos",
+  "odd-perfect",
+  "legendre",
+  "sieve-parity",
+  "neg-moments",
+];
+
+function taskWebUrl(taskId: string | null | undefined): string | null {
+  if (!taskId || taskId.startsWith("internal:")) return null;
+  const q = encodeURIComponent(taskId);
+  if (taskId.startsWith("L-goldbach-")) {
+    return `https://www.goldbach.tech/?lang=zh&lemma=${q}`;
+  }
+  for (const slug of PROBLEM_DESK_SLUGS) {
+    if (taskId.startsWith(`L-${slug}-`)) {
+      return `https://www.goldbach.tech/problems/${slug}/?lang=zh&lemma=${q}`;
+    }
+  }
+  if (taskId.startsWith("L-")) {
+    return `https://www.goldbach.tech/?lang=zh&lemma=${q}`;
+  }
+  return null;
+}
+
 function fmtPct(rate: number | null | undefined): string {
   if (rate == null) return "-";
   return `${(rate * 100).toFixed(1)}%`;
@@ -1212,7 +1244,17 @@ onUnmounted(() => {
                     <div v-if="w.active_job_submitter || w.active_job_task_id" class="sub" style="margin-top: 2px; color: var(--text)">
                       <span v-if="w.active_job_submitter">@{{ w.active_job_submitter }}</span>
                       <span v-if="w.active_job_submitter && w.active_job_task_id"> · </span>
-                      <span v-if="w.active_job_task_id" :title="w.active_job_task_id">{{ w.active_job_task_id }}</span>
+                      <a
+                        v-if="w.active_job_task_id && taskWebUrl(w.active_job_task_id)"
+                        :href="taskWebUrl(w.active_job_task_id)!"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="task-link"
+                        :title="`在新标签页打开主站题目：${w.active_job_task_id}`"
+                      >
+                        {{ w.active_job_task_id }}
+                      </a>
+                      <span v-else-if="w.active_job_task_id" :title="w.active_job_task_id">{{ w.active_job_task_id }}</span>
                       <span v-if="w.active_job_file_count > 0" style="color: var(--muted)"> ({{ w.active_job_file_count }}f)</span>
                     </div>
                     <div class="sub">
@@ -1445,7 +1487,18 @@ onUnmounted(() => {
                 </td>
                 <td>
                   <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
-                    <span class="mono ellipsis" :title="j.task_id">{{ j.task_id }}</span>
+                    <a
+                      v-if="taskWebUrl(j.task_id)"
+                      :href="taskWebUrl(j.task_id)!"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="mono ellipsis task-link"
+                      :title="`在新标签页打开主站题目：${j.task_id}`"
+                      @click.stop
+                    >
+                      {{ j.task_id }}
+                    </a>
+                    <span v-else class="mono ellipsis" :title="j.task_id">{{ j.task_id }}</span>
                     <span
                       v-if="j.task_points != null && j.task_points > 0"
                       class="badge"
@@ -1607,7 +1660,18 @@ onUnmounted(() => {
               </a>
             </div>
             <div class="sub mono" style="margin-top: 6px">
-              {{ selectedJob.task_id }} · {{ selectedJob.module }} · @{{ selectedJob.submitter }}
+              <a
+                v-if="taskWebUrl(selectedJob.task_id)"
+                :href="taskWebUrl(selectedJob.task_id)!"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="task-link"
+                :title="`在新标签页打开主站题目：${selectedJob.task_id}`"
+              >
+                {{ selectedJob.task_id }} <ExternalLink :size="11" style="vertical-align: -1px" />
+              </a>
+              <span v-else>{{ selectedJob.task_id }}</span>
+              · {{ selectedJob.module }} · @{{ selectedJob.submitter }}
               <span v-if="selectedJob.worker_id"> · worker={{ selectedJob.worker_id }}</span>
               <span v-if="selectedJob.model"> · model={{ selectedJob.model }}</span>
               <span v-if="selectedJob.harness"> · harness={{ selectedJob.harness }}</span>
