@@ -299,6 +299,7 @@ class WorkerHeartbeatRequest(BaseModel):
     worker_version: str = ""
     zram_used_mb: float = 0.0
     zram_total_mb: float = 0.0
+    zram_phys_mb: float = 0.0
     zram_compr_ratio: float | None = None
     slice_mem_used_mb: float = 0.0
     slice_mem_max_mb: float = 0.0
@@ -469,6 +470,7 @@ class HostTelemetryView(BaseModel):
     disk_free_gb: float
     zram_used_mb: float = 0.0
     zram_total_mb: float = 0.0
+    zram_phys_mb: float = 0.0
     zram_compr_ratio: float | None = None
     slice_mem_used_mb: float = 0.0
     slice_mem_max_mb: float = 0.0

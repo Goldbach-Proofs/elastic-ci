@@ -205,6 +205,7 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
                 "worker_version": "4.1.0",
                 "zram_used_mb": 1024.0,
                 "zram_total_mb": 131072.0,
+                "zram_phys_mb": 412.5,
                 "zram_compr_ratio": 2.75,
                 "slice_mem_used_mb": 40960.0,
                 "slice_mem_max_mb": 235520.0,
@@ -217,6 +218,7 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         pub = (await client.get("/api/public/v1/status")).json()
         assert len(pub["hosts"]) == 1
         assert pub["hosts"][0]["zram_total_mb"] == 131072.0
+        assert pub["hosts"][0]["zram_phys_mb"] == 412.5
         assert pub["hosts"][0]["zram_compr_ratio"] == 2.75
         assert pub["hosts"][0]["slice_mem_max_mb"] == 235520.0
         assert len(pub["host_history"]["goldbach-main-ci"]) >= 1

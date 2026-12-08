@@ -42,6 +42,7 @@ export interface HostTelemetryView {
   disk_free_gb: number;
   zram_used_mb: number;
   zram_total_mb: number;
+  zram_phys_mb: number;
   zram_compr_ratio: number | null;
   slice_mem_used_mb: number;
   slice_mem_max_mb: number;

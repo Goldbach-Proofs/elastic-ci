@@ -30,6 +30,7 @@ class HostTelemetry:
     disk_free_gb: float
     zram_used_mb: float = 0.0
     zram_total_mb: float = 0.0
+    zram_phys_mb: float = 0.0
     zram_compr_ratio: float | None = None
     slice_mem_used_mb: float = 0.0
     slice_mem_max_mb: float = 0.0
@@ -41,18 +42,23 @@ class ProcessTelemetry:
     mem_mb: float
 
 
-def _sample_zram_sysfs() -> tuple[float, float, float | None]:
-    """Read active Linux ZRAM block devices from /sys/block/zram* with zero subprocess overhead."""
+def _sample_zram_sysfs() -> tuple[float, float, float, float | None]:
+    """Read active Linux ZRAM block devices from /sys/block/zram* with zero subprocess overhead.
+
+    Returns `(orig_used_mb, disk_total_mb, phys_mem_used_mb, compr_ratio)` where `phys_mem_used_mb`
+    is `mm_stat` field 3 (`mem_used_total`: real physical RAM allocated by zram, matching `zramctl TOTAL`).
+    """
     sys_block = Path("/sys/block")
     if not sys_block.is_dir():
-        return 0.0, 0.0, None
+        return 0.0, 0.0, 0.0, None
     total_disk_bytes = 0
     total_orig_bytes = 0
     total_compr_bytes = 0
+    total_phys_bytes = 0
     try:
         entries = sorted(sys_block.glob("zram*"))
     except OSError:
-        return 0.0, 0.0, None
+        return 0.0, 0.0, 0.0, None
     for dev in entries:
         try:
             disksize = int((dev / "disksize").read_text(encoding="ascii").strip())
@@ -66,14 +72,16 @@ def _sample_zram_sysfs() -> tuple[float, float, float | None]:
             if len(parts) >= 2:
                 total_orig_bytes += int(parts[0])
                 total_compr_bytes += int(parts[1])
+                total_phys_bytes += int(parts[2]) if len(parts) >= 3 else int(parts[1])
         except (OSError, ValueError):
             pass
     if total_disk_bytes <= 0:
-        return 0.0, 0.0, None
+        return 0.0, 0.0, 0.0, None
     used_mb = round(total_orig_bytes / (1024 * 1024), 1)
     total_mb = round(total_disk_bytes / (1024 * 1024), 1)
+    phys_mb = round(total_phys_bytes / (1024 * 1024), 1)
     ratio = round(total_orig_bytes / total_compr_bytes, 2) if (total_orig_bytes >= 1048576 and total_compr_bytes > 0) else None
-    return used_mb, total_mb, ratio
+    return used_mb, total_mb, phys_mb, ratio
 
 
 def _sample_slice_memory(sandbox_slice: str) -> tuple[float, float]:
@@ -107,7 +115,7 @@ def sample_host_telemetry(disk_path: Path, *, sandbox_slice: str = "") -> HostTe
         free_gb = round(du.free / (1024**3), 2)
     except OSError:
         free_gb = 0.0
-    zram_used_mb, zram_total_mb, zram_compr_ratio = _sample_zram_sysfs()
+    zram_used_mb, zram_total_mb, zram_phys_mb, zram_compr_ratio = _sample_zram_sysfs()
     slice_mem_used_mb, slice_mem_max_mb = _sample_slice_memory(sandbox_slice)
     return HostTelemetry(
         hostname=socket.gethostname().split(".")[0] or "unknown",
@@ -118,6 +126,7 @@ def sample_host_telemetry(disk_path: Path, *, sandbox_slice: str = "") -> HostTe
         disk_free_gb=free_gb,
         zram_used_mb=zram_used_mb,
         zram_total_mb=zram_total_mb,
+        zram_phys_mb=zram_phys_mb,
         zram_compr_ratio=zram_compr_ratio,
         slice_mem_used_mb=slice_mem_used_mb,
         slice_mem_max_mb=slice_mem_max_mb,
