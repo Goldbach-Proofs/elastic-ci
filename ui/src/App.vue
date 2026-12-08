@@ -1042,7 +1042,7 @@ onUnmounted(() => {
                   </template>
                   <span v-else class="sub">空闲</span>
                 </td>
-                <td class="mono" style="min-width: 195px">
+                <td class="mono" style="min-width: 245px">
                   <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
                     <span>CPU {{ w.worker_cpu_cores.toFixed(2) }} / {{ w.worker_cpu_limit ? `${w.worker_cpu_limit}C` : "-" }}</span>
                     <span
@@ -1054,18 +1054,52 @@ onUnmounted(() => {
                     </span>
                     <span v-else class="badge b-muted">待机</span>
                   </div>
-                  <div style="margin-top: 3px">
-                    RAM {{ fmtMemMb(w.worker_mem_mb) }} / {{ fmtQuotaG(w.worker_mem_limit_mb) }}
-                    <span v-if="w.worker_peak_mem_mb > w.worker_mem_mb + 64" class="sub" style="margin-left: 4px">
-                      (峰 {{ fmtMemMb(w.worker_peak_mem_mb) }})
+                  <div
+                    style="margin-top: 3px; font-size: 12px"
+                    :title="`物理 RAM ${fmtMemMb(w.worker_ram_mb)} / ${fmtQuotaG(w.worker_mem_limit_mb)} · ZRAM ${fmtMemMb(w.worker_swap_mb)}${w.worker_swap_limit_mb ? ' / ' + fmtQuotaG(w.worker_swap_limit_mb) : ''} · 合计 ${fmtMemMb(w.worker_mem_mb)} (峰 ${fmtMemMb(w.worker_peak_mem_mb)})`"
+                  >
+                    <span>物理 {{ fmtMemMb(w.worker_ram_mb) }}/{{ fmtQuotaG(w.worker_mem_limit_mb) }}</span>
+                    <template v-if="w.worker_swap_limit_mb > 0 || w.worker_swap_mb >= 16">
+                      <span class="sub"> · ZRAM </span>
+                      <span :style="{ color: w.worker_swap_mb >= 16 ? 'var(--warn)' : 'var(--muted)' }">
+                        {{ fmtMemMb(w.worker_swap_mb) }}<template v-if="w.worker_swap_limit_mb > 0">/{{ fmtQuotaG(w.worker_swap_limit_mb) }}</template>
+                      </span>
+                    </template>
+                  </div>
+                  <div
+                    v-if="w.worker_swap_mb >= 16 || w.worker_peak_mem_mb > w.worker_mem_mb + 64"
+                    class="sub"
+                    style="margin-top: 1px; font-size: 11px"
+                  >
+                    合计 {{ fmtMemMb(w.worker_mem_mb) }}/{{ fmtQuotaG(w.worker_mem_limit_mb + w.worker_swap_limit_mb) }}
+                    <span v-if="w.worker_peak_mem_mb > w.worker_mem_mb + 64">
+                      · 峰 {{ fmtMemMb(w.worker_peak_mem_mb) }}
                     </span>
                   </div>
-                  <div class="bar">
+                  <div
+                    class="bar bar-stacked"
+                    :title="`蓝=物理 RAM (${fmtMemMb(w.worker_ram_mb)}) · 橙=ZRAM (${fmtMemMb(w.worker_swap_mb)}) · 总池 ${fmtQuotaG(w.worker_mem_limit_mb + w.worker_swap_limit_mb)}`"
+                  >
                     <span
+                      class="bar-seg-ram"
                       :style="{
-                        width: Math.min(100, w.worker_mem_limit_mb ? (w.worker_mem_mb / w.worker_mem_limit_mb) * 100 : 0) + '%',
-                        background: (w.worker_mem_limit_mb && w.worker_mem_mb / w.worker_mem_limit_mb > 0.8) ? 'var(--warn)' : 'var(--accent)',
+                        width: Math.min(100, (w.worker_mem_limit_mb + w.worker_swap_limit_mb) > 0 ? (w.worker_ram_mb / (w.worker_mem_limit_mb + w.worker_swap_limit_mb)) * 100 : 0) + '%',
                       }"
+                    ></span>
+                    <span
+                      v-if="w.worker_swap_mb > 0"
+                      class="bar-seg-zram"
+                      :style="{
+                        width: Math.min(
+                          Math.max(0, 100 - ((w.worker_mem_limit_mb + w.worker_swap_limit_mb) > 0 ? (w.worker_ram_mb / (w.worker_mem_limit_mb + w.worker_swap_limit_mb)) * 100 : 0)),
+                          (w.worker_mem_limit_mb + w.worker_swap_limit_mb) > 0 ? (w.worker_swap_mb / (w.worker_mem_limit_mb + w.worker_swap_limit_mb)) * 100 : 0,
+                        ) + '%',
+                      }"
+                    ></span>
+                    <span
+                      v-if="w.worker_mem_limit_mb > 0 && w.worker_swap_limit_mb > 0"
+                      class="bar-divider"
+                      :style="{ left: (w.worker_mem_limit_mb / (w.worker_mem_limit_mb + w.worker_swap_limit_mb)) * 100 + '%' }"
                     ></span>
                   </div>
                 </td>

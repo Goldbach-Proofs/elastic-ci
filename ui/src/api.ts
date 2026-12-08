@@ -106,8 +106,11 @@ export interface WorkerView {
   worker_cpu_cores: number;
   worker_cpu_limit: number;
   worker_mem_mb: number;
+  worker_ram_mb: number;
+  worker_swap_mb: number;
   worker_peak_mem_mb: number;
   worker_mem_limit_mb: number;
+  worker_swap_limit_mb: number;
   active_sandboxes: number;
   active_job_id: string | null;
   active_stage: string;

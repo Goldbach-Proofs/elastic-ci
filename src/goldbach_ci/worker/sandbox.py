@@ -75,7 +75,19 @@ def _derive_pool_slice(sandbox_slice: str, worker_id: str) -> str:
 class _LiveSandboxStats:
     cpu_cores: float = 0.0
     cur_mem_bytes: int = 0
+    cur_ram_bytes: int = 0
+    cur_swap_bytes: int = 0
     peak_mem_bytes: int = 0
+
+
+@dataclass
+class LiveSandboxUsage:
+    cpu_cores: float = 0.0
+    mem_mb: float = 0.0
+    ram_mb: float = 0.0
+    swap_mb: float = 0.0
+    peak_mem_mb: float = 0.0
+    active_count: int = 0
 
 
 class SandboxRunner:
@@ -133,15 +145,29 @@ class SandboxRunner:
         except Exception as exc:
             LOG.warning("Error configuring shared pool slice %s: %s", self.pool_slice, exc)
 
-    def get_live_usage(self) -> tuple[float, float, float, int]:
-        """Return (live_cpu_cores, live_mem_mb, peak_mem_mb, active_count) across all running sandboxes."""
+    def get_live_usage_detail(self) -> LiveSandboxUsage:
+        """Return live CPU, total/RAM/ZRAM memory, peak memory, and active sandbox count."""
         if not self._active_sandboxes:
-            return 0.0, 0.0, 0.0, 0
+            return LiveSandboxUsage()
         items = list(self._active_sandboxes.values())
         cpu_cores = round(sum(s.cpu_cores for s in items), 2)
+        ram_mb = round(sum(s.cur_ram_bytes for s in items) / (1024 * 1024), 1)
+        swap_mb = round(sum(s.cur_swap_bytes for s in items) / (1024 * 1024), 1)
         cur_mb = round(sum(s.cur_mem_bytes for s in items) / (1024 * 1024), 1)
         peak_mb = round(sum(s.peak_mem_bytes for s in items) / (1024 * 1024), 1)
-        return cpu_cores, cur_mb, peak_mb, len(items)
+        return LiveSandboxUsage(
+            cpu_cores=cpu_cores,
+            mem_mb=cur_mb,
+            ram_mb=ram_mb,
+            swap_mb=swap_mb,
+            peak_mem_mb=peak_mb,
+            active_count=len(items),
+        )
+
+    def get_live_usage(self) -> tuple[float, float, float, int]:
+        """Return (live_cpu_cores, live_mem_mb, peak_mem_mb, active_count) across all running sandboxes."""
+        u = self.get_live_usage_detail()
+        return u.cpu_cores, u.mem_mb, u.peak_mem_mb, u.active_count
 
     def build_command(
         self,
@@ -283,6 +309,8 @@ class SandboxRunner:
                     if best_total > peak_total_bytes:
                         peak_total_bytes = best_total
                     live_stats.cur_mem_bytes = cur_total
+                    live_stats.cur_ram_bytes = cg_ram_cur
+                    live_stats.cur_swap_bytes = cg_swap_cur
                     live_stats.peak_mem_bytes = peak_total_bytes
 
                     usage_us = _read_cgroup_cpu_usec(cgroup_dir / "cpu.stat")
@@ -314,6 +342,8 @@ class SandboxRunner:
                         if rss > peak_total_bytes:
                             peak_total_bytes = rss
                         live_stats.cur_mem_bytes = rss
+                        live_stats.cur_ram_bytes = rss
+                        live_stats.cur_swap_bytes = 0
                         live_stats.peak_mem_bytes = peak_total_bytes
                         if prev_proc_cpu_s is not None and prev_cpu_ts is not None:
                             dt = now_mono - prev_cpu_ts

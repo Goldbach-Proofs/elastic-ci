@@ -287,10 +287,13 @@ class WorkerHeartbeatRequest(BaseModel):
     disk_free_gb: float = 0.0
     worker_cpu_cores: float = 0.0
     worker_mem_mb: float = 0.0
+    worker_ram_mb: float = 0.0
+    worker_swap_mb: float = 0.0
     worker_peak_mem_mb: float = 0.0
     active_sandboxes: int = 0
     worker_cpu_limit: float | None = None
     worker_mem_limit_mb: int | None = None
+    worker_swap_limit_mb: int | None = None
     lean_version: str = "4.36.0"
     leck_version: str = ""
     worker_version: str = ""
@@ -530,8 +533,11 @@ class WorkerView(BaseModel):
     worker_cpu_cores: float = 0.0
     worker_cpu_limit: float = 0.0
     worker_mem_mb: float = 0.0
+    worker_ram_mb: float = 0.0
+    worker_swap_mb: float = 0.0
     worker_peak_mem_mb: float = 0.0
     worker_mem_limit_mb: int = 0
+    worker_swap_limit_mb: int = 0
     active_sandboxes: int = 0
     active_job_id: str | None = None
     active_stage: str
