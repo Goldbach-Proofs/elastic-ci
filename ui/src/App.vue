@@ -896,8 +896,6 @@ onUnmounted(() => {
                   <span>ZRAM 气囊</span>
                   <span class="mono">
                     {{ (h.zram_used_mb / 1024).toFixed(1) }} / {{ (h.zram_total_mb / 1024).toFixed(0) }} GiB
-                    <template v-if="formatZramPhys(h)">· {{ formatZramPhys(h) }}</template>
-                    <template v-if="h.zram_compr_ratio"> ({{ h.zram_compr_ratio }}x)</template>
                   </span>
                 </div>
                 <div class="bar">
@@ -907,6 +905,11 @@ onUnmounted(() => {
                       background: 'var(--warn)',
                     }"
                   ></span>
+                </div>
+                <div v-if="formatZramPhys(h) || h.zram_compr_ratio" class="sub mono" style="margin-top: 4px">
+                  <template v-if="formatZramPhys(h)">物理{{ formatZramPhys(h) }}</template>
+                  <template v-if="formatZramPhys(h) && h.zram_compr_ratio"> · </template>
+                  <template v-if="h.zram_compr_ratio">压缩比 {{ h.zram_compr_ratio }}x</template>
                 </div>
               </div>
               <div>
