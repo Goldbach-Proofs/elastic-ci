@@ -113,6 +113,8 @@ export interface WorkerView {
   worker_swap_limit_mb: number;
   active_sandboxes: number;
   active_job_id: string | null;
+  active_job_started_at: string | null;
+  active_job_compiled_at: string | null;
   active_stage: string;
   active_progress: string;
   jobs_completed: number;
