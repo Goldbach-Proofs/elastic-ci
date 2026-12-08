@@ -627,9 +627,10 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         ).json()
         assert lease_d["job_id"] == "job-grace-1"
         # Simulate an already-expired lease right after a host stall or Master restart
+        # (job-a2, job-c1, and job-grace-1 are all active running jobs -> 3 extended)
         store._conn.execute("UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?", (time.time() - 10, "job-grace-1"))
         store._conn.commit()
-        assert store.extend_active_leases(180) == 1
+        assert store.extend_active_leases(180) == 3
         req_after, fail_after = store.reap_expired_leases(180)
         assert req_after == [] and fail_after == []
         assert store.get_job_row("job-grace-1")["status"] == "running"
