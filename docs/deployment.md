@@ -181,7 +181,7 @@ sudo cp /opt/goldbach-ci-v4/deploy/worker.toml.example /etc/goldbach-ci-v4/worke
 
 核心默认行为：
 - **本地共享缓存并排布局**：同机所有 Worker 共享 `/var/lib/goldbach-ci-v4/cache`，`olean/{cache_key}.olean` 与 `{cache_key}.leck.tar.gz` **同名并排**存放（与 OSS `artifacts/<Module/Path>/{cache_key}.{olean,leck.tar.gz}` 一致），`leck/{records,objects}` 为 Leck 独立活动存储。
-- **自适应并发与 OOM 断点阶梯降级**：默认 `max_parallel_modules = 4`、`oom_backoff_ladder = [[4,4], [4,2], [2,2], [1,2], [1,1]]`。任一模块 OOM 自动保留已编完模块的 `.olean`，回收同批进程并降级续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
+- **自适应并发与 OOM 断点阶梯降级**：默认 `max_parallel_modules = 4`、`oom_backoff_ladder = [[4,4], [2,4], [2,2], [1,2], [1,1]]`（先砍并发进程数以立减内存倍率，再砍单进程线程数）。任一模块 OOM 自动保留已编完模块的 `.olean`，回收同批进程并降级续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
 
 ### 6.2 签发无状态 Worker JWT
 

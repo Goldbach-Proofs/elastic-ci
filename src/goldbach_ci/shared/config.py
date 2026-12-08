@@ -254,7 +254,7 @@ class WorkerConfig(BaseModel):
     max_memory_mb: int | None = None
     max_parallel_modules: int = 4
     oom_backoff_ladder: list[tuple[int, int]] = Field(
-        default_factory=lambda: [(4, 4), (4, 2), (2, 2), (1, 2), (1, 1)]
+        default_factory=lambda: [(4, 4), (2, 4), (2, 2), (1, 2), (1, 1)]
     )
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20

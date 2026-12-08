@@ -17,7 +17,7 @@ bundle_retention_days = 7
 grh_tier = "grh"
 
 [tiers.standard]
-cpus = 6
+cpus = 8
 memory_mb = 32768
 # 四段独立超时预算（秒），对齐现网生产 CI 与 Web 公告（5m 拉取 / 90m 冷依赖 / 90m 源码编译 / 90m 内核复核 / 270m 总硬限）
 cache_fetch_timeout_s = 300
@@ -29,8 +29,8 @@ fsize_mb = 1024
 
 [tiers.grh]
 cpus = 16
-memory_mb = 49152
-# GRH 档位对齐现网 16C/48G 与 90m/90m/90m/270m 超时预算
+memory_mb = 65536
+# GRH 档位对齐现网 16C/64G 与 90m/90m/90m/270m 超时预算
 cache_fetch_timeout_s = 300
 dep_compile_timeout_s = 5400
 compile_timeout_s = 5400
