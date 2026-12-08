@@ -230,9 +230,16 @@ def create_app(
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             uses_grh = uses_grh or guard.uses_grh
 
-        # Auto-route any GRH-dependent proof/statement to the configured `grh` tier
+        # Auto-route check_statement to dedicated `statement` tier when configured & online,
+        # falling back safely to standard/grh if no statement worker is available.
         effective_tier = parsed.tier
-        if uses_grh and cfg.grh_tier in cfg.tiers:
+        if (
+            parsed.kind == "check_statement"
+            and cfg.statement_tier in cfg.tiers
+            and master_store.has_online_worker(cfg.statement_tier)
+        ):
+            effective_tier = cfg.statement_tier
+        elif uses_grh and cfg.grh_tier in cfg.tiers:
             effective_tier = cfg.grh_tier
 
         guard_ms = int((time.monotonic() - t0) * 1000)

@@ -78,6 +78,7 @@ class MasterConfig(BaseModel):
     log_retention_days: int = 30
     bundle_retention_days: int = 7
     grh_tier: str = "grh"
+    statement_tier: str = "statement"
 
     # Secrets (injected via EnvironmentFile / env vars, never CLI args)
     # Minimal setup only needs CI_WEB_TOKEN (issued by Web) + optional CI_ADMIN_TOKEN;
