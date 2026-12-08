@@ -22,9 +22,13 @@ FORWARDED_ENV_KEYS = (
     "LEAN_PATH",
     "LEAN_NUM_THREADS",
     "LECK_WORKER",
+    "RUST_MIN_STACK",
     "TMPDIR",
     "HOME",
 )
+
+# 128 MiB stack ceiling (lazily demand-paged on Linux: untouched pages cost 0 RSS)
+DEFAULT_STACK_LIMIT_BYTES = 128 * 1024 * 1024
 
 
 @dataclass
@@ -104,6 +108,7 @@ class SandboxRunner:
             "--property=MemorySwapMax=0",
             "--property=TasksMax=256",
             f"--property=LimitFSIZE={fsize_bytes}",
+            f"--property=LimitSTACK={DEFAULT_STACK_LIMIT_BYTES}",
             "--property=PrivateNetwork=yes",
             "--property=PrivateTmp=yes",
             "--property=ProtectSystem=strict",

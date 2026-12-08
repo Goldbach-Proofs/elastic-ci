@@ -320,3 +320,46 @@ def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:
     assert install_leck_bundle(target_store, dst.read_bytes()) is True
     assert (target_store / "objects" / obj_sha).read_bytes() == obj_data
     assert (target_store / "records" / f"{rec_key}.leck").is_file()
+
+
+@pytest.mark.asyncio
+async def test_128m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandbox must raise LimitSTACK to 128 MiB (avoiding 8 MiB systemd default) and Lean uses --tstack=131072."""
+    from goldbach_ci.worker import sandbox as sandbox_mod
+
+    monkeypatch.setattr(sandbox_mod.platform, "system", lambda: "Linux")
+    runner = sandbox_mod.SandboxRunner(mode="systemd", sandbox_user="goldbach-sandbox")
+    limits = ResourceLimits(cpus=16.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
+    cmd, _ = runner.build_command(
+        ["lean", "--tstack=131072", "Foo.lean"],
+        cwd=tmp_path,
+        env={"RUST_MIN_STACK": "134217728"},
+        limits=limits,
+        readonly_paths=[],
+        readwrite_paths=[tmp_path],
+    )
+    assert f"--property=LimitSTACK={128 * 1024 * 1024}" in cmd
+    assert "--setenv=RUST_MIN_STACK=134217728" in cmd
+
+    captured_cmds: list[list[str]] = []
+
+    class CaptureSandbox:
+        async def run(self, cmd: list[str], **kwargs: Any) -> ExecResult:
+            captured_cmds.append(list(cmd))
+            olean = Path(cmd[cmd.index("-o") + 1])
+            olean.write_bytes(b"ok")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=100.0)
+
+    dag = {"Conjectures.Test.StackOk": []}
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    compiler = DagCompiler(sandbox=CaptureSandbox(), lean_bin="lean", max_parallel=1)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=lambda _: None,
+    )
+    assert res.ok is True
+    assert captured_cmds and "--tstack=131072" in captured_cmds[0]

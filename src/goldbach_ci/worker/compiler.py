@@ -209,7 +209,7 @@ class DagCompiler:
                 cmd = [
                     self.lean_bin,
                     f"-j{_eff_t}",
-                    "--tstack=65536",
+                    "--tstack=131072",
                     f"--root={src_root}",
                     "-DautoImplicit=false",
                     "-DrelaxedAutoImplicit=false",
