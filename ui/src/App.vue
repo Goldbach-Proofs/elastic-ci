@@ -29,6 +29,7 @@ const jobPageSize = ref(15);
 const jobTotalPages = ref(1);
 const jobSearch = ref("");
 const jobFilterStatus = ref("");
+const jobFilterKind = ref("");
 const jobFilterTier = ref("");
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
 
@@ -151,6 +152,7 @@ function buildJobsUrl(): string {
   qs.set("page", String(jobPage.value));
   qs.set("page_size", String(jobPageSize.value));
   if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
+  if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
   if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
   if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
   return `/api/admin/v1/jobs?${qs.toString()}`;
@@ -306,7 +308,7 @@ function goPage(next: number) {
   refreshJobsOnly();
 }
 
-watch([jobFilterStatus, jobFilterTier, jobPageSize], () => {
+watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobPageSize], () => {
   jobPage.value = 1;
   if (authed.value) refreshJobsOnly();
 });
@@ -698,19 +700,27 @@ onUnmounted(() => {
               <option value="error">error</option>
               <option value="cancelled">cancelled</option>
             </select>
+            <select v-model="jobFilterKind" class="input">
+              <option value="">全部类型</option>
+              <option value="verify_proof">verify_proof</option>
+              <option value="check_statement">check_statement</option>
+              <option value="refute">refute</option>
+              <option value="build_base_snapshot">build_base_snapshot</option>
+            </select>
             <select v-model="jobFilterTier" class="input">
               <option value="">全部档位</option>
               <option v-for="t in Object.keys(tiers)" :key="t" :value="t">{{ t }}</option>
             </select>
             <button class="btn secondary" @click="jobPage = 1; refreshJobsOnly()">查询</button>
+            <button class="btn secondary" @click="refreshJobsOnly">立即刷新</button>
           </div>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Job ID</th><th>题目 / 模块</th><th>类型 / 档位</th><th>提交人</th>
-                <th>状态 / 裁决</th><th>Worker</th><th>归档</th><th>创建时间</th>
+                <th>Job ID</th><th>题目 / 模块</th><th>类型</th><th>提交人</th>
+                <th>状态 / 裁决</th><th>Worker / 档位</th><th>归档</th><th>创建时间</th>
               </tr>
             </thead>
             <tbody>
@@ -722,14 +732,16 @@ onUnmounted(() => {
                 </td>
                 <td>
                   <span class="badge b-info">{{ j.kind }}</span>
-                  <span class="badge b-muted" style="margin-left: 4px">{{ j.tier }}</span>
                 </td>
                 <td class="mono">@{{ j.submitter }}</td>
                 <td>
                   <span class="badge" :class="badgeClass(j.status)">{{ j.status }}</span>
                   <div class="sub mono" style="margin-top: 2px">{{ j.phase }}<span v-if="j.phase_detail"> · {{ j.phase_detail }}</span></div>
                 </td>
-                <td class="mono">{{ j.worker_id || "-" }}</td>
+                <td class="mono">
+                  <div>{{ j.worker_id || "-" }}</div>
+                  <div style="margin-top: 2px"><span class="badge b-muted">{{ j.tier }}</span></div>
+                </td>
                 <td>
                   <a v-if="j.archive_pr_url" :href="j.archive_pr_url" target="_blank" class="badge b-ok" @click.stop>PR</a>
                   <span v-else class="badge" :class="badgeClass(j.archive_status)">{{ j.archive_status }}</span>

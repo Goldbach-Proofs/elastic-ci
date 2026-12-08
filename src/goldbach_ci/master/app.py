@@ -717,6 +717,7 @@ def create_app(
     @app.get("/api/admin/v1/jobs", dependencies=[Depends(require_admin)], response_model=JobListResponse)
     async def admin_list_jobs(
         status: str | None = None,
+        kind: str | None = None,
         tier: str | None = None,
         submitter: str | None = None,
         task_id: str | None = None,
@@ -730,6 +731,7 @@ def create_app(
         eff_offset = ((page - 1) * eff_limit) if page is not None else offset
         return master_store.list_jobs(
             status=status,
+            kind=kind,
             tier=tier,
             submitter=submitter,
             task_id=task_id,

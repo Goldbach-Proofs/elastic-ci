@@ -1081,6 +1081,7 @@ class MasterStore:
         self,
         *,
         status: str | None = None,
+        kind: str | None = None,
         tier: str | None = None,
         submitter: str | None = None,
         task_id: str | None = None,
@@ -1093,6 +1094,9 @@ class MasterStore:
         if status:
             clauses.append("status = ?")
             params.append(status)
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
         if tier:
             clauses.append("tier = ?")
             params.append(tier)
