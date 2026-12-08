@@ -6,7 +6,7 @@ work_dir = "/var/lib/goldbach-ci-v4/work"
 cache_dir = "/var/lib/goldbach-ci-v4/cache"
 base_dir = "/var/lib/goldbach-ci-v4/base"
 # 预留 >= 250 GiB 容纳硬链接复用的老缓存与增量产物（避免首次 LRU 淘汰预热缓存）
-max_cache_gb = 250.0
+max_cache_gb = 500.0
 min_free_disk_gb = 10.0
 
 # Linux 生产默认用 systemd-run cgroup v2 硬墙；本地 Windows/无 systemd 开发调试改为 "subprocess"

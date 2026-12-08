@@ -235,7 +235,7 @@ class WorkerConfig(BaseModel):
     work_dir: str = "/var/lib/goldbach-ci-v4/work"
     cache_dir: str = "/var/lib/goldbach-ci-v4/cache"
     base_dir: str = "/var/lib/goldbach-ci-v4/base"
-    max_cache_gb: float = 250.0
+    max_cache_gb: float = 500.0
     min_free_disk_gb: float = 5.0
 
     # Execution & sandbox
