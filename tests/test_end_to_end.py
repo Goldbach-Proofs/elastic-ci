@@ -431,3 +431,149 @@ async def test_preflight_checks_fail_fast_and_pass(tmp_path: Path) -> None:
     )
     w_items = await run_worker_preflight(wcfg, check_master=False)
     assert all(i.ok or not i.fatal for i in w_items)
+
+
+@pytest.mark.asyncio
+async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: Path) -> None:
+    cfg, store, _, _, app = build_test_master(tmp_path)
+    w1_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-1", tier="standard").jwt
+    w2_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-2", tier="standard").jwt
+
+    stmt = "True"
+    arc = make_targz(
+        {
+            "lean/Conjectures/Cuts/RaceTask.lean": (
+                b"import Mathlib.Data.Nat.Basic\n"
+                b"theorem Conjectures.Cuts.RaceTask : True := trivial\n"
+            )
+        }
+    )
+
+    async def submit_job(client: httpx.AsyncClient, jid: str, user: str) -> httpx.Response:
+        meta = {
+            "job_id": jid,
+            "task_id": "L-race-task",
+            "kind": "verify_proof",
+            "tier": "standard",
+            "module": "Conjectures.Cuts.RaceTask",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "submitter": user,
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+        return await client.post(
+            "/ci/v4/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)},
+            files={"bundle": ("RaceTask.tar.gz", arc, "application/gzip")},
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Alice submits job-a1 and Bob submits job-b1 on the same task; both start running.
+        assert (await submit_job(client, "job-a1", "alice")).status_code == 202
+        assert (await submit_job(client, "job-b1", "bob")).status_code == 202
+
+        lease_a1 = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w1_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_a1["job_id"] == "job-a1"
+
+        lease_b1 = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w2_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_b1["job_id"] == "job-b1"
+
+        # 2. Alice resubmits job-a2 -> ONLY Alice's running job-a1 is cancelled; Bob's job-b1 stays running!
+        assert (await submit_job(client, "job-a2", "alice")).status_code == 202
+        assert store.get_job_row("job-a1")["status"] == "cancelled"
+        assert "superseded_by_new_submission:job-a2" in store.get_job_row("job-a1")["diagnostic"]
+        assert store.get_job_row("job-b1")["status"] == "running"
+        assert store.get_job_row("job-a2")["status"] == "queued"
+
+        # Worker 1 heartbeat receives cancel_jobs=['job-a1']; Worker 2 does NOT.
+        hb1 = await client.post(
+            "/api/worker/v1/heartbeat",
+            headers={"Authorization": f"Bearer {w1_tok}"},
+            json={
+                "cpu_cores": 2,
+                "active_jobs": [{"job_id": "job-a1", "lease_token": lease_a1["lease_token"], "stage": "compiling"}],
+            },
+        )
+        assert hb1.status_code == 200
+        assert "job-a1" in hb1.json()["cancel_jobs"]
+        hb2 = await client.post(
+            "/api/worker/v1/heartbeat",
+            headers={"Authorization": f"Bearer {w2_tok}"},
+            json={
+                "cpu_cores": 2,
+                "active_jobs": [{"job_id": "job-b1", "lease_token": lease_b1["lease_token"], "stage": "compiling"}],
+            },
+        )
+        assert hb2.status_code == 200
+        assert hb2.json()["cancel_jobs"] == []
+
+        # Worker 1 posts late cancelled result -> recorded=False, job stays cancelled, worker slot cleared.
+        late_res = await client.post(
+            "/api/worker/v1/jobs/job-a1/result",
+            headers={"Authorization": f"Bearer {w1_tok}"},
+            json={
+                "lease_token": lease_a1["lease_token"],
+                "verdict": "error",
+                "error_code": "cancelled",
+                "diagnostic": "cancelled by master",
+            },
+        )
+        assert late_res.status_code == 200
+        assert late_res.json()["recorded"] is False
+        assert store.get_job_row("job-a1")["status"] == "cancelled"
+
+        # 3. Worker 1 leases Alice's job-a2, and Charlie queues job-c1 on the same task.
+        lease_a2 = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w1_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_a2["job_id"] == "job-a2"
+        assert (await submit_job(client, "job-c1", "charlie")).status_code == 202
+
+        # 4. Bob's job-b1 finishes ACCEPTED -> Alice's running job-a2 AND Charlie's queued job-c1 are auto-cancelled!
+        acc_res = await client.post(
+            "/api/worker/v1/jobs/job-b1/result",
+            headers={"Authorization": f"Bearer {w2_tok}"},
+            json={
+                "lease_token": lease_b1["lease_token"],
+                "verdict": "accepted",
+                "diagnostic": "ok",
+            },
+        )
+        assert acc_res.status_code == 200
+        assert acc_res.json()["recorded"] is True
+        assert store.get_job_row("job-b1")["status"] == "accepted"
+        assert store.get_job_row("job-a2")["status"] == "cancelled"
+        assert "task_already_resolved:job-b1" in store.get_job_row("job-a2")["diagnostic"]
+        assert store.get_job_row("job-c1")["status"] == "cancelled"
+        assert "task_already_resolved:job-b1" in store.get_job_row("job-c1")["diagnostic"]
+
+        # Worker 1 heartbeat receives cancel_jobs=['job-a2'] to kill its running container.
+        hb1_after = await client.post(
+            "/api/worker/v1/heartbeat",
+            headers={"Authorization": f"Bearer {w1_tok}"},
+            json={
+                "cpu_cores": 2,
+                "active_jobs": [{"job_id": "job-a2", "lease_token": lease_a2["lease_token"], "stage": "compiling"}],
+            },
+        )
+        assert hb1_after.status_code == 200
+        assert "job-a2" in hb1_after.json()["cancel_jobs"]
+    store.close()

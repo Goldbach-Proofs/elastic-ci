@@ -523,6 +523,104 @@ class MasterStore:
             updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return dict(updated), True
 
+    def cancel_superseded_jobs_for_submitter(
+        self,
+        *,
+        job_id: str,
+        task_id: str,
+        kind: JobKind,
+        submitter: str,
+        submitter_github_id: int | None = None,
+        reason: str = "superseded_by_new_submission",
+    ) -> list[dict[str, Any]]:
+        """Cancel older active (queued/running) jobs for the exact same (submitter, task_id, kind).
+
+        Strictly scoped to the same submitter so different users racing on the same task can
+        never interrupt each other.
+        """
+        if kind not in (JobKind.VERIFY_PROOF, JobKind.REFUTE) or not task_id.strip():
+            return []
+        clean_sub = (submitter or "").strip()
+        if submitter_github_id is not None:
+            user_clause = "submitter_github_id = ?"
+            user_param: Any = int(submitter_github_id)
+        elif clean_sub and clean_sub.lower() not in ("contributor", "anonymous", "unknown"):
+            user_clause = "LOWER(submitter) = LOWER(?)"
+            user_param = clean_sub
+        else:
+            return []
+
+        now_iso = utc_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT job_id FROM jobs
+                WHERE task_id = ? AND kind = ? AND job_id != ?
+                  AND status IN ('queued', 'running')
+                  AND {user_clause}
+                """,
+                (task_id, kind.value, job_id, user_param),
+            ).fetchall()
+            if not rows:
+                return []
+            target_ids = [str(r["job_id"]) for r in rows]
+            placeholders = ",".join("?" for _ in target_ids)
+            self._conn.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'cancelled', phase = 'cancelled', phase_detail = ?, phase_updated_at = ?,
+                    diagnostic = ?, finished_at = ?, lease_expires_at = NULL
+                WHERE job_id IN ({placeholders}) AND status IN ('queued', 'running')
+                """,
+                (reason[:512], now_iso, reason[:4096], now_iso, *target_ids),
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                f"SELECT * FROM jobs WHERE job_id IN ({placeholders})",
+                target_ids,
+            ).fetchall()
+            return [dict(r) for r in updated if r["status"] == JobStatus.CANCELLED.value]
+
+    def cancel_competing_jobs_for_task(
+        self,
+        *,
+        winner_job_id: str,
+        task_id: str,
+        reason: str = "task_already_resolved",
+    ) -> list[dict[str, Any]]:
+        """Cancel all other active proof/refutation jobs for task_id once a proof is ACCEPTED."""
+        if not task_id.strip():
+            return []
+        now_iso = utc_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT job_id FROM jobs
+                WHERE task_id = ? AND kind IN ('verify_proof', 'refute')
+                  AND job_id != ? AND status IN ('queued', 'running')
+                """,
+                (task_id, winner_job_id),
+            ).fetchall()
+            if not rows:
+                return []
+            target_ids = [str(r["job_id"]) for r in rows]
+            placeholders = ",".join("?" for _ in target_ids)
+            self._conn.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'cancelled', phase = 'cancelled', phase_detail = ?, phase_updated_at = ?,
+                    diagnostic = ?, finished_at = ?, lease_expires_at = NULL
+                WHERE job_id IN ({placeholders}) AND status IN ('queued', 'running')
+                """,
+                (reason[:512], now_iso, reason[:4096], now_iso, *target_ids),
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                f"SELECT * FROM jobs WHERE job_id IN ({placeholders})",
+                target_ids,
+            ).fetchall()
+            return [dict(r) for r in updated if r["status"] == JobStatus.CANCELLED.value]
+
     def record_job_result(
         self,
         *,
@@ -534,18 +632,26 @@ class MasterStore:
         diagnostic: str,
         manifest: ProofManifest | None,
         metrics: JobMetrics,
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        """Validate lease_token and finalize a job. Returns (job_row, error_message)."""
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """Validate lease_token and finalize a job. Returns (job_row, error_message, transitioned)."""
         now_iso = utc_iso()
         with self._lock:
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
-                return None, "job_not_found"
+                return None, "job_not_found", False
             if row["lease_token"] != lease_token or row["worker_id"] != worker_id:
-                return None, "invalid_or_stale_lease"
+                return None, "invalid_or_stale_lease", False
             if JobStatus(row["status"]) in TERMINAL_JOB_STATUSES:
-                # Idempotent repeat of exact same lease
-                return dict(row), None
+                # Already finalized or cancelled while running: clear active worker slot without regressing status.
+                self._conn.execute(
+                    "UPDATE workers SET active_job_id = CASE WHEN active_job_id = ? THEN NULL ELSE active_job_id END, "
+                    "active_stage = CASE WHEN active_job_id = ? THEN '' ELSE active_stage END, "
+                    "active_progress = CASE WHEN active_job_id = ? THEN '' ELSE active_progress END "
+                    "WHERE worker_id = ?",
+                    (job_id, job_id, job_id, worker_id),
+                )
+                self._conn.commit()
+                return dict(row), None, False
 
             # Special guard: dep_compile_oom on standard -> do not wrongly reject user proof; mark error
             new_status = {
@@ -628,7 +734,7 @@ class MasterStore:
                 )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-            return dict(updated), None
+            return dict(updated), None, True
 
     def reap_expired_leases(self, lease_timeout_s: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Mark stale workers offline and recover expired running leases.
