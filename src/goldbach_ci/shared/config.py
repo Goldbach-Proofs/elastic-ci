@@ -241,6 +241,8 @@ class WorkerConfig(BaseModel):
     # Execution & sandbox
     sandbox: Literal["systemd", "subprocess"] = "systemd"
     sandbox_user: str = "goldbach-sandbox"
+    sandbox_slice: str = ""  # Optional parent slice (e.g. "goldbach-ci-workers.slice") for host-level memory walls
+    sandbox_swap_mb: int = 0  # Optional per-sandbox swap/zram cushion in MiB (0 = MemorySwapMax=0)
     lean_bin: str = "lean"
     leck_bin: str = "leck"
     leck_worker_bin: str = "leck-worker"
@@ -271,6 +273,10 @@ class WorkerConfig(BaseModel):
             cfg.worker_jwt = os.environ["CI_WORKER_JWT"].strip()
         if os.environ.get("CI_WORKER_SANDBOX"):
             cfg.sandbox = os.environ["CI_WORKER_SANDBOX"].strip()  # type: ignore[assignment]
+        if os.environ.get("CI_WORKER_SANDBOX_SLICE"):
+            cfg.sandbox_slice = os.environ["CI_WORKER_SANDBOX_SLICE"].strip()
+        if os.environ.get("CI_WORKER_SANDBOX_SWAP_MB"):
+            cfg.sandbox_swap_mb = max(0, int(os.environ["CI_WORKER_SANDBOX_SWAP_MB"]))
         if os.environ.get("CI_WORKER_WORK_DIR"):
             cfg.work_dir = os.environ["CI_WORKER_WORK_DIR"].strip()
         if os.environ.get("CI_WORKER_CACHE_DIR"):

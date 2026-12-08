@@ -321,7 +321,7 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.0.3" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.0.4" }}</span>
       </div>
       <div class="tabs">
         <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">集群状态</button>
