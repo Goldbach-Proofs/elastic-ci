@@ -606,4 +606,22 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert (await client.get("/api/admin/v1/jobs/job-b1")).status_code == 401
         assert (await client.get("/api/admin/v1/jobs/job-b1/log")).status_code == 401
         assert (await client.post("/api/admin/v1/jobs/job-b1/cancel", json={"reason": "x"})).status_code == 401
+
+        # 6. Master startup / stall lease grace protects active running jobs from false reaping
+        assert (await submit_job(client, "job-grace-1", "dave")).status_code == 202
+        lease_d = (
+            await client.post(
+                "/api/worker/v1/jobs/lease?wait=0",
+                headers={"Authorization": f"Bearer {w1_tok}"},
+                json={},
+            )
+        ).json()
+        assert lease_d["job_id"] == "job-grace-1"
+        # Simulate an already-expired lease right after a host stall or Master restart
+        store._conn.execute("UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?", (time.time() - 10, "job-grace-1"))
+        store._conn.commit()
+        assert store.extend_active_leases(180) == 1
+        req_after, fail_after = store.reap_expired_leases(180)
+        assert req_after == [] and fail_after == []
+        assert store.get_job_row("job-grace-1")["status"] == "running"
     store.close()
