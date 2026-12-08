@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 export default defineConfig({
   plugins: [vue()],
-  base: "/",
+  base: "./",
   build: {
     outDir: resolve(__dirname, "../src/goldbach_ci/master/static"),
     emptyOutDir: true,

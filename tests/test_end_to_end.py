@@ -576,4 +576,23 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         )
         assert hb1_after.status_code == 200
         assert "job-a2" in hb1_after.json()["cancel_jobs"]
+
+        # 5. Public read-only dashboard APIs work without admin token and strip sensitive fields
+        pub_w = await client.get("/api/public/v1/workers")
+        assert pub_w.status_code == 200
+        w_list = pub_w.json()
+        assert len(w_list) >= 2
+        assert all(w["jti"] == "" for w in w_list)
+
+        pub_j = await client.get("/api/public/v1/jobs?status=accepted")
+        assert pub_j.status_code == 200
+        j_items = pub_j.json()["items"]
+        assert len(j_items) == 1
+        assert j_items[0]["job_id"] == "job-b1"
+        assert "diagnostic" not in j_items[0]
+        assert "frozen_statement" not in j_items[0]
+
+        # Admin-only detail & log endpoints remain protected without token
+        assert (await client.get("/api/admin/v1/jobs/job-b1")).status_code == 401
+        assert (await client.get("/api/admin/v1/jobs/job-b1/log")).status_code == 401
     store.close()

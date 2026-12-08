@@ -198,7 +198,12 @@ export interface IssueTokenResp {
   env_snippet: string;
 }
 
+export const BASE_PREFIX =
+  typeof window !== "undefined" && window.location.pathname.startsWith("/monitor") ? "/monitor" : "";
+
 export async function apiFetch<T>(path: string, token?: string, init?: RequestInit): Promise<T> {
+  const resolvedPath =
+    path.startsWith("/") && BASE_PREFIX && !path.startsWith(`${BASE_PREFIX}/`) ? `${BASE_PREFIX}${path}` : path;
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string> | undefined),
   };
@@ -208,7 +213,7 @@ export async function apiFetch<T>(path: string, token?: string, init?: RequestIn
   if (init?.body && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(resolvedPath, { ...init, headers });
   if (!resp.ok) {
     const text = await resp.text();
     throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240)}`);
