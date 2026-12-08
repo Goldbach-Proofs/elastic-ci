@@ -73,6 +73,34 @@ def test_rejects_file_over_128kib() -> None:
     assert any(v.code == "file_too_large" for v in res.violations)
 
 
+def test_allows_128_bundle_files_and_rejects_129() -> None:
+    def _make_n_files(n: int) -> bytes:
+        helpers = {
+            f"lean/Conjectures/Cuts/TaskMany/P{i}.lean": f"def p{i} : Nat := {i}\n".encode()
+            for i in range(1, n)
+        }
+        entry_imps = "".join(f"import Conjectures.Cuts.TaskMany.P{i}\n" for i in range(1, n))
+        helpers["lean/Conjectures/Cuts/TaskMany.lean"] = (entry_imps + "theorem t : True := trivial\n").encode()
+        return make_targz(helpers)
+
+    res_ok = validate_bundle(
+        _make_n_files(128),
+        expected_module="Conjectures.Cuts.TaskMany",
+        expected_entry_file=None,
+        main_community_graph={},
+    )
+    assert res_ok.ok, res_ok.violations
+
+    res_bad = validate_bundle(
+        _make_n_files(129),
+        expected_module="Conjectures.Cuts.TaskMany",
+        expected_entry_file=None,
+        main_community_graph={},
+    )
+    assert not res_bad.ok
+    assert any(v.code == "too_many_files" for v in res_bad.violations)
+
+
 def test_rejects_cycle_and_unreachable_island() -> None:
     cyclic = make_targz(
         {
