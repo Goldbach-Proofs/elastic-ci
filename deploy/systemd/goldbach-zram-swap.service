@@ -1,0 +1,14 @@
+[Unit]
+Description=Goldbach CI 128 GiB zstd ZRAM swap cushion
+DefaultDependencies=no
+Before=swap.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/goldbach-zram-setup.sh
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 2>/dev/null || true; zramctl --reset /dev/zram0 2>/dev/null || true'
+
+[Install]
+WantedBy=swap.target multi-user.target

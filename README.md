@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`goldbach-ci` `4.0.0-beta.1`)
+# Goldbach Elastic CI v4 (`goldbach-ci` `4.0.4`)
 
 面向 **Goldbach-Proofs** 平台的独立、解耦 Lean 4（`v4.36.0`）形式化证明分布式核验系统。
 
@@ -17,7 +17,7 @@
   - OSS 按 repo 路径 + 缓存键存放 `maintenance/goldbach-main/ci-v4/artifacts/<Module/Path>/{cache_key}.olean` 与 `{cache_key}.leck.tar.gz`（Leck 产物读写严格限定 `trusted` Worker）。
   - Worker 本地共享缓存同样并排存放 `/var/lib/goldbach-ci-v4/cache/olean/{cache_key}.{olean,leck.tar.gz}`，与 Leck 活动目录 `cache/leck/{records,objects}` 严格隔离。
   - 提供一次性只读导入命令 `goldbach-ci master import-legacy-cache`，可直接从旧 CI `mirror.sqlite` 零拷贝挂载存量 OSS `.olean`，并将本机 `/var/cache/goldbach-lean-deps` 硬链接复用到新缓存目录（零重编、零额外占盘）。
-- **四段独立超时预算 + 总硬限兜底（对齐现网生产 CI）**：`cache_fetch_timeout_s`、`dep_compile_timeout_s`（上线预热期默认 `3600s`，稳定后可收回 `1800s`）、`compile_timeout_s`（`3600s`）、`replay_timeout_s`（`standard 2400s / grh 4500s`）各自独立计费，再加 `job_timeout_s` 兜底，`fsize_mb` / `max_artifact_upload_mb` 统一放宽至 `1024 MiB`。
+- **四段独立超时预算 + 沙箱内核加固 + 可控内存超售**：`cache_fetch`（`5m`）、`dep_compile`（`90m`）、`compile`（`90m`）、`replay`（`90m`）独立计费，总硬限 `270m`，`fsize_mb` / `max_artifact_upload_mb = 1024 MiB`；沙箱内置 **128 MiB 栈上限**（`LimitSTACK` + `--tstack=131072` + `RUST_MIN_STACK`）、`TasksMax=4096`、`LimitCORE=0`，并支持通过 `sandbox_slice` + `sandbox_swap_mb` 接入宿主机 `goldbach-ci-workers.slice` 与 `zstd` ZRAM 护栏实现可控超售（详见 [docs/deployment.md](docs/deployment.md) §6.4）。
 - **零 Node.js 生产部署**：Vue 3 管理面板（支持服务端分页、搜索、弹窗详情、实时日志与节点管理）已预编译至 `src/goldbach_ci/master/static/`，生产服务器只需 Python + `uv`。
 
 ---

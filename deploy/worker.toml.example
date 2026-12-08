@@ -12,6 +12,10 @@ min_free_disk_gb = 10.0
 # Linux 生产默认用 systemd-run cgroup v2 硬墙；本地 Windows/无 systemd 开发调试改为 "subprocess"
 sandbox = "systemd"
 sandbox_user = "goldbach-sandbox"
+# 可控内存超售护栏（4.0.4+）：将瞬态 gbci-job-* 沙箱统一纳入父级 slice，并允许单沙箱最多 4 GiB zram 气囊
+# 宿主机需配套部署 deploy/systemd/goldbach-ci-workers.slice 与 128G zstd zram（见 docs/deployment.md §6.4）
+sandbox_slice = "goldbach-ci-workers.slice"
+sandbox_swap_mb = 4096
 # 若复用主 CI 现成工具链，可填绝对路径，例如：
 # lean_bin = "/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean"
 # leck_bin = "/opt/goldbach-ci/checker-releases/leck-036-bc079c289-pr8178/bundle/leck"

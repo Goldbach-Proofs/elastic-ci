@@ -1,0 +1,15 @@
+[Unit]
+Description=Goldbach CI v4 Workers and Lean Sandboxes Resource Guardrail Slice
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+TasksAccounting=yes
+# On a 48C / 251 GiB host running 5 standard + 5 grh workers:
+# - Soft throttle & reclaim starts at 205 GiB (spilling cold pages to zstd zram)
+# - Hard cap at 230 GiB strictly reserves 21+ GiB for Linux OS, Master, and SSH tunnels
+# - Slice-wide swap cap at 64 GiB bounds total zram usage (~20-25 GiB physical RAM at 2.5-3x zstd ratio)
+MemoryHigh=205G
+MemoryMax=230G
+MemorySwapMax=64G
