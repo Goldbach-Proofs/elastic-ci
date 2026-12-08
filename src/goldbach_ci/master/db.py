@@ -768,14 +768,22 @@ class MasterStore:
             if now_ts - last_rec >= 30.0:
                 self._host_history_last_ts[hkey] = now_ts
                 buf = self._host_history.setdefault(hkey, deque(maxlen=720))
+                prev = buf[-1] if buf else None
+                is_legacy_hb = (not req.worker_version) and req.zram_total_mb <= 0 and req.slice_mem_max_mb <= 0
+                zram_used = prev.zram_used_mb if (is_legacy_hb and prev is not None) else round(float(req.zram_used_mb), 1)
+                slice_used = (
+                    prev.slice_mem_used_mb
+                    if (is_legacy_hb and prev is not None)
+                    else round(float(req.slice_mem_used_mb), 1)
+                )
                 buf.append(
                     HostHistoryPoint(
                         sampled_at=datetime.fromtimestamp(now_ts, tz=UTC),
                         cpu_pct=round(float(req.cpu_pct), 1),
                         mem_used_mb=int(req.mem_used_mb),
                         mem_total_mb=int(req.mem_total_mb),
-                        zram_used_mb=round(float(req.zram_used_mb), 1),
-                        slice_mem_used_mb=round(float(req.slice_mem_used_mb), 1),
+                        zram_used_mb=zram_used,
+                        slice_mem_used_mb=slice_used,
                     )
                 )
             for active in req.active_jobs:
@@ -1283,6 +1291,16 @@ class MasterStore:
         for hname in sorted(host_groups.keys()):
             group = host_groups[hname]
             freshest = max(group, key=lambda r: float(r["last_heartbeat_at"]))
+            zram_src = max(
+                (r for r in group if float(r["zram_total_mb"] or 0.0) > 0.0),
+                key=lambda r: float(r["last_heartbeat_at"]),
+                default=freshest,
+            )
+            slice_src = max(
+                (r for r in group if float(r["slice_mem_max_mb"] or 0.0) > 0.0),
+                key=lambda r: float(r["last_heartbeat_at"]),
+                default=freshest,
+            )
             host_tiers = list(dict.fromkeys(str(r["tier"]) for r in group))
             hosts.append(
                 HostTelemetryView(
@@ -1295,13 +1313,13 @@ class MasterStore:
                     mem_used_mb=int(freshest["mem_used_mb"]),
                     mem_total_mb=int(freshest["mem_total_mb"]),
                     disk_free_gb=float(freshest["disk_free_gb"]),
-                    zram_used_mb=float(freshest["zram_used_mb"] or 0.0),
-                    zram_total_mb=float(freshest["zram_total_mb"] or 0.0),
+                    zram_used_mb=float(zram_src["zram_used_mb"] or 0.0),
+                    zram_total_mb=float(zram_src["zram_total_mb"] or 0.0),
                     zram_compr_ratio=(
-                        float(freshest["zram_compr_ratio"]) if freshest["zram_compr_ratio"] is not None else None
+                        float(zram_src["zram_compr_ratio"]) if zram_src["zram_compr_ratio"] is not None else None
                     ),
-                    slice_mem_used_mb=float(freshest["slice_mem_used_mb"] or 0.0),
-                    slice_mem_max_mb=float(freshest["slice_mem_max_mb"] or 0.0),
+                    slice_mem_used_mb=float(slice_src["slice_mem_used_mb"] or 0.0),
+                    slice_mem_max_mb=float(slice_src["slice_mem_max_mb"] or 0.0),
                     sampled_at=datetime.fromtimestamp(float(freshest["last_heartbeat_at"]), tz=UTC),
                 )
             )
