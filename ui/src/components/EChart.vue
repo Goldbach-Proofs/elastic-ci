@@ -29,11 +29,20 @@ const props = defineProps<{
 const el = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
 let ro: ResizeObserver | null = null;
+let lastJson = "";
+
+function applyOption(opt: EChartsCoreOption, initial = false) {
+  if (!chart) return;
+  const serialized = JSON.stringify(opt);
+  if (!initial && serialized === lastJson) return;
+  lastJson = serialized;
+  chart.setOption(opt, { notMerge: initial });
+}
 
 onMounted(() => {
   if (!el.value) return;
   chart = echarts.init(el.value, undefined, { renderer: "canvas" });
-  chart.setOption(props.option, { notMerge: true });
+  applyOption(props.option, true);
   ro = new ResizeObserver(() => {
     chart?.resize();
   });
@@ -43,7 +52,7 @@ onMounted(() => {
 watch(
   () => props.option,
   (opt) => {
-    chart?.setOption(opt, { notMerge: true });
+    applyOption(opt, false);
   },
   { deep: true },
 );

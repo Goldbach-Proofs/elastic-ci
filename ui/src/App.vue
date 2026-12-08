@@ -27,7 +27,6 @@ import EChart from "./components/EChart.vue";
 import {
   apiFetch,
   type AdminOverview,
-  type HostTelemetryView,
   type IssueTokenResp,
   type JobDetail,
   type JobListResp,
@@ -289,112 +288,125 @@ const throughputChartOption = computed<EChartsCoreOption>(() => {
   };
 });
 
-function hostHistoryOption(h: HostTelemetryView): EChartsCoreOption {
-  const pts = pubStatus.value?.host_history?.[h.hostname] || [];
-  const labels = pts.map((p) => dayjs(p.sampled_at).format("HH:mm"));
-  const cpu = pts.map((p) => p.cpu_pct);
-  const ramGb = pts.map((p) => Number((p.mem_used_mb / 1024).toFixed(1)));
-  const sliceGb = pts.map((p) => Number((p.slice_mem_used_mb / 1024).toFixed(1)));
-  const zramGb = pts.map((p) => Number((p.zram_used_mb / 1024).toFixed(1)));
-  const totalGb = Math.max(16, Math.round(h.mem_total_mb / 1024));
-  const sliceCapGb = h.slice_mem_max_mb > 0 ? Math.round(h.slice_mem_max_mb / 1024) : 0;
+const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
+  const result: Record<string, EChartsCoreOption> = {};
+  const hosts = pubStatus.value?.hosts || [];
+  const histMap = pubStatus.value?.host_history || {};
+  for (const h of hosts) {
+    const pts = histMap[h.hostname] || [];
+    const labels = pts.map((p) => dayjs(p.sampled_at).format("HH:mm"));
+    const cpu = pts.map((p) => p.cpu_pct);
+    const ramGb = pts.map((p) => Number((p.mem_used_mb / 1024).toFixed(1)));
+    const sliceGb = pts.map((p) => Number((p.slice_mem_used_mb / 1024).toFixed(1)));
+    const zramGb = pts.map((p) => Number((p.zram_used_mb / 1024).toFixed(1)));
+    const totalGb = Math.max(16, Math.round(h.mem_total_mb / 1024));
+    const sliceCapGb = h.slice_mem_max_mb > 0 ? Math.round(h.slice_mem_max_mb / 1024) : 0;
 
-  return {
-    backgroundColor: "transparent",
-    animationDuration: 220,
-    grid: { top: 32, left: 48, right: 44, bottom: 24 },
-    tooltip: {
-      trigger: "axis",
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
-    },
-    legend: {
-      top: 0,
-      left: 4,
-      itemWidth: 12,
-      itemHeight: 8,
-      textStyle: { color: "#8b9bb0", fontSize: 11 },
-    },
-    xAxis: {
-      type: "category",
-      data: labels,
-      boundaryGap: false,
-      axisLine: { lineStyle: { color: "#253445" } },
-      axisTick: { show: false },
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-    },
-    yAxis: [
-      {
-        type: "value",
-        name: "GiB",
-        nameTextStyle: { color: "#8b9bb0", fontSize: 10 },
-        min: 0,
-        max: totalGb,
+    result[h.hostname] = {
+      backgroundColor: "transparent",
+      animation: false,
+      grid: { top: 38, left: 48, right: 44, bottom: 24 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "#0e1722",
+        borderColor: "#2f435c",
+        textStyle: { color: "#e6edf3", fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        right: 48,
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: "#8b9bb0", fontSize: 11 },
+      },
+      xAxis: {
+        type: "category",
+        data: labels,
+        boundaryGap: false,
+        axisLine: { lineStyle: { color: "#253445" } },
+        axisTick: { show: false },
         axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-        splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
       },
-      {
-        type: "value",
-        name: "CPU%",
-        nameTextStyle: { color: "#8b9bb0", fontSize: 10 },
-        min: 0,
-        max: 100,
-        axisLabel: { color: "#38bdf8", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-        splitLine: { show: false },
-      },
-    ],
-    series: [
-      {
-        name: "整机内存 (GiB)",
-        type: "line",
-        yAxisIndex: 0,
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 2, color: "#22c55e" },
-        areaStyle: { color: "rgba(34, 197, 94, 0.10)" },
-        data: ramGb,
-      },
-      {
-        name: "Worker Slice (GiB)",
-        type: "line",
-        yAxisIndex: 0,
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 2, color: "#c084fc" },
-        markLine:
-          sliceCapGb > 0
-            ? {
-                silent: true,
-                symbol: "none",
-                lineStyle: { color: "#f59e0b", type: "dashed", width: 1 },
-                label: { formatter: `护栏 ${sliceCapGb}G`, color: "#fbbf24", fontSize: 10, position: "insideEndTop" },
-                data: [{ yAxis: sliceCapGb }],
-              }
-            : undefined,
-        data: sliceGb,
-      },
-      {
-        name: "ZRAM (GiB)",
-        type: "line",
-        yAxisIndex: 0,
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 1.5, color: "#f59e0b" },
-        data: zramGb,
-      },
-      {
-        name: "CPU (%)",
-        type: "line",
-        yAxisIndex: 1,
-        smooth: true,
-        showSymbol: false,
-        lineStyle: { width: 2, color: "#38bdf8" },
-        data: cpu,
-      },
-    ],
-  };
-}
+      yAxis: [
+        {
+          type: "value",
+          name: "GiB",
+          nameGap: 10,
+          nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 14, 0, 0] },
+          min: 0,
+          max: totalGb,
+          axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+          splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
+        },
+        {
+          type: "value",
+          name: "CPU%",
+          nameGap: 10,
+          nameTextStyle: { color: "#38bdf8", fontSize: 11, padding: [0, 0, 0, 12] },
+          min: 0,
+          max: 100,
+          axisLabel: { color: "#38bdf8", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: "整机内存 (GiB)",
+          type: "line",
+          yAxisIndex: 0,
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#22c55e" },
+          lineStyle: { width: 2, color: "#22c55e" },
+          areaStyle: { color: "rgba(34, 197, 94, 0.10)" },
+          data: ramGb,
+        },
+        {
+          name: "Worker Slice (GiB)",
+          type: "line",
+          yAxisIndex: 0,
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#c084fc" },
+          lineStyle: { width: 2, color: "#c084fc" },
+          markLine:
+            sliceCapGb > 0
+              ? {
+                  silent: true,
+                  animation: false,
+                  symbol: "none",
+                  lineStyle: { color: "#f59e0b", type: "dashed", width: 1 },
+                  label: { formatter: `护栏 ${sliceCapGb}G`, color: "#fbbf24", fontSize: 10, position: "insideEndTop" },
+                  data: [{ yAxis: sliceCapGb }],
+                }
+              : undefined,
+          data: sliceGb,
+        },
+        {
+          name: "ZRAM (GiB)",
+          type: "line",
+          yAxisIndex: 0,
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#f59e0b" },
+          lineStyle: { width: 1.5, color: "#f59e0b" },
+          data: zramGb,
+        },
+        {
+          name: "CPU (%)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#38bdf8" },
+          lineStyle: { width: 2, color: "#38bdf8" },
+          data: cpu,
+        },
+      ],
+    };
+  }
+  return result;
+});
 
 const errorTotal24h = computed(() =>
   (pubStatus.value?.error_breakdown_24h || []).reduce((acc, item) => acc + item.count, 0),
@@ -495,14 +507,14 @@ async function refreshAll() {
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
-      apiFetch<{ tiers: Record<string, { cpus: number; memory_mb: number }> }>("/api/admin/v1/tiers", adminToken.value),
+      apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
     ]);
     overview.value = ov;
     workers.value = ws;
     jobs.value = jl.items;
     jobsTotal.value = jl.total;
     jobTotalPages.value = jl.total_pages;
-    tiers.value = ts.tiers;
+    tiers.value = ts && typeof ts === "object" ? ts : {};
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
@@ -859,7 +871,7 @@ onUnmounted(() => {
 
             <div v-if="(pubStatus.host_history?.[h.hostname]?.length || 0) >= 2" style="margin-top: 14px">
               <div class="sub" style="margin-bottom: 4px">近期资源水位趋势（最近 6 小时内存环缓冲，30s 粒度）</div>
-              <EChart :option="hostHistoryOption(h)" height="190px" />
+              <EChart :option="hostHistoryOptions[h.hostname]" height="195px" />
             </div>
           </div>
         </div>
