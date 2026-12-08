@@ -1139,6 +1139,7 @@ class MasterStore:
         status: str | None = None,
         kind: str | None = None,
         tier: str | None = None,
+        worker_id: str | None = None,
         submitter: str | None = None,
         task_id: str | None = None,
         q: str | None = None,
@@ -1156,6 +1157,9 @@ class MasterStore:
         if tier:
             clauses.append("tier = ?")
             params.append(tier)
+        if worker_id:
+            clauses.append("worker_id = ?")
+            params.append(worker_id)
         if submitter:
             clauses.append("submitter = ?")
             params.append(submitter)
@@ -1164,8 +1168,8 @@ class MasterStore:
             params.append(task_id)
         if q and q.strip():
             like = f"%{q.strip()}%"
-            clauses.append("(job_id LIKE ? OR task_id LIKE ? OR module LIKE ? OR submitter LIKE ?)")
-            params.extend([like, like, like, like])
+            clauses.append("(job_id LIKE ? OR task_id LIKE ? OR module LIKE ? OR submitter LIKE ? OR worker_id LIKE ?)")
+            params.extend([like, like, like, like, like])
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         eff_limit = max(1, min(limit, 200))
         eff_offset = max(0, offset)

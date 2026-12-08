@@ -55,6 +55,7 @@ function parseInitialParams() {
     status: qs.get("status") || "",
     kind: qs.get("kind") || "",
     tier: qs.get("tier") || "",
+    worker: qs.get("worker") || "",
     q: qs.get("q") || "",
     page: Math.max(1, Number(qs.get("page") || 1) || 1),
   };
@@ -82,7 +83,17 @@ const jobSearch = ref(init.q);
 const jobFilterStatus = ref(init.status);
 const jobFilterKind = ref(init.kind);
 const jobFilterTier = ref(init.tier);
+const jobFilterWorker = ref(init.worker);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
+
+const workerFilterOptions = computed(() => {
+  const ids = new Set<string>();
+  for (const w of workers.value) {
+    if (w.worker_id) ids.add(w.worker_id);
+  }
+  if (jobFilterWorker.value) ids.add(jobFilterWorker.value);
+  return Array.from(ids).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+});
 
 const selectedJob = ref<JobDetail | null>(null);
 const logContent = ref("");
@@ -107,6 +118,7 @@ function syncUrlState() {
     if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
     if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
     if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
+    if (jobFilterWorker.value) qs.set("worker", jobFilterWorker.value);
     if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
     if (jobPage.value > 1) qs.set("page", String(jobPage.value));
   }
@@ -474,6 +486,7 @@ function buildJobsUrl(): string {
   if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
   if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
   if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
+  if (jobFilterWorker.value) qs.set("worker_id", jobFilterWorker.value);
   if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
   return `/api/admin/v1/jobs?${qs.toString()}`;
 }
@@ -666,7 +679,7 @@ watch(tab, () => {
   syncUrlState();
 });
 
-watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobPageSize], () => {
+watch([jobFilterStatus, jobFilterKind, jobFilterTier, jobFilterWorker, jobPageSize], () => {
   jobPage.value = 1;
   syncUrlState();
   if (authed.value) refreshJobsOnly();
@@ -1085,7 +1098,7 @@ onUnmounted(() => {
               v-model="jobSearch"
               class="input mono"
               style="width: 240px"
-              placeholder="搜索 Job / 题目 / 模块 / 提交人"
+              placeholder="搜索 Job / 题目 / 模块 / 提交人 / Worker"
               @keyup.enter="jobPage = 1; refreshJobsOnly()"
             />
             <select v-model="jobFilterStatus" class="input">
@@ -1107,6 +1120,10 @@ onUnmounted(() => {
             <select v-model="jobFilterTier" class="input">
               <option value="">全部档位</option>
               <option v-for="t in Object.keys(tiers)" :key="t" :value="t">{{ t }}</option>
+            </select>
+            <select v-model="jobFilterWorker" class="input mono">
+              <option value="">全部 Worker</option>
+              <option v-for="wid in workerFilterOptions" :key="wid" :value="wid">{{ wid }}</option>
             </select>
             <button class="btn secondary" @click="jobPage = 1; refreshJobsOnly()">
               <Search :size="14" />查询

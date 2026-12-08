@@ -306,7 +306,7 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2 --role master
 
 > **什么时候需要重启 Worker？**  
 > - 只改了 `master/` 或 `ui/`（前端面板、状态页、调度/归档接口）：`--role master` 即可，<1s 完成；  
-> - 改了 `worker/`、`shared/` 或 `pyproject.toml` 版本/依赖：用默认 `--role all`。自 **`4.0.3+`** 起，Worker 收到 `SIGTERM` 优雅停机后会**持续保活心跳直至在途作业完成并正常上报结果**（配合 `KillMode=process` + `TimeoutStopSec=3600`），空闲 Worker 秒级重启、忙碌 Worker 零丢单零重排，直接执行 `update.sh` 即可，无需人工守候。
+> - 改了 `worker/`、`shared/` 或 `pyproject.toml` 版本/依赖：用默认 `--role all`。自 **`4.0.3+`** 起，Worker 收到 `SIGTERM` 优雅停机后会**持续保活心跳直至在途作业完成并正常上报结果**（配合 `KillMode=process` + `TimeoutStopSec=18000` 覆盖 `270m` 任务上限），空闲 Worker 秒级重启、忙碌 Worker 零丢单零重排，直接执行 `update.sh` 即可，无需人工守候。
 
 ### 8.2 生产机（`goldbach-main-ci`）现状与交接清单
 
