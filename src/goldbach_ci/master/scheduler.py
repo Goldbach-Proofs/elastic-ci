@@ -60,6 +60,9 @@ class MasterRuntime:
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._last_alert_ts: dict[str, float] = {}
         self._task_points_cache: dict[str, tuple[int | None, float]] = {}
+        self._task_points_bulk: dict[str, int] = {}
+        self._task_points_bulk_expires: float = 0.0
+        self._task_points_bulk_lock = asyncio.Lock()
 
     def _web_origin(self) -> str:
         from urllib.parse import urlsplit
@@ -72,6 +75,57 @@ class MasterRuntime:
             return ""
         return f"{u.scheme}://{u.netloc}"
 
+    async def _ensure_goldbach_bulk_points(self, origin: str) -> None:
+        """Refresh open Goldbach Desk dynamic points in bulk via /api/tasks.
+
+        Avoids hitting the 1 req/s rate-limited /api/task detail endpoint and never
+        falls back to stale v3 seed scores on /api/v1/tasks for Goldbach tasks.
+        """
+        if time.monotonic() < self._task_points_bulk_expires:
+            return
+        async with self._task_points_bulk_lock:
+            if time.monotonic() < self._task_points_bulk_expires:
+                return
+            fetched: dict[str, int] = {}
+            ok = False
+            try:
+                async def _load_pages() -> bool:
+                    got_any_page = False
+                    async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                        offset = 0
+                        while offset < 2000:
+                            r = await client.get(
+                                f"{origin}/api/tasks?limit=100&offset={offset}&include_challenges=1"
+                            )
+                            if r.status_code != 200:
+                                break
+                            got_any_page = True
+                            data = r.json()
+                            tasks = data.get("tasks") or []
+                            for t in tasks:
+                                if not isinstance(t, dict):
+                                    continue
+                                tid = t.get("id")
+                                pts = t.get("points")
+                                if isinstance(tid, str) and tid and isinstance(pts, (int, float)):
+                                    fetched[tid] = int(round(pts))
+                            avail = int(data.get("available") or 0)
+                            offset += len(tasks)
+                            if not tasks or (avail > 0 and offset >= avail):
+                                break
+                    return got_any_page
+
+                ok = await asyncio.wait_for(_load_pages(), timeout=6.0)
+            except Exception:
+                ok = False
+            now2 = time.monotonic()
+            if ok:
+                self._task_points_bulk = fetched
+                self._task_points_bulk_expires = now2 + 90.0
+            else:
+                # Keep previous snapshot if any; retry shortly
+                self._task_points_bulk_expires = now2 + 20.0
+
     async def resolve_task_points(self, task_ids: list[str]) -> dict[str, int | None]:
         """Best-effort cached lookup of live dynamic task points from goldbach-web."""
         from urllib.parse import quote
@@ -79,52 +133,58 @@ class MasterRuntime:
         unique = [t for t in dict.fromkeys(task_ids) if t and not t.startswith("internal:")]
         if not unique:
             return {}
+        origin = self._web_origin()
+        if not origin:
+            return {}
+
+        if any(t.startswith("L-goldbach-") for t in unique):
+            await self._ensure_goldbach_bulk_points(origin)
+
         now = time.monotonic()
         result: dict[str, int | None] = {}
-        missing: list[str] = []
+        missing_other: list[str] = []
         for tid in unique:
+            if tid in self._task_points_bulk:
+                result[tid] = self._task_points_bulk[tid]
+                continue
+            if tid.startswith("L-goldbach-"):
+                # Proved/retired Goldbach tasks are absent from /api/tasks and have no active bounty.
+                # Never fall back to /api/v1/tasks, which only stores stale v3 seed scores (e.g. 284).
+                result[tid] = None
+                continue
             cached = self._task_points_cache.get(tid)
             if cached is not None and cached[1] > now:
                 result[tid] = cached[0]
             else:
-                missing.append(tid)
-        if not missing:
-            return result
-        origin = self._web_origin()
-        if not origin:
+                missing_other.append(tid)
+
+        if not missing_other:
             return result
 
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(2)
 
-        async def _fetch_one(client: httpx.AsyncClient, tid: str) -> tuple[str, int | None, float]:
+        async def _fetch_other(client: httpx.AsyncClient, tid: str) -> tuple[str, int | None, float]:
+            prev_val = self._task_points_cache.get(tid, (None, 0.0))[0]
             async with sem:
                 q_tid = quote(tid, safe="")
                 try:
-                    # 1. Primary: Goldbach Desk live dynamic bounty (/api/task?lemma=...)
-                    r = await client.get(f"{origin}/api/task?lemma={q_tid}")
-                    if r.status_code == 200:
-                        data = r.json()
-                        pts = data.get("points")
-                        if isinstance(pts, (int, float)):
-                            return tid, int(round(pts)), 120.0
-                    # 2. Fallback: v3 control-plane tasks endpoint for non-Goldbach desks
                     r2 = await client.get(f"{origin}/api/v1/tasks/{q_tid}")
                     if r2.status_code == 200:
                         data2 = r2.json()
                         pts2 = data2.get("points")
                         if isinstance(pts2, (int, float)):
-                            return tid, int(round(pts2)), 120.0
-                    if r.status_code == 404 and r2.status_code == 404:
-                        return tid, None, 300.0
+                            return tid, int(round(pts2)), 300.0
+                    if r2.status_code == 404:
+                        return tid, None, 600.0
                 except Exception:
-                    return tid, None, 30.0
-                return tid, None, 60.0
+                    return tid, prev_val, 30.0
+                return tid, prev_val, 30.0
 
         try:
-            async with httpx.AsyncClient(timeout=2.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=2.5, follow_redirects=True) as client:
                 fetched = await asyncio.wait_for(
-                    asyncio.gather(*(_fetch_one(client, tid) for tid in missing), return_exceptions=True),
-                    timeout=2.5,
+                    asyncio.gather(*(_fetch_other(client, tid) for tid in missing_other), return_exceptions=True),
+                    timeout=4.0,
                 )
             now2 = time.monotonic()
             for item in fetched:
