@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS workers (
     worker_version      TEXT NOT NULL DEFAULT '',
     zram_used_mb        REAL NOT NULL DEFAULT 0.0,
     zram_total_mb       REAL NOT NULL DEFAULT 0.0,
+    zram_phys_mb        REAL NOT NULL DEFAULT 0.0,
     zram_compr_ratio    REAL,
     slice_mem_used_mb   REAL NOT NULL DEFAULT 0.0,
     slice_mem_max_mb    REAL NOT NULL DEFAULT 0.0,
@@ -259,6 +260,7 @@ class MasterStore:
             ("workers", "worker_version", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "zram_used_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "zram_total_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_phys_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "zram_compr_ratio", "REAL"),
             ("workers", "slice_mem_used_mb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "slice_mem_max_mb", "REAL NOT NULL DEFAULT 0.0"),
@@ -695,14 +697,14 @@ class MasterStore:
                 INSERT INTO workers (
                     worker_id, hostname, trust, tier, jti, status, drain_requested,
                     lean_version, leck_version, worker_version,
-                    zram_used_mb, zram_total_mb, zram_compr_ratio,
+                    zram_used_mb, zram_total_mb, zram_phys_mb, zram_compr_ratio,
                     slice_mem_used_mb, slice_mem_max_mb,
                     base_snapshot_id,
                     cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
                     worker_cpu_cores, worker_mem_mb, worker_ram_mb, worker_swap_mb, worker_peak_mem_mb, active_sandboxes,
                     worker_cpu_limit, worker_mem_limit_mb, worker_swap_limit_mb,
                     active_job_id, active_stage, active_progress, last_heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     hostname = excluded.hostname,
                     trust = excluded.trust,
@@ -714,6 +716,7 @@ class MasterStore:
                     worker_version = excluded.worker_version,
                     zram_used_mb = excluded.zram_used_mb,
                     zram_total_mb = excluded.zram_total_mb,
+                    zram_phys_mb = excluded.zram_phys_mb,
                     zram_compr_ratio = excluded.zram_compr_ratio,
                     slice_mem_used_mb = excluded.slice_mem_used_mb,
                     slice_mem_max_mb = excluded.slice_mem_max_mb,
@@ -750,6 +753,7 @@ class MasterStore:
                     req.worker_version,
                     req.zram_used_mb,
                     req.zram_total_mb,
+                    req.zram_phys_mb,
                     req.zram_compr_ratio,
                     req.slice_mem_used_mb,
                     req.slice_mem_max_mb,
@@ -1262,7 +1266,7 @@ class MasterStore:
                 """
                 SELECT worker_id, hostname, tier, status, active_job_id,
                        cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
-                       zram_used_mb, zram_total_mb, zram_compr_ratio,
+                       zram_used_mb, zram_total_mb, zram_phys_mb, zram_compr_ratio,
                        slice_mem_used_mb, slice_mem_max_mb, last_heartbeat_at
                 FROM workers
                 """
@@ -1366,6 +1370,7 @@ class MasterStore:
                     disk_free_gb=float(freshest["disk_free_gb"]),
                     zram_used_mb=float(zram_src["zram_used_mb"] or 0.0),
                     zram_total_mb=float(zram_src["zram_total_mb"] or 0.0),
+                    zram_phys_mb=float(zram_src["zram_phys_mb"] or 0.0),
                     zram_compr_ratio=(
                         float(zram_src["zram_compr_ratio"]) if zram_src["zram_compr_ratio"] is not None else None
                     ),

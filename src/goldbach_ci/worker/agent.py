@@ -198,6 +198,7 @@ class WorkerAgent:
             worker_version=__version__,
             zram_used_mb=telem.zram_used_mb,
             zram_total_mb=telem.zram_total_mb,
+            zram_phys_mb=telem.zram_phys_mb,
             zram_compr_ratio=telem.zram_compr_ratio,
             slice_mem_used_mb=telem.slice_mem_used_mb,
             slice_mem_max_mb=telem.slice_mem_max_mb,
@@ -714,7 +715,20 @@ class WorkerAgent:
                 for mod in lease.submission_dag
                 if relpath_from_module(mod) in files_sha256
             }
-            all_dag = {**lease.external_dag, **lease.submission_dag}
+            all_known_mods = set(lease.external_dag.keys()) | set(lease.submission_dag.keys())
+            full_sub_dag: dict[str, list[str]] = {}
+            for mod, local_deps in lease.submission_dag.items():
+                rel = relpath_from_module(mod)
+                raw_bytes = files.get(rel)
+                if raw_bytes is not None:
+                    full_sub_dag[mod] = [
+                        imp
+                        for imp in parse_imports_fast(raw_bytes.decode("utf-8", errors="replace"))
+                        if imp in all_known_mods
+                    ]
+                else:
+                    full_sub_dag[mod] = list(local_deps)
+            all_dag = {**lease.external_dag, **full_sub_dag}
             all_hashes = {**lease.external_sources_sha256, **sub_src_hashes}
             all_keys = self._compute_dag_cache_keys(all_dag, all_hashes, snap_id, self.cfg.expected_lean_version)
             leck_store = self.cache.root / "leck"

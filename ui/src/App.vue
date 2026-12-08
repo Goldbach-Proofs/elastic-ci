@@ -561,20 +561,46 @@ function logoutAdmin() {
   selectedJob.value = null;
 }
 
+const confirmDeleteWorkerId = ref<string | null>(null);
+
+function formatZramPhys(h: { zram_used_mb: number; zram_phys_mb?: number; zram_compr_ratio: number | null }): string {
+  if (h.zram_phys_mb && h.zram_phys_mb > 0) {
+    return `实占 ${(h.zram_phys_mb / 1024).toFixed(1)} GiB`;
+  }
+  if (h.zram_used_mb > 0 && h.zram_compr_ratio && h.zram_compr_ratio > 0) {
+    return `实占 ~${(h.zram_used_mb / h.zram_compr_ratio / 1024).toFixed(1)} GiB`;
+  }
+  return "";
+}
+
 async function toggleDrain(w: WorkerView) {
-  await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}/drain`, adminToken.value, {
-    method: "POST",
-    body: JSON.stringify({ drain: !w.drain_requested }),
-  });
-  await refreshAll();
+  try {
+    errorMsg.value = "";
+    await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}/drain`, adminToken.value, {
+      method: "POST",
+      body: JSON.stringify({ drain: !w.drain_requested }),
+    });
+    await refreshAll();
+  } catch (err: unknown) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function deleteWorker(w: WorkerView) {
-  if (!window.confirm(`确认删除离线节点 ${w.worker_id}？（历史任务记录会保留）`)) return;
-  await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}`, adminToken.value, {
-    method: "DELETE",
-  });
-  await refreshAll();
+  if (confirmDeleteWorkerId.value !== w.worker_id) {
+    confirmDeleteWorkerId.value = w.worker_id;
+    return;
+  }
+  confirmDeleteWorkerId.value = null;
+  try {
+    errorMsg.value = "";
+    await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}`, adminToken.value, {
+      method: "DELETE",
+    });
+    await refreshAll();
+  } catch (err: unknown) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function openJob(jobId: string) {
@@ -869,8 +895,9 @@ onUnmounted(() => {
                 <div class="host-metric-label">
                   <span>ZRAM 气囊</span>
                   <span class="mono">
-                    {{ (h.zram_used_mb / 1024).toFixed(2) }} / {{ (h.zram_total_mb / 1024).toFixed(0) }} GiB
-                    <template v-if="h.zram_compr_ratio">· {{ h.zram_compr_ratio }}x</template>
+                    {{ (h.zram_used_mb / 1024).toFixed(1) }} / {{ (h.zram_total_mb / 1024).toFixed(0) }} GiB
+                    <template v-if="formatZramPhys(h)">· {{ formatZramPhys(h) }}</template>
+                    <template v-if="h.zram_compr_ratio"> ({{ h.zram_compr_ratio }}x)</template>
                   </span>
                 </div>
                 <div class="bar">
@@ -1134,9 +1161,14 @@ onUnmounted(() => {
                 <td class="mono">{{ w.jobs_completed }} / {{ w.jobs_failed }}</td>
                 <td class="sub mono" :title="fmtTime(w.last_heartbeat_at)">{{ fmtRelative(w.last_heartbeat_at) }}</td>
                 <td>
-                  <button v-if="w.status === 'offline'" class="btn danger sm" @click="deleteWorker(w)">
+                  <button
+                    v-if="w.status === 'offline'"
+                    class="btn danger sm"
+                    @click="deleteWorker(w)"
+                    @blur="confirmDeleteWorkerId === w.worker_id && (confirmDeleteWorkerId = null)"
+                  >
                     <Trash2 :size="14" />
-                    删除节点
+                    {{ confirmDeleteWorkerId === w.worker_id ? "确认删除?" : "删除节点" }}
                   </button>
                   <button v-else class="btn secondary sm" @click="toggleDrain(w)">
                     <PlayCircle v-if="w.drain_requested" :size="14" />
