@@ -122,7 +122,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 #### Policy v4 入口静态预检规则（Master `<10ms` 同步拒绝）
 
 1. 压缩包必须为合法 `.tar.gz`，无路径穿越、无符号链接，仅包含 `lean/Conjectures/**` 下的 `.lean` 文件。
-2. 单文件 `<= 128 KiB`，总文件数 `<= 96`，未压缩源码总计 `<= 12 MiB`（`.tar.gz` `<= 16 MiB`），目录嵌套深度 `<= 3`。
+2. 单文件 `<= 128 KiB`，总文件数 `<= 128`，未压缩源码总计 `<= 16 MiB`（`.tar.gz` `<= 20 MiB`），目录嵌套深度 `<= 3`。
 3. 路径与模块段名严格符合 `^[A-Z][A-Za-z0-9]*$`，UTF-8 编码且仅允许 LF 换行（禁止 CRLF）。
 4. 禁止禁用词（`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`implemented_by`、`extern`、`native_decide`、`set_option debug.`、`#eval`、`#print` 等）及以 `add_` 开头的非规范声明。
 5. 入口模块必须存在，提交内部 `import` 构成无环 DAG 且所有文件必须从入口可达（无孤岛文件）。

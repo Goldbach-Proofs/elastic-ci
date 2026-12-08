@@ -12,9 +12,9 @@ from typing import Any
 LEAN_TOOLCHAIN_LOCKED = "4.36.0"
 
 MAX_SINGLE_FILE_BYTES = 128 * 1024  # 128 KiB hard ceiling per .lean file
-MAX_BUNDLE_FILES = 96  # <= 96 .lean files per submission
-MAX_BUNDLE_UNCOMPRESSED_BYTES = 12 * 1024 * 1024  # 12 MiB total source
-MAX_BUNDLE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB compressed .tar.gz cap
+MAX_BUNDLE_FILES = 128  # <= 128 .lean files per submission
+MAX_BUNDLE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024  # 16 MiB total source
+MAX_BUNDLE_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed .tar.gz cap
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
 MAX_EXTERNAL_CLOSURE = 128  # <= 128 transitive external Conjectures.* modules
 
