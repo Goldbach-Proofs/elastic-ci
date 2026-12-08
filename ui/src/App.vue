@@ -1032,7 +1032,13 @@ onUnmounted(() => {
                 <td class="mono" style="min-width: 195px">
                   <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
                     <span>CPU {{ w.worker_cpu_cores.toFixed(2) }} / {{ w.worker_cpu_limit ? `${w.worker_cpu_limit}C` : "-" }}</span>
-                    <span v-if="w.active_sandboxes > 0" class="badge b-warn">沙箱 x{{ w.active_sandboxes }}</span>
+                    <span
+                      v-if="w.active_sandboxes > 0"
+                      class="badge b-warn"
+                      :title="`当前运行中的隔离编译/核验进程数：${w.active_sandboxes}`"
+                    >
+                      并发 ×{{ w.active_sandboxes }}
+                    </span>
                     <span v-else class="badge b-muted">待机</span>
                   </div>
                   <div style="margin-top: 3px">
