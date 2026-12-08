@@ -42,6 +42,14 @@ header.topbar {
 .card.mt { margin-top: 16px; }
 .legend { display: flex; gap: 12px; font-size: 12px; color: var(--muted); align-items: center; }
 .legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+.chart-frame { display: flex; gap: 8px; align-items: stretch; }
+.chart-yaxis {
+  display: flex; flex-direction: column; justify-content: space-between;
+  height: 150px; padding: 2px 2px 3px 0; min-width: 32px;
+  text-align: right; font-size: 11px; line-height: 1; color: var(--muted); font-family: var(--mono);
+  flex-shrink: 0;
+}
+.chart-plot { flex: 1; min-width: 0; }
 .chart-svg { width: 100%; height: 150px; display: block; }
 .chart-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 4px; }
 .err-list { display: flex; flex-direction: column; gap: 10px; }

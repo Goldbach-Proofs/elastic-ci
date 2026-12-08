@@ -115,6 +115,18 @@ const hourlyMax = computed(() => {
   return max;
 });
 
+const hourlyScale = computed(() => {
+  const max = hourlyMax.value;
+  if (max <= 0) return { max: 3, ticks: [3, 2, 1, 0] };
+  const rawStep = max / 3;
+  const mag = 10 ** Math.floor(Math.log10(rawStep));
+  const norm = rawStep / mag;
+  const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  const step = Math.max(1, Math.ceil(niceNorm * mag));
+  const top = step * 3;
+  return { max: top, ticks: [top, step * 2, step, 0] };
+});
+
 const errorTotal24h = computed(() =>
   (pubStatus.value?.error_breakdown_24h || []).reduce((acc, item) => acc + item.count, 0),
 );
@@ -453,46 +465,54 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-if="hourlyMax === 0" class="empty-hint">近 24 小时暂无终态作业，等待任务接入</div>
-          <div v-else>
-            <svg class="chart-svg" viewBox="0 0 480 140" preserveAspectRatio="none">
-              <line x1="0" y1="20" x2="480" y2="20" stroke="#1e2d3d" stroke-dasharray="3 3" />
-              <line x1="0" y1="80" x2="480" y2="80" stroke="#1e2d3d" stroke-dasharray="3 3" />
-              <line x1="0" y1="138" x2="480" y2="138" stroke="#253445" />
-              <g v-for="(b, idx) in pubStatus.hourly_24h" :key="b.hour_utc">
-                <title>{{ fmtHourShort(b.hour_utc) }} — 通过 {{ b.accepted }} · 拒绝 {{ b.rejected }} · 异常 {{ b.error }}</title>
-                <rect
-                  v-if="b.accepted > 0"
-                  :x="idx * 20 + 3"
-                  :y="138 - ((b.accepted / hourlyMax) * 124)"
-                  width="14"
-                  :height="Math.max(2, (b.accepted / hourlyMax) * 124)"
-                  rx="2"
-                  fill="#22c55e"
-                />
-                <rect
-                  v-if="b.rejected > 0"
-                  :x="idx * 20 + 3"
-                  :y="138 - (((b.accepted + b.rejected) / hourlyMax) * 124)"
-                  width="14"
-                  :height="Math.max(2, (b.rejected / hourlyMax) * 124)"
-                  rx="2"
-                  fill="#f59e0b"
-                />
-                <rect
-                  v-if="b.error > 0"
-                  :x="idx * 20 + 3"
-                  :y="138 - (((b.accepted + b.rejected + b.error) / hourlyMax) * 124)"
-                  width="14"
-                  :height="Math.max(2, (b.error / hourlyMax) * 124)"
-                  rx="2"
-                  fill="#ef4444"
-                />
-              </g>
-            </svg>
-            <div class="chart-axis">
-              <span>{{ pubStatus.hourly_24h[0] ? fmtHourShort(pubStatus.hourly_24h[0].hour_utc) : "-24h" }}</span>
-              <span>{{ pubStatus.hourly_24h[12] ? fmtHourShort(pubStatus.hourly_24h[12].hour_utc) : "-12h" }}</span>
-              <span>峰值 {{ hourlyMax }}/h · 现在</span>
+          <div v-else class="chart-frame">
+            <div class="chart-yaxis" aria-label="每小时作业数纵轴">
+              <span v-for="tick in hourlyScale.ticks" :key="tick">{{ tick }}</span>
+            </div>
+            <div class="chart-plot">
+              <svg class="chart-svg" viewBox="0 0 480 140" preserveAspectRatio="none">
+                <line x1="0" y1="8" x2="480" y2="8" stroke="#1e2d3d" stroke-dasharray="3 3" />
+                <line x1="0" y1="50" x2="480" y2="50" stroke="#1e2d3d" stroke-dasharray="3 3" />
+                <line x1="0" y1="92" x2="480" y2="92" stroke="#1e2d3d" stroke-dasharray="3 3" />
+                <line x1="0" y1="134" x2="480" y2="134" stroke="#253445" />
+                <g v-for="(b, idx) in pubStatus.hourly_24h" :key="b.hour_utc">
+                  <title>{{ fmtHourShort(b.hour_utc) }} — 合计 {{ b.accepted + b.rejected + b.error }}（通过 {{ b.accepted }} · 拒绝 {{ b.rejected }} · 异常 {{ b.error }}）</title>
+                  <rect
+                    v-if="b.accepted > 0"
+                    :x="idx * 20 + 3"
+                    :y="134 - ((b.accepted / hourlyScale.max) * 126)"
+                    width="14"
+                    :height="Math.max(2, (b.accepted / hourlyScale.max) * 126)"
+                    rx="2"
+                    fill="#22c55e"
+                  />
+                  <rect
+                    v-if="b.rejected > 0"
+                    :x="idx * 20 + 3"
+                    :y="134 - (((b.accepted + b.rejected) / hourlyScale.max) * 126)"
+                    width="14"
+                    :height="Math.max(2, (b.rejected / hourlyScale.max) * 126)"
+                    rx="2"
+                    fill="#f59e0b"
+                  />
+                  <rect
+                    v-if="b.error > 0"
+                    :x="idx * 20 + 3"
+                    :y="134 - (((b.accepted + b.rejected + b.error) / hourlyScale.max) * 126)"
+                    width="14"
+                    :height="Math.max(2, (b.error / hourlyScale.max) * 126)"
+                    rx="2"
+                    fill="#ef4444"
+                  />
+                </g>
+              </svg>
+              <div class="chart-axis">
+                <span>{{ pubStatus.hourly_24h[0] ? fmtHourShort(pubStatus.hourly_24h[0].hour_utc) : "-24h" }}</span>
+                <span>{{ pubStatus.hourly_24h[6] ? fmtHourShort(pubStatus.hourly_24h[6].hour_utc) : "-18h" }}</span>
+                <span>{{ pubStatus.hourly_24h[12] ? fmtHourShort(pubStatus.hourly_24h[12].hour_utc) : "-12h" }}</span>
+                <span>{{ pubStatus.hourly_24h[18] ? fmtHourShort(pubStatus.hourly_24h[18].hour_utc) : "-6h" }}</span>
+                <span>峰值 {{ hourlyMax }}/h · 现在</span>
+              </div>
             </div>
           </div>
         </div>
