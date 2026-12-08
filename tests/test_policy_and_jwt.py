@@ -121,8 +121,18 @@ def test_rejects_unmerged_external_import_and_oversized_closure() -> None:
     assert not res.ok
     assert any(v.code == "unknown_external_import" for v in res.violations)
 
-    # Chain of 33 external modules exceeds MAX_EXTERNAL_CLOSURE (32)
-    chain = {f"Conjectures.Goldbach.M{i}": ([f"Conjectures.Goldbach.M{i + 1}"] if i < 33 else []) for i in range(1, 34)}
+    # Chain of 128 external modules is accepted; 129 exceeds MAX_EXTERNAL_CLOSURE (128)
+    chain_ok = {f"Conjectures.Goldbach.M{i}": ([f"Conjectures.Goldbach.M{i + 1}"] if i < 128 else []) for i in range(1, 129)}
+    ok_arc = make_targz(
+        {"lean/Conjectures/Cuts/TaskExt.lean": b"import Conjectures.Goldbach.M1\ntheorem t : True := trivial\n"}
+    )
+    res_ok = validate_bundle(
+        ok_arc, expected_module="Conjectures.Cuts.TaskExt", expected_entry_file=None, main_community_graph=chain_ok
+    )
+    assert res_ok.ok, res_ok.violations
+    assert len(res_ok.external_dag or {}) == 128
+
+    chain = {f"Conjectures.Goldbach.M{i}": ([f"Conjectures.Goldbach.M{i + 1}"] if i < 129 else []) for i in range(1, 130)}
     over = make_targz(
         {"lean/Conjectures/Cuts/TaskExt.lean": b"import Conjectures.Goldbach.M1\ntheorem t : True := trivial\n"}
     )

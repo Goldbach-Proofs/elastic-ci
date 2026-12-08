@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **原生 `/ci/v4/*` 推模式解耦 Web 控制面**：Web 仅通过 4 个 REST 接口提交/查询/拉日志/取消，Master 通过持久化 SQLite `web_outbox` + HMAC-SHA256 签名回调推送状态跃迁与 GitHub PR 归档结果。
-- **Policy v4 毫秒级静态预检（Master 入口）**：强制标准 `.tar.gz` 证明树、单文件 `<= 128 KiB`、全包 `<= 64` 文件 / `<= 8 MiB`、嵌套 `<= 3` 层、LF UTF-8、无禁用词、入口可达无环 DAG、仅允许引用已合入主干的 `Conjectures.*` 模块（闭包 `<= 32`）。
+- **Policy v4 毫秒级静态预检（Master 入口）**：强制标准 `.tar.gz` 证明树、单文件 `<= 128 KiB`、全包 `<= 96` 文件 / `<= 12 MiB`、嵌套 `<= 3` 层、LF UTF-8、无禁用词、入口可达无环 DAG、仅允许引用已合入主干的 `Conjectures.*` 模块（闭包 `<= 128`）。
 - **Zero-Git / Zero-OSS-Key Worker + 自适应 OOM 降级并发**：
   - Worker 不持有 Git/GitHub 凭据与 OSS AK/SK，仅凭无状态 HS256 JWT 出站连接 Master。
   - DAG 编译默认以 **`8j 4t`** 起步，在单 Worker 共享 RAM+ZRAM 池内动态流式调度；任一模块 OOM 时**保留已编完模块进度**，自动顺梯降级 **`8j 4t → 4j 4t → 2j 4t → 2j 2t → 1j 2t → 1j 1t`** 续编，仅在 `1j 1t` 仍 OOM 时才返回 `REJECTED (oom_killed)`。
