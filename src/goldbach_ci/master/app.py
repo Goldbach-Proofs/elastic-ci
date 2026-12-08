@@ -270,6 +270,17 @@ def create_app(
         )
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
+            if parsed.kind in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value) and parsed.task_id:
+                superseded_rows = master_store.cancel_superseded_jobs_for_submitter(
+                    job_id=parsed.job_id,
+                    task_id=parsed.task_id,
+                    kind=JobKind(parsed.kind),
+                    submitter=parsed.submitter,
+                    submitter_github_id=parsed.submitter_github_id,
+                    reason=f"superseded_by_new_submission:{parsed.job_id}",
+                )
+                for srow in superseded_rows:
+                    runtime.enqueue_job_event(srow, "cancelled")
             runtime.notify_tier(effective_tier)
 
         resp = JobSubmitResponse(
@@ -546,7 +557,7 @@ def create_app(
         req: JobResultRequest,
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> JobResultResponse:
-        row, err = master_store.record_job_result(
+        row, err, transitioned = master_store.record_job_result(
             job_id=job_id,
             worker_id=claims.sub,
             lease_token=req.lease_token,
@@ -560,6 +571,8 @@ def create_app(
             raise HTTPException(
                 status_code=403, detail={"code": err or "invalid_lease", "message": err or "invalid lease"}
             )
+        if not transitioned:
+            return JobResultResponse(recorded=False, upload_grants=[])
 
         PROM_JOBS_FINISHED.labels(tier=row["tier"], verdict=req.verdict.value).inc()
         if (
@@ -576,6 +589,18 @@ def create_app(
             trust=claims.trust,
         )
         runtime.enqueue_job_event(row, "completed")
+        if (
+            req.verdict == Verdict.ACCEPTED
+            and row["kind"] in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value)
+            and row["task_id"]
+        ):
+            competing_rows = master_store.cancel_competing_jobs_for_task(
+                winner_job_id=job_id,
+                task_id=row["task_id"],
+                reason=f"task_already_resolved:{job_id}",
+            )
+            for crow in competing_rows:
+                runtime.enqueue_job_event(crow, "cancelled")
         return JobResultResponse(recorded=True, upload_grants=grants)
 
     @app.post("/api/worker/v1/jobs/{job_id}/cache-uploaded", response_model=CacheUploadedResponse)
