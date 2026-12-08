@@ -271,3 +271,79 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
 
         remaining_ids = [w["worker_id"] for w in (await client.get("/api/admin/v1/workers", headers=adm)).json()]
         assert remaining_ids == ["grh-1"]
+
+
+@pytest.mark.asyncio
+async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_path: Path) -> None:
+    from goldbach_ci.master.jwt_auth import issue_worker_jwt
+    from goldbach_ci.shared.protocol import ResourceLimits, TrustLevel
+
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+    )
+    cfg.tiers["statement"] = ResourceLimits(cpus=2.0, memory_mb=8192, compile_timeout_s=120, replay_timeout_s=120)
+    cfg.ensure_runtime_secrets()
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+
+    web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    stmt = "∀ n : Nat, n = n"
+
+    def _meta(job_id: str, *, imports: list[str] | None = None) -> dict[str, object]:
+        return {
+            "job_id": job_id,
+            "task_id": f"L-goldbach-{job_id}",
+            "kind": "check_statement",
+            "tier": "standard",
+            "module": "Conjectures.Goldbach.StmtCheck",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "statement_imports": imports or ["Mathlib"],
+            "submitter": "publisher",
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        # 1. No online statement worker yet -> falls back to standard / grh
+        r_fb_std = await client.post("/ci/v4/jobs", data={"meta": json.dumps(_meta("st-fb-1"))}, headers=web_hdr)
+        assert r_fb_std.status_code == 202
+        assert (await client.get("/ci/v4/jobs/st-fb-1", headers=web_hdr)).json()["tier"] == "standard"
+
+        r_fb_grh = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(_meta("st-fb-2", imports=["Mathlib", "Statements"]))},
+            headers=web_hdr,
+        )
+        assert r_fb_grh.status_code == 202
+        assert (await client.get("/ci/v4/jobs/st-fb-2", headers=web_hdr)).json()["tier"] == "grh"
+
+        # 2. Bring stmt-1 online -> both standard & GRH check_statement auto-route to statement tier!
+        stmt_tok = issue_worker_jwt(
+            secret=cfg.jwt_secret,
+            worker_id="stmt-1",
+            tier="statement",
+            trust=TrustLevel.TRUSTED,
+            days=30,
+            master_url=cfg.public_url,
+        ).jwt
+        hb = await client.post(
+            "/api/worker/v1/heartbeat",
+            json={"hostname": "goldbach-main-ci", "cpu_cores": 48, "cpu_pct": 1.0, "mem_used_mb": 100, "mem_total_mb": 256000, "disk_free_gb": 500.0},
+            headers={"Authorization": f"Bearer {stmt_tok}"},
+        )
+        assert hb.status_code == 200
+
+        r_ok = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(_meta("st-fast-1", imports=["Mathlib", "Statements"]))},
+            headers=web_hdr,
+        )
+        assert r_ok.status_code == 202
+        assert (await client.get("/ci/v4/jobs/st-fast-1", headers=web_hdr)).json()["tier"] == "statement"

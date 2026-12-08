@@ -862,6 +862,15 @@ class MasterStore:
             self._conn.commit()
             return "deleted"
 
+    def has_online_worker(self, tier: str) -> bool:
+        """Return True if at least one non-draining online worker is registered for `tier`."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM workers WHERE tier = ? AND status = ? AND drain_requested = 0 LIMIT 1",
+                (tier, WorkerStatus.ONLINE.value),
+            ).fetchone()
+            return row is not None
+
     def list_workers(self, tier_limits: dict[str, ResourceLimits] | None = None) -> list[WorkerView]:
         with self._lock:
             rows = self._conn.execute(
