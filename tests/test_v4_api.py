@@ -101,6 +101,11 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
         assert q_bob["total"] == 2
         assert all(item["submitter"] == "bob" for item in q_bob["items"])
 
+        q_kind_vp = (await client.get("/api/admin/v1/jobs?page=1&page_size=10&kind=verify_proof", headers=adm)).json()
+        assert q_kind_vp["total"] == 5
+        q_kind_cs = (await client.get("/api/admin/v1/jobs?page=1&page_size=10&kind=check_statement", headers=adm)).json()
+        assert q_kind_cs["total"] == 0
+
         # 4. Verify /ci/v4/jobs/{job_id} & /log
         d = await client.get("/ci/v4/jobs/v4-page-0", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"})
         assert d.status_code == 200
