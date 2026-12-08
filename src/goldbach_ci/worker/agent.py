@@ -187,12 +187,19 @@ class WorkerAgent:
         return parsed
 
     async def _heartbeat_loop(self) -> None:
-        while not self._stop.is_set():
+        # Keep heartbeating even after request_graceful_stop() sets self._stop so that
+        # any in-flight job (or a job leased just before SIGTERM) retains its Master
+        # lease and live telemetry until run_forever() finishes the active job and
+        # cancels this task in its finally block.
+        while True:
             try:
-                await self.send_heartbeat_once()
+                resp = await self.send_heartbeat_once()
+                if resp is None:
+                    # Fatal auth rejection (401/403) already set self._stop.
+                    break
             except Exception as exc:
                 LOG.warning("Heartbeat failed (will retry): %s", exc)
-            await self._sleep(self.cfg.heartbeat_interval_s)
+            await asyncio.sleep(self.cfg.heartbeat_interval_s)
 
     async def run_one_job(self, *, wait_s: int = 20) -> bool:
         """Long-poll for one job and execute it end-to-end. Returns True if a job ran."""

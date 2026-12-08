@@ -339,6 +339,8 @@ async def test_128m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeyp
         readwrite_paths=[tmp_path],
     )
     assert f"--property=LimitSTACK={128 * 1024 * 1024}" in cmd
+    assert "--property=TasksMax=4096" in cmd
+    assert "--property=LimitCORE=0" in cmd
     assert "--setenv=RUST_MIN_STACK=134217728" in cmd
 
     captured_cmds: list[list[str]] = []
