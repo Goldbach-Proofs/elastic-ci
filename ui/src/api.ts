@@ -117,6 +117,7 @@ export interface WorkerView {
   active_job_task_id: string | null;
   active_job_submitter: string | null;
   active_job_file_count: number;
+  active_job_points: number | null;
   active_job_started_at: string | null;
   active_job_compiled_at: string | null;
   active_stage: string;
@@ -129,6 +130,7 @@ export interface WorkerView {
 export interface JobSummary {
   job_id: string;
   task_id: string;
+  task_points: number | null;
   kind: string;
   tier: string;
   module: string;

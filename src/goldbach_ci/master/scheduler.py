@@ -59,6 +59,82 @@ class MasterRuntime:
         self._stop = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._last_alert_ts: dict[str, float] = {}
+        self._task_points_cache: dict[str, tuple[int | None, float]] = {}
+
+    def _web_origin(self) -> str:
+        from urllib.parse import urlsplit
+
+        raw = (self.cfg.web_callback_base_url or "").strip()
+        if not raw.startswith(("http://", "https://")):
+            return ""
+        u = urlsplit(raw)
+        if not u.netloc or u.hostname in ("web-mock", "test", "testserver"):
+            return ""
+        return f"{u.scheme}://{u.netloc}"
+
+    async def resolve_task_points(self, task_ids: list[str]) -> dict[str, int | None]:
+        """Best-effort cached lookup of live dynamic task points from goldbach-web."""
+        from urllib.parse import quote
+
+        unique = [t for t in dict.fromkeys(task_ids) if t and not t.startswith("internal:")]
+        if not unique:
+            return {}
+        now = time.monotonic()
+        result: dict[str, int | None] = {}
+        missing: list[str] = []
+        for tid in unique:
+            cached = self._task_points_cache.get(tid)
+            if cached is not None and cached[1] > now:
+                result[tid] = cached[0]
+            else:
+                missing.append(tid)
+        if not missing:
+            return result
+        origin = self._web_origin()
+        if not origin:
+            return result
+
+        sem = asyncio.Semaphore(6)
+
+        async def _fetch_one(client: httpx.AsyncClient, tid: str) -> tuple[str, int | None, float]:
+            async with sem:
+                q_tid = quote(tid, safe="")
+                try:
+                    # 1. Primary: Goldbach Desk live dynamic bounty (/api/task?lemma=...)
+                    r = await client.get(f"{origin}/api/task?lemma={q_tid}")
+                    if r.status_code == 200:
+                        data = r.json()
+                        pts = data.get("points")
+                        if isinstance(pts, (int, float)):
+                            return tid, int(round(pts)), 120.0
+                    # 2. Fallback: v3 control-plane tasks endpoint for non-Goldbach desks
+                    r2 = await client.get(f"{origin}/api/v1/tasks/{q_tid}")
+                    if r2.status_code == 200:
+                        data2 = r2.json()
+                        pts2 = data2.get("points")
+                        if isinstance(pts2, (int, float)):
+                            return tid, int(round(pts2)), 120.0
+                    if r.status_code == 404 and r2.status_code == 404:
+                        return tid, None, 300.0
+                except Exception:
+                    return tid, None, 30.0
+                return tid, None, 60.0
+
+        try:
+            async with httpx.AsyncClient(timeout=2.0, follow_redirects=True) as client:
+                fetched = await asyncio.wait_for(
+                    asyncio.gather(*(_fetch_one(client, tid) for tid in missing), return_exceptions=True),
+                    timeout=2.5,
+                )
+            now2 = time.monotonic()
+            for item in fetched:
+                if isinstance(item, tuple) and len(item) == 3:
+                    tid, pts, ttl = item
+                    self._task_points_cache[tid] = (pts, now2 + ttl)
+                    result[tid] = pts
+        except Exception:
+            pass
+        return result
 
     def _event_for_tier(self, tier: str) -> asyncio.Event:
         ev = self._tier_events.get(tier)
