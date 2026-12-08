@@ -230,7 +230,7 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 | --- | --- | --- | --- |
 | **1. 宿主机 ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `99-goldbach-zram.conf` | `128G zstd`（48 并发流，prio `100`）；`vm.swappiness=20`、`vm.page-cluster=0`、`vm.watermark_scale_factor=200` | 平时零触发；极端尖峰时把冷页按 ~2.5–3x 压缩比压入内存盘，远优于磁盘 swap |
 | **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `goldbach-ci-worker@.service.d/10-slice.conf` | `MemoryHigh=205G`、`MemoryMax=230G`、`MemorySwapMax=64G` | 将全部 Worker **以及所有瞬态 `gbci-job-*` 沙箱**装入同一父级 cgroup v2 slice，为 OS + Master + SSH 隧道锁死 **21+ GiB** 绝对安全垫 |
-| **3. 单沙箱可控气囊** | `/etc/goldbach-ci-v4/worker.toml`（`4.0.4+`） | `sandbox_slice = "goldbach-ci-workers.slice"`、`sandbox_swap_mb = 4096` | 允许单沙箱最多借用 4 GiB zram 扛过短时尖峰；失控单模块仍会撞单沙箱 `MemoryMax` 触发 cgroup OOMKill → AIMD `4j4t → 1j1t` 降级 |
+| **3. 单沙箱可控气囊** | `/etc/goldbach-ci-v4/worker.toml`（`4.0.4+`） | `sandbox_slice = "goldbach-ci-workers.slice"`、`sandbox_swap_mb = 4096` | 允许单沙箱最多借用 4 GiB zram 扛过短时尖峰；失控单模块仍会撞单沙箱 `MemoryMax` 触发 cgroup OOMKill → AIMD `8j4t → 1j1t` 降级 |
 
 > **关键实现细节（`4.0.4+`）**：systemd 会将带短横线的 slice 名按前缀展开为多级目录（`goldbach-ci-workers.slice` 对应 `/sys/fs/cgroup/goldbach.slice/goldbach-ci.slice/goldbach-ci-workers.slice`）。`SandboxRunner` 内置 `_slice_cgroup_dir()` 自动解析该路径，确保接入自定义 slice 后实时 CPU / 内存 / OOM 监控不受影响。
 
