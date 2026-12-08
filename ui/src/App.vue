@@ -153,6 +153,18 @@ function fmtMs(ms: number | null | undefined): string {
   return `${(ms / 60_000).toFixed(1)}m`;
 }
 
+function fmtPoints(pts: number | null | undefined): string {
+  if (pts == null || pts <= 0) return "";
+  return `${pts.toLocaleString("en-US")} 分`;
+}
+
+function pointsBadgeClass(pts: number | null | undefined): string {
+  if (pts == null) return "b-muted";
+  if (pts >= 1000) return "b-gold";
+  if (pts >= 100) return "b-warn";
+  return "b-muted";
+}
+
 function fmtPct(rate: number | null | undefined): string {
   if (rate == null) return "-";
   return `${(rate * 100).toFixed(1)}%`;
@@ -1136,6 +1148,14 @@ onUnmounted(() => {
                     <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                       <button class="link-btn" @click="openJob(w.active_job_id)">{{ w.active_job_id }}</button>
                       <span
+                        v-if="w.active_job_points != null && w.active_job_points > 0"
+                        class="badge"
+                        :class="pointsBadgeClass(w.active_job_points)"
+                        :title="`题目当前实时悬赏分数：${w.active_job_points}`"
+                      >
+                        {{ fmtPoints(w.active_job_points) }}
+                      </span>
+                      <span
                         v-if="w.active_job_started_at"
                         class="badge"
                         :class="(nowMs - Date.parse(w.active_job_started_at)) >= 3600000 ? 'b-warn' : 'b-muted'"
@@ -1347,7 +1367,18 @@ onUnmounted(() => {
                   </div>
                 </td>
                 <td>
-                  <div class="mono ellipsis" :title="j.task_id">{{ j.task_id }}</div>
+                  <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+                    <span class="mono ellipsis" :title="j.task_id">{{ j.task_id }}</span>
+                    <span
+                      v-if="j.task_points != null && j.task_points > 0"
+                      class="badge"
+                      :class="pointsBadgeClass(j.task_points)"
+                      style="flex-shrink: 0"
+                      :title="`题目当前实时悬赏分数：${j.task_points}`"
+                    >
+                      {{ fmtPoints(j.task_points) }}
+                    </span>
+                  </div>
                   <div class="sub mono ellipsis" :title="`${j.module} (${j.file_count} files)`">
                     {{ j.module }} ({{ j.file_count }} files)
                   </div>
@@ -1485,6 +1516,13 @@ onUnmounted(() => {
                 作业详情：<span class="mono">{{ selectedJob.job_id }}</span>
               </h3>
               <span class="badge" :class="badgeClass(selectedJob.status)">{{ selectedJob.status }}</span>
+              <span
+                v-if="selectedJob.task_points != null && selectedJob.task_points > 0"
+                class="badge"
+                :class="pointsBadgeClass(selectedJob.task_points)"
+              >
+                {{ fmtPoints(selectedJob.task_points) }}
+              </span>
               <span class="badge b-info">{{ selectedJob.kind }}</span>
               <span class="badge b-muted">{{ selectedJob.tier }}</span>
               <a v-if="selectedJob.archive_pr_url" :href="selectedJob.archive_pr_url" target="_blank" class="badge b-ok">

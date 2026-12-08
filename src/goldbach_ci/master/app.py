@@ -153,9 +153,43 @@ def create_app(
     async def public_status() -> PublicStatusResponse:
         return master_store.build_status(list(cfg.tiers.keys()), admin=False)
 
+    async def _attach_worker_points(views: list[WorkerView]) -> list[WorkerView]:
+        tids = [v.active_job_task_id for v in views if v.active_job_task_id]
+        if not tids:
+            return views
+        pts_map = await runtime.resolve_task_points(tids)
+        return [
+            v.model_copy(update={"active_job_points": pts_map.get(v.active_job_task_id)})
+            if v.active_job_task_id and v.active_job_task_id in pts_map
+            else v
+            for v in views
+        ]
+
+    async def _attach_job_points(resp: JobListResponse) -> JobListResponse:
+        tids = [j.task_id for j in resp.items if j.task_id]
+        if not tids:
+            return resp
+        pts_map = await runtime.resolve_task_points(tids)
+        return resp.model_copy(
+            update={
+                "items": [
+                    j.model_copy(update={"task_points": pts_map.get(j.task_id)}) if j.task_id in pts_map else j
+                    for j in resp.items
+                ]
+            }
+        )
+
+    async def _attach_detail_points(detail: JobDetailResponse) -> JobDetailResponse:
+        if not detail.task_id:
+            return detail
+        pts_map = await runtime.resolve_task_points([detail.task_id])
+        if detail.task_id in pts_map:
+            return detail.model_copy(update={"task_points": pts_map[detail.task_id]})
+        return detail
+
     @app.get("/api/public/v1/workers", response_model=list[WorkerView])
     async def public_workers() -> list[WorkerView]:
-        views = master_store.list_workers(cfg.tiers)
+        views = await _attach_worker_points(master_store.list_workers(cfg.tiers))
         return [v.model_copy(update={"jti": ""}) for v in views]
 
     @app.get("/api/public/v1/jobs", response_model=JobListResponse)
@@ -174,7 +208,7 @@ def create_app(
     ) -> JobListResponse:
         eff_limit = page_size if page_size is not None else limit
         eff_offset = ((page - 1) * eff_limit) if page is not None else offset
-        return master_store.list_jobs(
+        res = master_store.list_jobs(
             status=status,
             kind=kind,
             tier=tier,
@@ -185,12 +219,14 @@ def create_app(
             limit=eff_limit,
             offset=eff_offset,
         )
+        return await _attach_job_points(res)
 
     @app.get("/api/public/v1/jobs/{job_id}", response_model=JobDetailResponse)
     async def public_get_job(job_id: str) -> JobDetailResponse:
         detail = master_store.get_job_detail(job_id)
         if detail is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        detail = await _attach_detail_points(detail)
         return detail.model_copy(
             update={
                 "diagnostic": _redact_log_urls(detail.diagnostic),
@@ -774,7 +810,7 @@ def create_app(
 
     @app.get("/api/admin/v1/workers", dependencies=[Depends(require_admin)], response_model=list[WorkerView])
     async def admin_workers() -> list[WorkerView]:
-        return master_store.list_workers(cfg.tiers)
+        return await _attach_worker_points(master_store.list_workers(cfg.tiers))
 
     @app.post("/api/admin/v1/workers/{worker_id}/drain", dependencies=[Depends(require_admin)])
     async def admin_drain_worker(worker_id: str, req: WorkerDrainRequest) -> dict[str, Any]:
@@ -833,7 +869,7 @@ def create_app(
     ) -> JobListResponse:
         eff_limit = page_size if page_size is not None else limit
         eff_offset = ((page - 1) * eff_limit) if page is not None else offset
-        return master_store.list_jobs(
+        res = master_store.list_jobs(
             status=status,
             kind=kind,
             tier=tier,
@@ -844,13 +880,14 @@ def create_app(
             limit=eff_limit,
             offset=eff_offset,
         )
+        return await _attach_job_points(res)
 
     @app.get("/api/admin/v1/jobs/{job_id}", dependencies=[Depends(require_admin)], response_model=JobDetailResponse)
     async def admin_get_job(job_id: str) -> JobDetailResponse:
         detail = master_store.get_job_detail(job_id)
         if detail is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
-        return detail
+        return await _attach_detail_points(detail)
 
     @app.get(
         "/api/admin/v1/jobs/{job_id}/log", dependencies=[Depends(require_admin)], response_model=JobLogReadResponse

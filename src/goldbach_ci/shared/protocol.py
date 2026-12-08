@@ -545,6 +545,7 @@ class WorkerView(BaseModel):
     active_job_task_id: str | None = None
     active_job_submitter: str | None = None
     active_job_file_count: int = 0
+    active_job_points: int | None = None
     active_job_started_at: datetime | None = None
     active_job_compiled_at: datetime | None = None
     active_stage: str
@@ -578,6 +579,7 @@ class IssueTokenResponse(BaseModel):
 class JobSummaryView(BaseModel):
     job_id: str
     task_id: str
+    task_points: int | None = None
     kind: JobKind
     tier: str
     module: str

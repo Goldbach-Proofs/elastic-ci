@@ -107,6 +107,7 @@ tr.clickable:hover { background: var(--surface-hover); }
 .b-err { background: rgba(239, 68, 68, 0.16); color: #f87171; }
 .b-info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
 .b-purple { background: rgba(192, 132, 252, 0.16); color: #d8b4fe; }
+.b-gold { background: rgba(250, 204, 21, 0.18); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.42); }
 .b-muted { background: rgba(139, 155, 176, 0.16); color: #94a3b8; }
 
 .btn {
