@@ -3,8 +3,7 @@
 本指南面向生产运维与交接，完整覆盖：
 1. **全新生产部署**（Master + 多实例 `standard` / `grh` Worker + 阿里云 OSS + Nginx TLS + GitHub Merge Train）
 2. **宿主机可控内存超售与 `5+5` 扩容实践**（128G `zstd` ZRAM + `goldbach-ci-workers.slice` 内存护栏 + 沙箱加固与禁用 `apport`）
-3. **从 v3（`3.0.0-frozen`）平滑升级切换与一次性只读导入老版本缓存**（`mirror.sqlite` 零拷贝挂载 OSS 历史 `.olean` + `/var/cache/goldbach-lean-deps` 本机硬链接秒级复用）
-4. **公网监控面板映射（`https://monitor.goldbach.tech/`）、日常无感滚动升级与生产排障**
+3. **公网监控面板映射（`https://monitor.goldbach.tech/`）、日常无感滚动升级与生产排障**
 
 > 如需单机无 OSS 小机冒烟，将模板换为 [deploy/master.smoke.toml.example](../deploy/master.smoke.toml.example) 即可。
 
@@ -129,51 +128,9 @@ curl -s http://127.0.0.1:8780/healthz
 
 ---
 
-## 5. 从 v3（`3.0.0-frozen`）升级：一次性只读导入老版本缓存
+## 5. 部署与扩容 Worker 节点
 
-> **核心安全原则**：老版本 CI 的数据库（`mirror.sqlite`）与本机老缓存目录（`/var/cache/goldbach-lean-deps`）**绝不写回、绝不与 CI v4 共享可写目录**，统一通过 `import-legacy-cache` 命令以**纯只读模式**一次性导入预热。
-
-### 5.1 原理与两种复用路径（可单独使用，也可一条命令同时执行）
-
-1. **OSS 老缓存零拷贝挂载（`--mirror-db`）**：
-   - 使用 SQLite `mode=ro` + `backup()` API 安全拍摄只读快照（绝不锁写正在运行的老服务）；
-   - 精确复现旧版 `lean_dep_cache`（`threads in (6, 16)`）缓存键并与 CI v4 缓存键对齐；
-   - 默认将命中条目的老 OSS 路径（`maintenance/goldbach-main/cache-pool/v1/main/...`）**直接登记进 CI v4 `artifact_cache`**（零对象拷贝、零带宽开销），弹性 Worker 即可直接预签名下载；如需同步复制到 CI v4 repo-path 目录，可追加 `--oss-copy`（走阿里云 OSS 服务端 `CopyObject`，零宿主机流量）。
-2. **本机老缓存目录硬链接秒级复用（`--local-legacy-dir` + `--target-local-cache`）**：
-   - 只读扫描生产机已有的 `/var/cache/goldbach-lean-deps/{legacy_key}.olean`（约 155–167 GiB）；
-   - 同文件系统下直接**硬链接**到 `/var/lib/goldbach-ci-v4/cache/olean/{v4_key}.olean`（零额外占盘、几秒完成；跨分区自动降级复制，如需强制独立副本可加 `--copy-local`），本机 Worker 立刻 0ms 命中，连 OSS 下载都省了！
-
-### 5.2 标准操作步骤
-
-```bash
-# 确认 Master 已至少同步一次 proof-repo.git（或显式传入 --sources-dir /path/to/GBPF-DepRebuild/lean）
-set -a && source /etc/goldbach-ci-v4/master.env && set +a
-
-# 第 1 步：纯只读 --dry-run，查看命中率与体积（不改 DB、不写磁盘、不调 OSS）
-/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master import-legacy-cache \
-  --config /etc/goldbach-ci-v4/master.toml \
-  --base-dir /var/lib/goldbach-ci-v4/base \
-  --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
-  --local-legacy-dir /var/cache/goldbach-lean-deps \
-  --target-local-cache /var/lib/goldbach-ci-v4/cache \
-  --dry-run
-
-# 第 2 步：确认命中率符合预期后，去掉 --dry-run 正式导入
-/opt/goldbach-ci-v4/.venv/bin/goldbach-ci master import-legacy-cache \
-  --config /etc/goldbach-ci-v4/master.toml \
-  --base-dir /var/lib/goldbach-ci-v4/base \
-  --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
-  --local-legacy-dir /var/cache/goldbach-lean-deps \
-  --target-local-cache /var/lib/goldbach-ci-v4/cache
-```
-
-> 若 CI v4 部署在新机器（本地没有 `/var/cache/goldbach-lean-deps`），只传 `--mirror-db /path/to/mirror.sqlite` 即可零拷贝挂载全部 OSS 存量 `.olean`；若只需预热本机磁盘，也可只传 `--local-legacy-dir` + `--target-local-cache`。命令完全幂等，可重复执行。
-
----
-
-## 6. 部署与扩容 Worker 节点
-
-### 6.1 配置公共 `worker.toml`
+### 5.1 配置公共 `worker.toml`
 
 ```bash
 sudo cp /opt/goldbach-ci-v4/deploy/worker.toml.example /etc/goldbach-ci-v4/worker.toml
@@ -278,7 +235,7 @@ systemctl show -p ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax goldbach-ci-wo
 
 ## 7. v3 → v4 生产切流与回滚清单
 
-1. **切流前**：按第 2–6 节拉起 CI v4 Master + Workers，跑完 `import-legacy-cache`，确认 `/healthz`、`GET /api/public/v1/status`、`/admin` 节点列表全部健康。
+1. **切流前**：按第 2–5 节拉起 CI v4 Master + Workers，确认 `/healthz`、`GET /api/public/v1/status`、`/admin` 节点列表全部健康。
 2. **Web 发版切流**：在 `goldbach-web` 配置 `CI_BASE_URL=https://ci.goldbach.tech`（走 `/ci/v4/*`）与同一 `CI_WEB_TOKEN` 并发布；旧版 v3 节点完成在途作业后停止拉单并下线（源码冻结在 `frozen` 分支 / Release `3.0.0-frozen`）。
 3. **观察要点**：
    - 查看 `/admin` 作业分页列表与弹窗日志，核对 `cache_hits`、OOM 降级日志（`[OOM-BACKOFF]`）、Leck 重放耗时及 `Outbox` 待投递数为 `0`；
@@ -345,5 +302,5 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2 --role master
 | 沙箱崩溃后长期卡在 `Dsl` 状态无日志输出 | 检查 `cat /proc/sys/kernel/core_pattern` 是否仍被 Ubuntu `apport` 接管；按 §6.4 禁用 `apport` 并确保 Worker `>= 4.0.3`（`LimitCORE=0`） |
 | 优雅重启期间 Worker 被判 `offline` 但仍在跑沙箱 | 旧版 `<= 4.0.2` 已知缺陷；升级至 `>= 4.0.3` 已修复 `SIGTERM` 期间心跳保活 |
 | CI 宿主机重启后跳板 `2222` / `8780` 短暂超时 | `goldbach-web` 上旧 `sshd: xupt-ci-tunnel` 半开会话滞留导致远端端口转发失败，等待约 5 分钟内核超时释放即可自动重连（或在主站 `sshd_config` 对 `Match User xupt-ci-tunnel` 配 `ClientAliveInterval 30` / `ClientAliveCountMax 3` 缩短至 90 秒） |
-| 作业出现 `dep_compile_timeout` | 检查 `master.toml` 四段超时是否已对齐 `5400s`（90m），并确认是否已跑 `import-legacy-cache` |
+| 作业出现 `dep_compile_timeout` | 检查 `master.toml` 四段超时是否已对齐 `5400s`（90m），并确认 OSS / 本机依赖缓存正常同步 |
 | Web 收不到回调 | 查看 `/admin` `Outbox 待投递回调` 及 `journalctl -u goldbach-ci-master -n 100`，核对 `web_callback_base_url` 与 `CI_WEB_TOKEN` |

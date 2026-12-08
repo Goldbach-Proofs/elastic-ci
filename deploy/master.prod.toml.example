@@ -70,12 +70,3 @@ enabled = false
 webhook_kind = "feishu"
 cooldown_seconds = 1800
 queue_backlog_threshold = 20
-
-# 一次性预热/复用老版本 CI 缓存（不写进日常配置，通过命令行只读参数执行）：
-#   goldbach-ci master import-legacy-cache \
-#     --config /etc/goldbach-ci-v4/master.toml \
-#     --base-dir /var/lib/goldbach-ci-v4/base \
-#     --mirror-db /var/lib/goldbach-ci-cache-mirror/mirror.sqlite \
-#     --local-legacy-dir /var/cache/goldbach-lean-deps \
-#     --target-local-cache /var/lib/goldbach-ci-v4/cache \
-#     --dry-run   # 确认命中率后去掉 --dry-run 执行

@@ -218,34 +218,9 @@ class OssStorage(StorageBackend):
 
     def _full_key(self, key: str) -> str:
         clean = key.lstrip("/")
-        if clean.startswith("maintenance/"):
-            return clean
         if self.prefix and not clean.startswith(self.prefix + "/"):
             return f"{self.prefix}/{clean}"
         return clean
-
-    async def copy_object(self, src_key: str, dst_key: str) -> None:
-        """Server-side OSS CopyObject (zero host bandwidth)."""
-        src_fk = self._full_key(src_key)
-        dst_fk = self._full_key(dst_key)
-        copy_source = f"/{self.bucket}/{quote(src_fk, safe='/')}"
-        date = email.utils.formatdate(usegmt=True)
-        canonical_headers = f"x-oss-copy-source:{copy_source}\n"
-        canonical_resource = f"/{self.bucket}/{dst_fk}"
-        sts = f"PUT\n\n\n{date}\n{canonical_headers}{canonical_resource}"
-        sig = base64.b64encode(hmac.new(self.sk.encode("utf-8"), sts.encode("utf-8"), hashlib.sha1).digest()).decode(
-            "ascii"
-        )
-        headers = {
-            "Date": date,
-            "Authorization": f"OSS {self.ak}:{sig}",
-            "x-oss-copy-source": copy_source,
-        }
-        url = f"{self.scheme}://{self.host}/{quote(dst_fk, safe='/')}"
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.put(url, headers=headers)
-            if resp.status_code not in (200, 201):
-                raise StorageError(f"OSS CopyObject {src_fk} -> {dst_fk} failed: {resp.status_code} {resp.text[:200]}")
 
     def _sign_header(
         self, method: str, full_key: str, *, content_md5: str = "", content_type: str = ""
