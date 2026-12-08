@@ -126,6 +126,18 @@ class MasterRuntime:
                 # Keep previous snapshot if any; retry shortly
                 self._task_points_bulk_expires = now2 + 20.0
 
+    async def get_known_task_points(self) -> dict[str, int]:
+        """Return merged map of live Goldbach bulk points plus cached non-Goldbach points for sorting."""
+        origin = self._web_origin()
+        if origin:
+            await self._ensure_goldbach_bulk_points(origin)
+        merged: dict[str, int] = {}
+        for tid, (pts, _exp) in self._task_points_cache.items():
+            if pts is not None:
+                merged[tid] = pts
+        merged.update(self._task_points_bulk)
+        return merged
+
     async def resolve_task_points(self, task_ids: list[str]) -> dict[str, int | None]:
         """Best-effort cached lookup of live dynamic task points from goldbach-web."""
         from urllib.parse import quote

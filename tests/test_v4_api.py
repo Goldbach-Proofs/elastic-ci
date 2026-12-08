@@ -419,3 +419,93 @@ async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldba
     }
     assert not any("/api/task?" in u for u in called_urls)
     assert not any("L-goldbach-cut-retired" in u for u in called_urls)
+
+
+@pytest.mark.asyncio
+async def test_public_jobs_sort_by_points_and_time_filter(tmp_path) -> None:
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        web_callback_base_url="",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+    )
+    cfg.ensure_runtime_secrets()
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    stmt = "∀ n : Nat, n = n"
+
+    def _meta(job_id: str, task_id: str) -> dict[str, object]:
+        return {
+            "job_id": job_id,
+            "task_id": task_id,
+            "kind": "check_statement",
+            "tier": "standard",
+            "module": f"Conjectures.Goldbach.{job_id}",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "statement_imports": ["Mathlib"],
+            "submitter": "tester",
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+
+    # Seed bulk points cache directly in runtime
+    app.state.runtime._task_points_bulk = {
+        "L-goldbach-cut-high": 4750,
+        "L-goldbach-cut-mid": 450,
+        "L-goldbach-cut-low": 25,
+    }
+    app.state.runtime._task_points_bulk_expires = 1e18
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        for jid, tid in [
+            ("job_low", "L-goldbach-cut-low"),
+            ("job_none", "L-goldbach-cut-none"),
+            ("job_high", "L-goldbach-cut-high"),
+            ("job_mid", "L-goldbach-cut-mid"),
+        ]:
+            r = await client.post("/ci/v4/jobs", data={"meta": json.dumps(_meta(jid, tid))}, headers=web_hdr)
+            assert r.status_code == 202
+
+        # Manually stagger created_at to verify time filtering and created_asc
+        with app.state.store._lock:
+            app.state.store._conn.execute(
+                "UPDATE jobs SET created_at = '2026-12-01T00:00:00.000000Z' WHERE job_id = 'job_low'"
+            )
+            app.state.store._conn.execute(
+                "UPDATE jobs SET created_at = '2026-12-08T10:00:00.000000Z' WHERE job_id = 'job_none'"
+            )
+            app.state.store._conn.execute(
+                "UPDATE jobs SET created_at = '2026-12-08T12:00:00.000000Z' WHERE job_id = 'job_high'"
+            )
+            app.state.store._conn.execute(
+                "UPDATE jobs SET created_at = '2026-12-08T14:00:00.000000Z' WHERE job_id = 'job_mid'"
+            )
+            app.state.store._conn.commit()
+
+        # 1. Sort by points_desc -> high (4750), mid (450), low (25), none (null last)
+        r_desc = await client.get("/api/public/v1/jobs?sort=points_desc")
+        assert r_desc.status_code == 200
+        assert [it["job_id"] for it in r_desc.json()["items"]] == ["job_high", "job_mid", "job_low", "job_none"]
+
+        # 2. Sort by points_asc -> low (25), mid (450), high (4750), none (null last)
+        r_asc = await client.get("/api/public/v1/jobs?sort=points_asc")
+        assert r_asc.status_code == 200
+        assert [it["job_id"] for it in r_asc.json()["items"]] == ["job_low", "job_mid", "job_high", "job_none"]
+
+        # 3. Time range filter + points_desc
+        r_rng = await client.get(
+            "/api/public/v1/jobs?created_after=2026-12-08T11:00:00Z&created_before=2026-12-08T15:00:00Z&sort=points_desc"
+        )
+        assert r_rng.status_code == 200
+        assert [it["job_id"] for it in r_rng.json()["items"]] == ["job_high", "job_mid"]
+
+        # 4. Sort by created_asc
+        r_old = await client.get("/api/public/v1/jobs?sort=created_asc")
+        assert r_old.status_code == 200
+        assert [it["job_id"] for it in r_old.json()["items"]] == ["job_low", "job_none", "job_high", "job_mid"]
