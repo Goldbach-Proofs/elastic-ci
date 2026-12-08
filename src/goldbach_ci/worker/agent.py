@@ -101,6 +101,7 @@ class WorkerAgent:
             lean_bin=cfg.lean_bin,
             leck_bin=cfg.leck_bin,
             leck_worker_bin=cfg.leck_worker_bin,
+            oom_ladder=cfg.leck_oom_backoff_ladder,
         )
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(
@@ -696,6 +697,10 @@ class WorkerAgent:
             uses_grh=uses_grh,
             cancel_event=cancel_event,
             timeout_s=replay_budget,
+            compile_peak_mem_mb=sub_res.peak_mem_mb,
+            compile_backoff_steps=sub_res.backoff_steps,
+            submission_module_count=len(lease.submission_dag),
+            stage_fn=lambda detail: self._set_stage(JobPhase.REPLAYING.value, detail),
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)

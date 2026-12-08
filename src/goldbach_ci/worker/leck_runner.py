@@ -11,7 +11,7 @@ import re
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +21,62 @@ from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
 from .sandbox import SandboxRunner, format_mem_peak
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+# Conservative module-parallel OOM backoff ladder for `leck` kernel replay.
+# Resident `leck-worker` lanes each hold a Mathlib/GRH basis and replay peak RSS,
+# so replay starts at half the compile concurrency and keeps `-t1` per lane.
+DEFAULT_LECK_OOM_LADDER: tuple[tuple[int, int], ...] = (
+    (4, 1),
+    (2, 1),
+    (1, 1),
+)
+
+_LECK_ALLOC_OOM_RE = re.compile(
+    r"std::bad_alloc|out of memory|cannot allocate memory|memory exhausted|killed by signal 9|sigkill",
+    re.IGNORECASE,
+)
+
+
+def build_leck_ladder(
+    *,
+    module_count: int,
+    max_cpus: float,
+    memory_mb: int,
+    raw_ladder: Sequence[tuple[int, int]] | None = None,
+    compile_peak_mem_mb: float = 0.0,
+    compile_backoff_steps: int = 0,
+) -> list[tuple[int, int]]:
+    """Build a clamped, deduplicated OOM backoff ladder for `leck` kernel replay.
+
+    - Caps `j` by both `module_count` and `max_cpus` so small proofs never spawn idle workers.
+    - If compilation already observed severe memory pressure (peak >= 80% of tier RAM),
+      starts directly at `(1, 1)`.
+    - If compilation had OOM backoffs or peak >= 55% of tier RAM, drops the top rung
+      (e.g. starts at `(2, 1)` instead of `(4, 1)`) to avoid an avoidable first-round OOM.
+    - Always ends with `(1, 1)`.
+    """
+    cpu_cap = max(1, int(max_cpus) or 1)
+    mod_cap = max(1, int(module_count))
+    job_cap = max(1, min(mod_cap, cpu_cap))
+    source = list(raw_ladder) if raw_ladder else list(DEFAULT_LECK_OOM_LADDER)
+
+    out: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for j, t in source:
+        rung = (max(1, min(int(j), job_cap)), max(1, min(int(t), cpu_cap)))
+        if rung not in seen:
+            seen.add(rung)
+            out.append(rung)
+    if (1, 1) not in seen:
+        out.append((1, 1))
+
+    if len(out) > 1 and memory_mb > 0:
+        peak_ratio = compile_peak_mem_mb / float(memory_mb)
+        if peak_ratio >= 0.80:
+            return [(1, 1)]
+        if compile_backoff_steps > 0 or peak_ratio >= 0.55:
+            out = out[1:]
+    return out
 
 
 def discover_base_olean_dirs(base_dir: Path) -> list[Path]:
@@ -240,10 +296,17 @@ class LeckOutcome:
     manifest: ProofManifest | None = None
     replay_ms: int = 0
     peak_mem_mb: float = 0.0
+    backoff_steps: int = 0
+    final_profile: tuple[int, int] = (1, 1)
 
 
 class LeckRunner:
-    """Invokes `leck match` (v1 per-job CLI + read-only base snapshot) inside SandboxRunner."""
+    """Invokes `leck match` (v1 per-job CLI + read-only base snapshot) inside SandboxRunner.
+
+    Supports module-parallel replay with adaptive OOM backoff (`4j1t -> 2j1t -> 1j1t`).
+    On OOM, every module already replayed in earlier rungs remains persisted in
+    `leck_store_dir` and is reused in ~0ms on retry.
+    """
 
     def __init__(
         self,
@@ -252,11 +315,15 @@ class LeckRunner:
         lean_bin: str,
         leck_bin: str,
         leck_worker_bin: str,
+        oom_ladder: Sequence[tuple[int, int]] | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
         self.leck_bin = leck_bin
         self.leck_worker_bin = leck_worker_bin
+        self.oom_ladder: tuple[tuple[int, int], ...] = (
+            tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_LECK_OOM_LADDER
+        )
 
     async def verify_submission(
         self,
@@ -276,9 +343,14 @@ class LeckRunner:
         uses_grh: bool = False,
         cancel_event: asyncio.Event | None = None,
         timeout_s: float | None = None,
+        compile_peak_mem_mb: float = 0.0,
+        compile_backoff_steps: int = 0,
+        submission_module_count: int | None = None,
+        stage_fn: Callable[[str], None] | None = None,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
+        deadline = t0 + effective_timeout
         expect_file = work_dir / "expected_statement.txt"
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
         expect_file.write_text(effective_stmt, encoding="utf-8")
@@ -286,21 +358,20 @@ class LeckRunner:
         base_dirs = discover_base_olean_dirs(base_dir)
         lean_path_parts = [str(out_root), *(str(d) for d in base_dirs)]
 
-        env = dict(os.environ)
+        base_env = dict(os.environ)
         lean_path_obj = Path(self.lean_bin)
         ro_paths = [base_dir]
         if lean_path_obj.parent != Path(".") and str(lean_path_obj.parent):
             lean_bin_dir = str(lean_path_obj.parent)
-            cur_path = env.get("PATH", "")
+            cur_path = base_env.get("PATH", "")
             parts_p = [p for p in cur_path.split(os.pathsep) if p]
             if lean_bin_dir not in parts_p:
-                env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+                base_env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
             ro_paths.append(lean_path_obj.parent)
-        env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
-        env["LECK_WORKER"] = self.leck_worker_bin
-        env["LEAN_NUM_THREADS"] = "1"
-        env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
-        env["TMPDIR"] = str(work_dir)
+        base_env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
+        base_env["LECK_WORKER"] = self.leck_worker_bin
+        base_env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
+        base_env["TMPDIR"] = str(work_dir)
 
         # Build controller-owned prepared manifest so Leck never invokes `lake`
         mod_names = list(dict.fromkeys([*(compiled_modules or []), module]))
@@ -355,110 +426,214 @@ class LeckRunner:
         prepared_file.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
         _ensure_leck_store_dirs(leck_store_dir)
 
-        cmd = [
-            self.leck_bin,
-            "match",
-            "--prepared",
-            str(prepared_file),
-            "--theorem",
-            module,
-            "--expect",
-            str(expect_file),
-            "--artifact-dir",
-            str(leck_store_dir),
-            "--fresh",
-            "-j1",
-            "-t1",
-            "--json",
-        ]
-
-        log_fn(f"[LECK] Running: leck match --prepared prepared.json --theorem {module} --fresh ...")
-        res = await self.sandbox.run(
-            cmd,
-            cwd=work_dir,
-            env=env,
-            limits=limits,
-            timeout_s=effective_timeout,
-            readonly_paths=ro_paths,
-            readwrite_paths=[work_dir, leck_store_dir],
-            cancel_event=cancel_event,
+        effective_mod_count = (
+            submission_module_count if submission_module_count is not None else max(1, len(prepared_modules))
         )
-        replay_ms = int((time.monotonic() - t0) * 1000)
+        ladder = build_leck_ladder(
+            module_count=effective_mod_count,
+            max_cpus=limits.cpus,
+            memory_mb=limits.memory_mb,
+            raw_ladder=self.oom_ladder,
+            compile_peak_mem_mb=compile_peak_mem_mb,
+            compile_backoff_steps=compile_backoff_steps,
+        )
 
-        if res.cancelled:
-            return LeckOutcome(Verdict.ERROR, "cancelled", "cancelled by master", replay_ms=replay_ms)
-        if res.oom_killed:
-            log_fn(f"[LECK] OOM wall={res.wall_s:.2f}s peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)}")
-            return LeckOutcome(
-                Verdict.REJECTED,
-                "oom_killed",
-                "leck kernel replay exceeded memory limit",
-                replay_ms=replay_ms,
-                peak_mem_mb=res.peak_mem_mb,
+        max_peak_mem_mb = 0.0
+        backoff_steps = 0
+
+        for rung_idx, (eff_j, eff_t) in enumerate(ladder):
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                replay_ms = int((time.monotonic() - t0) * 1000)
+                log_fn(f"[LECK] TIMEOUT before {eff_j}j/{eff_t}t attempt (budget={effective_timeout:.0f}s)")
+                return LeckOutcome(
+                    Verdict.REJECTED,
+                    "replay_timeout",
+                    f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            env = dict(base_env)
+            env["LEAN_NUM_THREADS"] = str(eff_t)
+
+            stage_label = (
+                f"leck kernel replay ({eff_j}j/{eff_t}t)"
+                if backoff_steps == 0
+                else f"leck kernel replay ({eff_j}j/{eff_t}t, backoff #{backoff_steps})"
             )
-        if res.timed_out:
-            log_fn(f"[LECK] TIMEOUT wall={res.wall_s:.2f}s (budget={effective_timeout:.0f}s)")
-            return LeckOutcome(
-                Verdict.REJECTED,
-                "replay_timeout",
-                f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
-                replay_ms=replay_ms,
-                peak_mem_mb=res.peak_mem_mb,
-            )
+            if stage_fn is not None:
+                stage_fn(stage_label)
 
-        report = _parse_json_tail(res.stdout)
-        if report is None:
-            diag = (res.stderr or res.stdout or f"leck exited {res.returncode}").strip()[-2000:]
-            log_fn(f"[LECK] FAIL rc={res.returncode}: {diag}")
-            verdict = Verdict.REJECTED if res.returncode == 1 else Verdict.ERROR
-            return LeckOutcome(verdict, "leck_failed", diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
-
-        matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
-        axioms = sorted(str(a) for a in (report.get("axioms") or []))
-        forbidden_axioms = [a for a in axioms if a not in ALLOWED_AXIOMS]
-
-        if not matched:
-            code = str(report.get("code") or "goal_mismatch")
-            mod_reasons = [
-                f"{m.get('module')}: {m.get('reason') or m.get('code')}"
-                for m in (report.get("modules") or [])
-                if isinstance(m, dict) and m.get("outcome") != "verified"
+            cmd = [
+                self.leck_bin,
+                "match",
+                "--prepared",
+                str(prepared_file),
+                "--theorem",
+                module,
+                "--expect",
+                str(expect_file),
+                "--artifact-dir",
+                str(leck_store_dir),
+                "--fresh",
+                f"-j{eff_j}",
+                f"-t{eff_t}",
+                "--json",
             ]
-            diag = str(
-                report.get("reason")
-                or report.get("message")
-                or ("; ".join(mod_reasons) if mod_reasons else "")
-                or f"leck refused submission ({code})"
-            )
-            log_fn(f"[LECK] REJECTED ({code}) wall={res.wall_s:.2f}s: {diag}")
-            return LeckOutcome(Verdict.REJECTED, code, diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
 
-        if forbidden_axioms:
-            diag = f"forbidden axioms used: {', '.join(forbidden_axioms)}"
-            log_fn(f"[LECK] REJECTED (axiom_forbidden): {diag}")
+            log_fn(
+                f"[LECK] Running: leck match --prepared prepared.json --theorem {module} "
+                f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
+            )
+            res = await self.sandbox.run(
+                cmd,
+                cwd=work_dir,
+                env=env,
+                limits=limits,
+                timeout_s=remaining_s,
+                readonly_paths=ro_paths,
+                readwrite_paths=[work_dir, leck_store_dir],
+                cancel_event=cancel_event,
+            )
+            max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
+            replay_ms = int((time.monotonic() - t0) * 1000)
+
+            if res.cancelled:
+                return LeckOutcome(
+                    Verdict.ERROR,
+                    "cancelled",
+                    "cancelled by master",
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+            if res.timed_out:
+                log_fn(f"[LECK] TIMEOUT at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s (budget={effective_timeout:.0f}s)")
+                return LeckOutcome(
+                    Verdict.REJECTED,
+                    "replay_timeout",
+                    f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            report = _parse_json_tail(res.stdout)
+            alloc_oom = (
+                not res.oom_killed
+                and res.returncode != 0
+                and bool(_LECK_ALLOC_OOM_RE.search((res.stderr or "") + "\n" + (res.stdout or "")))
+            )
+            if res.oom_killed or alloc_oom:
+                peak_str = format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)
+                if rung_idx + 1 < len(ladder):
+                    next_j, next_t = ladder[rung_idx + 1]
+                    backoff_steps += 1
+                    log_fn(
+                        f"[LECK] OOM at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s peak={peak_str}; "
+                        f"stepping down to {next_j}j/{next_t}t (verified modules reused from artifact store)"
+                    )
+                    continue
+                log_fn(f"[LECK] OOM at {eff_j}j/{eff_t}t (final rung) wall={res.wall_s:.2f}s peak={peak_str}")
+                return LeckOutcome(
+                    Verdict.REJECTED,
+                    "oom_killed",
+                    "leck kernel replay exceeded memory limit",
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            if report is None:
+                diag = (res.stderr or res.stdout or f"leck exited {res.returncode}").strip()[-2000:]
+                log_fn(f"[LECK] FAIL ({eff_j}j/{eff_t}t) rc={res.returncode}: {diag}")
+                verdict = Verdict.REJECTED if res.returncode == 1 else Verdict.ERROR
+                return LeckOutcome(
+                    verdict,
+                    "leck_failed",
+                    diag,
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
+            axioms = sorted(str(a) for a in (report.get("axioms") or []))
+            forbidden_axioms = [a for a in axioms if a not in ALLOWED_AXIOMS]
+
+            if not matched:
+                code = str(report.get("code") or "goal_mismatch")
+                mod_reasons = [
+                    f"{m.get('module')}: {m.get('reason') or m.get('code')}"
+                    for m in (report.get("modules") or [])
+                    if isinstance(m, dict) and m.get("outcome") != "verified"
+                ]
+                diag = str(
+                    report.get("reason")
+                    or report.get("message")
+                    or ("; ".join(mod_reasons) if mod_reasons else "")
+                    or f"leck refused submission ({code})"
+                )
+                log_fn(f"[LECK] REJECTED ({code}, {eff_j}j/{eff_t}t) wall={res.wall_s:.2f}s: {diag}")
+                return LeckOutcome(
+                    Verdict.REJECTED,
+                    code,
+                    diag,
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            if forbidden_axioms:
+                diag = f"forbidden axioms used: {', '.join(forbidden_axioms)}"
+                log_fn(f"[LECK] REJECTED (axiom_forbidden): {diag}")
+                return LeckOutcome(
+                    Verdict.REJECTED,
+                    "axiom_forbidden",
+                    diag,
+                    replay_ms=replay_ms,
+                    peak_mem_mb=max_peak_mem_mb,
+                    backoff_steps=backoff_steps,
+                    final_profile=(eff_j, eff_t),
+                )
+
+            rests_on = [
+                ModuleHash(module=str(m["module"]), sha256=str(m.get("sha256") or ""))
+                for m in (report.get("rests_on") or [])
+                if isinstance(m, dict) and m.get("module")
+            ]
+            manifest = ProofManifest(
+                module=module,
+                theorem=module,
+                axioms=axioms,
+                rests_on=rests_on,
+                defs=[],
+                entry_sha256=sha256_file(entry_file),
+                files_sha256=files_sha256,
+            )
+            log_fn(
+                f"[LECK] ACCEPTED {module} ({eff_j}j/{eff_t}t, backoffs={backoff_steps}) wall={res.wall_s:.2f}s "
+                f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)} axioms={axioms}"
+            )
             return LeckOutcome(
-                Verdict.REJECTED, "axiom_forbidden", diag, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb
+                Verdict.ACCEPTED,
+                manifest=manifest,
+                replay_ms=replay_ms,
+                peak_mem_mb=max_peak_mem_mb,
+                backoff_steps=backoff_steps,
+                final_profile=(eff_j, eff_t),
             )
 
-        rests_on = [
-            ModuleHash(module=str(m["module"]), sha256=str(m.get("sha256") or ""))
-            for m in (report.get("rests_on") or [])
-            if isinstance(m, dict) and m.get("module")
-        ]
-        manifest = ProofManifest(
-            module=module,
-            theorem=module,
-            axioms=axioms,
-            rests_on=rests_on,
-            defs=[],
-            entry_sha256=sha256_file(entry_file),
-            files_sha256=files_sha256,
-        )
-        log_fn(
-            f"[LECK] ACCEPTED {module} wall={res.wall_s:.2f}s "
-            f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)} axioms={axioms}"
-        )
-        return LeckOutcome(Verdict.ACCEPTED, manifest=manifest, replay_ms=replay_ms, peak_mem_mb=res.peak_mem_mb)
+        # Unreachable because ladder is always non-empty
+        return LeckOutcome(Verdict.ERROR, "leck_failed", "empty leck ladder", replay_ms=int((time.monotonic() - t0) * 1000))
 
     async def check_statement(
         self,

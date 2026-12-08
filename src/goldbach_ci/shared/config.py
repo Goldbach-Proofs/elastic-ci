@@ -256,6 +256,13 @@ class WorkerConfig(BaseModel):
     oom_backoff_ladder: list[tuple[int, int]] = Field(
         default_factory=lambda: [(8, 4), (4, 4), (2, 4), (2, 2), (1, 2), (1, 1)]
     )
+    # Conservative module-parallel OOM backoff ladder for `leck` kernel replay:
+    # each lane keeps a resident Mathlib/GRH leck-worker, so replay defaults to half the compile
+    # concurrency with -t1 to bound per-worker RSS. On OOM, already-replayed modules stay
+    # persisted in --artifact-dir and are reused in ~0ms on the next lower rung.
+    leck_oom_backoff_ladder: list[tuple[int, int]] = Field(
+        default_factory=lambda: [(4, 1), (2, 1), (1, 1)]
+    )
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20
     log_flush_interval_s: float = 3.0
