@@ -12,7 +12,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 | 类别 | 路径前缀 | 鉴权方式 | 用途 |
 | --- | --- | --- | --- |
-| **Web 控制面接入** | `/ci/v4/*`（兼容别名 `/ci/v2/*`） | `Authorization: Bearer <CI_WEB_TOKEN>` | 提交作业、查询作业详情与实时阶段、增量读取日志、取消作业 |
+| **Web 控制面接入** | `/ci/v4/*` | `Authorization: Bearer <CI_WEB_TOKEN>` | 提交作业、查询作业详情与实时阶段、增量读取日志、取消作业 |
 | **公开状态查询** | `/api/public/v1/status`, `/healthz` | 无需鉴权 | 网站展示集群在线算力、各档位排队数、24h 吞吐与中位耗时 |
 | **Master → Web 回调** | `{callback_base}/events`, `{callback_base}/archived` | 请求头 `X-Goldbach-CI-Timestamp` + `X-Goldbach-CI-Signature`（用同一 `CI_WEB_TOKEN` 做 HMAC-SHA256） | 异步可靠推送运行、编译通过里程碑、终态裁决、取消与 GitHub PR 归档结果 |
 
@@ -38,10 +38,10 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ## 2. 状态机与细分阶段（`status` × `phase`）
 
-为同时满足 **Web 状态机清晰** 与 **用户界面展示细粒度进度**，CI v2 将作业状态拆分为两层：
+为同时满足 **Web 状态机清晰** 与 **用户界面展示细粒度进度**，CI v4 将作业状态拆分为两层：
 
 - **`status`（主状态）**：`queued` | `running` | `accepted` | `rejected` | `error` | `cancelled`
-- **`phase`（执行细分阶段）**：在 `running` 期间实时演进，并在 `GET /ci/v2/jobs/{job_id}` 与 Webhook 中直接返回。
+- **`phase`（执行细分阶段）**：在 `running` 期间实时演进，并在 `GET /ci/v4/jobs/{job_id}` 与 Webhook 中直接返回。
 
 ### 完整阶段流转表
 
@@ -62,13 +62,13 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 > **关键设计约定**：
 > 1. 一次正常的 `verify_proof` / `refute` 通过流程，Web 共会收到 **3 条** `/events` 回调：`running` → `phase`（`phase="compiled"`）→ `completed`，以及合并入仓后的 **1 条** `/archived` 回调。
-> 2. Worker 每 10 秒的心跳**绝不会**触发 Webhook，但心跳会更新 `jobs.phase_detail`（例如 `3/8 (Helper)`），Web 前端可在用户打开详情页时按 3~5 秒间隔轮询 `GET /ci/v2/jobs/{job_id}` 与 `GET /ci/v2/jobs/{job_id}/log`。
+> 2. Worker 每 10 秒的心跳**绝不会**触发 Webhook，但心跳会更新 `jobs.phase_detail`（例如 `3/8 (Helper)`），Web 前端可在用户打开详情页时按 3~5 秒间隔轮询 `GET /ci/v4/jobs/{job_id}` 与 `GET /ci/v4/jobs/{job_id}/log`。
 
 ---
 
 ## 3. Web → Master 接口详述
 
-### 3.1 提交核验作业：`POST /ci/v4/jobs`（兼容别名 `/ci/v2/jobs`）
+### 3.1 提交核验作业：`POST /ci/v4/jobs`
 
 - **Content-Type**：`multipart/form-data`
 - **鉴权**：`Authorization: Bearer <CI_WEB_TOKEN>`
@@ -131,7 +131,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ---
 
-### 3.2 查询作业详情与实时阶段：`GET /ci/v2/jobs/{job_id}`
+### 3.2 查询作业详情与实时阶段：`GET /ci/v4/jobs/{job_id}`
 
 - **鉴权**：`Authorization: Bearer <CI_WEB_INGEST_TOKEN>`
 - **响应**：`200 OK`（`JobDetailResponse`）或 `404 Not Found`。
@@ -207,7 +207,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ---
 
-### 3.3 增量读取作业日志：`GET /ci/v2/jobs/{job_id}/log`
+### 3.3 增量读取作业日志：`GET /ci/v4/jobs/{job_id}/log`
 
 - **鉴权**：`Authorization: Bearer <CI_WEB_INGEST_TOKEN>`
 - **Query 参数**：
@@ -221,7 +221,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
   "offset": 0,
   "next_offset": 1842,
   "total_bytes": 1842,
-  "content": "=== Goldbach CI v2 Job job-e2e-001 ...\n[1/2] OK ...\n[PHASE] COMPILED ...\n[LECK] ACCEPTED ...\n",
+  "content": "=== Goldbach CI v4 Job job-e2e-001 ...\n[1/2] OK ...\n[PHASE] COMPILED ...\n[LECK] ACCEPTED ...\n",
   "finished": true
 }
 ```
@@ -230,7 +230,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ---
 
-### 3.4 取消作业：`POST /ci/v2/jobs/{job_id}/cancel`
+### 3.4 取消作业：`POST /ci/v4/jobs/{job_id}/cancel`
 
 - **鉴权**：`Authorization: Bearer <CI_WEB_INGEST_TOKEN>`
 - **请求体**：`{"reason": "superseded_by_new_submission"}`
@@ -298,7 +298,7 @@ import hmac
 import time
 
 
-def verify_ci_v2_webhook(
+def verify_ci_v4_webhook(
     secret: str,
     timestamp_header: str,
     signature_header: str,
@@ -409,8 +409,8 @@ def verify_ci_v2_webhook(
 
 ## 6. `goldbach-web` 改造对接清单
 
-1. **环境变量配置**：Web 侧只需签发并共享 **1 个 `CI_WEB_TOKEN`**（以及 Master 地址 `CI_V2_MASTER_URL`），同时用于调用 `/ci/v2/*` 的 Bearer 鉴权和校验 Master 回调的 HMAC-SHA256 签名（如需拆分也可在 Master 侧单独覆写 `CI_WEB_INGEST_TOKEN` / `CI_WEB_CALLBACK_SECRET`）。
-2. **提交改造**：将单文件/目录打包为规范 `.tar.gz`（根路径 `lean/Conjectures/...`），以 `multipart/form-data` 提交至 `POST /ci/v2/jobs`，直接透传 `422` 中的 Policy v4 `details` 给用户/CLI。
-3. **回调端点实现**：新增 `POST /web/ci-v2/events` 与 `POST /web/ci-v2/archived`，接入第 4.1 节 HMAC-SHA256 验签与 `event_id` 幂等去重；根据 `phase="compiled"` 更新前端进度条至“编译通过，内核重放中”，根据 `event_type="completed"` 写入裁决与 `manifest`。
-4. **详情页轮询与日志流**：作业运行中按需代理 `GET /ci/v2/jobs/{job_id}` 与 `GET /ci/v2/jobs/{job_id}/log?offset=...`，向用户实时呈现细分阶段与编译日志。
+1. **环境变量配置**：Web 侧只需签发并共享 **1 个 `CI_WEB_TOKEN`**（以及 Master 地址 `CI_BASE_URL`），同时用于调用 `/ci/v4/*` 的 Bearer 鉴权和校验 Master 回调的 HMAC-SHA256 签名（如需拆分也可在 Master 侧单独覆写 `CI_WEB_INGEST_TOKEN` / `CI_WEB_CALLBACK_SECRET`）。
+2. **提交改造**：将单文件/目录打包为规范 `.tar.gz`（根路径 `lean/Conjectures/...`），以 `multipart/form-data` 提交至 `POST /ci/v4/jobs`，直接透传 `422` 中的 Policy v4 `details` 给用户/CLI。
+3. **回调端点实现**：新增 `POST /api/v1/ci-v4/events` 与 `POST /api/v1/ci-v4/archived`，接入第 4.1 节 HMAC-SHA256 验签与 `event_id` 幂等去重；根据 `phase="compiled"` 更新前端进度条至“编译通过，内核重放中”，根据 `event_type="completed"` 写入裁决与 `manifest`。
+4. **详情页轮询与日志流**：作业运行中按需代理 `GET /ci/v4/jobs/{job_id}` 与 `GET /ci/v4/jobs/{job_id}/log?offset=...`，向用户实时呈现细分阶段与编译日志。
 5. **移除旧路径**：不再向 Worker 暴露 `/api/v1/worker/*`，不再维护 `overlay_proofs` 逻辑。

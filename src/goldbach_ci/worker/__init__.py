@@ -1,1 +1,1 @@
-"""Goldbach CI v2 Worker agent, DAG compiler, systemd-run sandbox, and Leck runner."""
+"""Goldbach CI v4 Worker agent, DAG compiler, systemd-run sandbox, and Leck runner."""

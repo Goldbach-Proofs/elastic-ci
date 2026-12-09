@@ -1,4 +1,4 @@
-"""Goldbach CI v2 Worker Agent: outbound-only HTTP long-poll, heartbeat, log streaming & graceful drain."""
+"""Goldbach CI v4 Worker Agent: outbound-only HTTP long-poll, heartbeat, log streaming & graceful drain."""
 
 from __future__ import annotations
 

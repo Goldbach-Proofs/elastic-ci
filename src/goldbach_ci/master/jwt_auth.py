@@ -63,5 +63,5 @@ def verify_worker_jwt(token: str, secret: str) -> WorkerJwtClaims:
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise JwtAuthError(f"invalid worker token: {exc}") from exc
     if claims.trust != TrustLevel.TRUSTED:
-        raise JwtAuthError("untrusted workers are not enabled in CI v2.0")
+        raise JwtAuthError("untrusted workers are not enabled in CI v4")
     return claims
