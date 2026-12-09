@@ -191,10 +191,8 @@ class BaseSnapshotRef(BaseModel):
 
 
 COMPILE_PROFILES: dict[str, tuple[int, int]] = {
-    "8j4t": (8, 4),
     "8j2t": (8, 2),
     "8j1t": (8, 1),
-    "4j4t": (4, 4),
     "4j2t": (4, 2),
     "4j1t": (4, 1),
     "2j2t": (2, 2),
