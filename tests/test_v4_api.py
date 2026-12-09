@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.1.0 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.0 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.1.0"
-        assert __version__ == "4.1.0"
+        assert body["service_version"] == "4.2.0"
+        assert __version__ == "4.2.0"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -69,6 +69,7 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
                 "task_id": f"L-goldbach-page-{i}",
                 "kind": "verify_proof",
                 "tier": "standard",
+                "compile_profile": "2j1t" if i == 0 else None,
                 "module": mod,
                 "entry_file": entry,
                 "frozen_statement": stmt,
@@ -84,7 +85,30 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
             )
             assert r.status_code == 202, r.text
 
-        # 3. Verify server-side pagination & search on /api/admin/v1/jobs
+        # 3. Verify invalid compile_profile is rejected with 422, and valid compile_profile persists
+        bad_meta = {
+            "job_id": "v4-bad-profile",
+            "task_id": "L-goldbach-page-bad",
+            "kind": "verify_proof",
+            "tier": "standard",
+            "compile_profile": "99j9t",
+            "module": "Conjectures.Goldbach.PageBad",
+            "entry_file": "lean/Conjectures/Goldbach/PageBad.lean",
+            "frozen_statement": stmt,
+            "statement_sha256": sha256_text(stmt),
+            "submitter": "alice",
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+        bad_r = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(bad_meta)},
+            files={"bundle": ("bundle.tar.gz", _make_tar_gz({"lean/Conjectures/Goldbach/PageBad.lean": "import Mathlib\ntheorem Conjectures.Goldbach.PageBad : 1 + 1 = 2 := rfl\n"}), "application/gzip")},
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+        )
+        assert bad_r.status_code == 422
+        assert bad_r.json()["code"] == "invalid_compile_profile"
+
+        # 3b. Verify server-side pagination & search on /api/admin/v1/jobs
         adm = {"Authorization": f"Bearer {cfg.admin_token}"}
         p1 = (await client.get("/api/admin/v1/jobs?page=1&page_size=2", headers=adm)).json()
         assert p1["total"] == 5
@@ -92,6 +116,8 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
         assert p1["page_size"] == 2
         assert p1["total_pages"] == 3
         assert len(p1["items"]) == 2
+        j0 = (await client.get("/api/admin/v1/jobs/v4-page-0", headers=adm)).json()
+        assert j0["compile_profile"] == "2j1t"
 
         p3 = (await client.get("/api/admin/v1/jobs?page=3&page_size=2", headers=adm)).json()
         assert p3["page"] == 3

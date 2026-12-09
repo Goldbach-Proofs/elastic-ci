@@ -255,7 +255,7 @@ class WorkerConfig(BaseModel):
     max_memory_mb: int | None = None
     max_parallel_modules: int = 8
     oom_backoff_ladder: list[tuple[int, int]] = Field(
-        default_factory=lambda: [(8, 4), (4, 4), (2, 4), (2, 2), (1, 2), (1, 1)]
+        default_factory=lambda: [(8, 2), (4, 2), (2, 2), (2, 1), (1, 1)]
     )
     # Conservative module-parallel OOM backoff ladder for `leck` kernel replay:
     # each lane keeps a resident Mathlib/GRH leck-worker, so replay defaults to half the compile

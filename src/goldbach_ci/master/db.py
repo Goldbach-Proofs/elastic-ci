@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     task_id                     TEXT NOT NULL,
     kind                        TEXT NOT NULL,
     tier                        TEXT NOT NULL,
+    compile_profile             TEXT,
     module                      TEXT NOT NULL,
     entry_file                  TEXT,
     frozen_statement            TEXT NOT NULL DEFAULT '',
@@ -246,6 +247,7 @@ class MasterStore:
             ("jobs", "phase_detail", "TEXT NOT NULL DEFAULT ''"),
             ("jobs", "phase_updated_at", "TEXT"),
             ("jobs", "compiled_at", "TEXT"),
+            ("jobs", "compile_profile", "TEXT"),
             ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
@@ -329,6 +331,7 @@ class MasterStore:
         file_count: int,
         max_attempts: int = 2,
         target_main_sha: str | None = None,
+        compile_profile: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
@@ -340,7 +343,7 @@ class MasterStore:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, module, entry_file,
+                    job_id, task_id, kind, tier, compile_profile, module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
                     submission_dag_json, external_dag_json, external_sources_sha256_json,
                     submitter, submitter_github_id, submitted_at,
@@ -348,7 +351,7 @@ class MasterStore:
                     bundle_key, bundle_sha256, file_count, target_main_sha,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -362,6 +365,7 @@ class MasterStore:
                     task_id,
                     kind.value,
                     tier,
+                    compile_profile,
                     module,
                     entry_file,
                     frozen_statement,
@@ -1261,6 +1265,7 @@ class MasterStore:
             task_id=r["task_id"],
             kind=JobKind(r["kind"]),
             tier=r["tier"],
+            compile_profile=r["compile_profile"] if "compile_profile" in r.keys() else None,
             module=r["module"],
             submitter=r["submitter"],
             status=JobStatus(r["status"]),

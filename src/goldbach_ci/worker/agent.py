@@ -296,8 +296,9 @@ class WorkerAgent:
         t_all = time.monotonic()
 
         try:
+            prof_part = f", compile_profile={lease.compile_profile}" if lease.compile_profile else ""
             log_line(
-                f"=== Goldbach CI v4 Job {job_id} (kind={lease.kind.value}, tier={lease.tier}, module={lease.module}) ==="
+                f"=== Goldbach CI v4 Job {job_id} (kind={lease.kind.value}, tier={lease.tier}, module={lease.module}{prof_part}) ==="
             )
             if self.cfg.mock_executor:
                 result_req, local_artifact_paths = await self._run_mock_job(lease, job_tmp, log_line, cancel_event)
@@ -630,6 +631,7 @@ class WorkerAgent:
             ),
             cancel_event=cancel_event,
             timeout_s=compile_budget,
+            compile_profile=lease.compile_profile,
         )
         metrics.compile_ms = sub_res.total_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, sub_res.peak_mem_mb)
