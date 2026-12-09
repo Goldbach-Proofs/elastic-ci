@@ -32,7 +32,7 @@ command -v leck-worker
 
 ```bash
 sudo mkdir -p /opt/goldbach-ci-v4
-sudo git clone https://github.com/Goldbach-Proofs/elastic-ci.git /opt/goldbach-ci-v4
+sudo git clone https://github.com/Goldbach-Proofs/goldbach-ci.git /opt/goldbach-ci-v4
 cd /opt/goldbach-ci-v4
 sudo bash scripts/bootstrap.sh all    # 纯 Master 可传 master，纯 Worker 可传 worker
 ```
@@ -236,7 +236,7 @@ systemctl show -p ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax goldbach-ci-wo
 
 > **为什么不建议直接冲 `6+6` 或 `256G zram` 无限制 Swap？**  
 > 1. 48 物理核在 `6×6 + 6×16 = 132` 标称核下（`2.75x` CPU 超售）容易引发 L3 Cache 抖动；  
-> 2. 放开无上限 Swap 会破坏单沙箱的 AIMD OOM 快速降级，把原本 2 分钟可降级跑通的模块拖成数十分钟 thrashing 超时。如需更高并发，建议先在 `elastic-ci` 中增加“领单前 `MemAvailable` 水位背压”再上调 Worker 数量。
+> 2. 放开无上限 Swap 会破坏单沙箱的 AIMD OOM 快速降级，把原本 2 分钟可降级跑通的模块拖成数十分钟 thrashing 超时。如需更高并发，建议先在 `goldbach-ci` 中增加“领单前 `MemAvailable` 水位背压”再上调 Worker 数量。
 
 ---
 

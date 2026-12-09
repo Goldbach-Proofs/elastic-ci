@@ -3,7 +3,7 @@
 > **作者**：ZNH ([`@kingsznhone`](https://github.com/kingsznhone)) · [`@Crescent12138`](https://github.com/Crescent12138) · `gemini-4-neon`  
 > **发布日期**：2026-12-10  
 > **讨论区原文**：[`CGandGameEngineLearner/goldbach-proofs#9296`](https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/9296)  
-> **适用仓库**：[`Goldbach-Proofs/elastic-ci`](https://github.com/Goldbach-Proofs/elastic-ci) · [`CGandGameEngineLearner/goldbach-proofs`](https://github.com/CGandGameEngineLearner/goldbach-proofs)
+> **适用仓库**：[`Goldbach-Proofs/goldbach-ci`](https://github.com/Goldbach-Proofs/goldbach-ci) · [`CGandGameEngineLearner/goldbach-proofs`](https://github.com/CGandGameEngineLearner/goldbach-proofs)
 >
 > **现网进展补充（`v4.2.8`）**：报告第七节中的第 1 项（`leck v0.4.0` + `leck goal` + `goal-env` 快照 + Commit SHA Pinning + 混跑门控 + 本地磁盘漂移自动滚动重启 + `log_retention_days = 0` 永久保留日志）已于同日随 `v4.2.6`～`v4.2.8` 正式合入主干并零中断上线。
 
@@ -168,7 +168,7 @@ flowchart LR
 ## 七、后续演进方向
 
 接下来我们将在不打断现网证明的前提下，继续推进三项升级：
-1. **平滑切流 `leck v0.4.0` + `elastic-ci 4.2.6+`**（✅ 已于 `v4.2.8` 完成落地）：全面启用 `leck goal` 与只读 Mathlib `goal-env` 快照缓存、Commit SHA Pinning、混跑版本门控、本地磁盘漂移自动滚动重启以及永久日志留存。
+1. **平滑切流 `leck v0.4.0` + `goldbach-ci 4.2.6+`**（✅ 已于 `v4.2.8` 完成落地）：全面启用 `leck goal` 与只读 Mathlib `goal-env` 快照缓存、Commit SHA Pinning、混跑版本门控、本地磁盘漂移自动滚动重启以及永久日志留存。
 2. **智能调度防饥饿**：在统一 GRH 算力池中探索“快慢车道保留槽（防长尾重放饿死轻量小题）”与“单题并发上限”。
 3. **完整内存感知 AIMD**：在现有 OOM 乘性减（MD）基础上探索安全窗口内的加性增（AI），进一步缩短大型多文件证明的端到端墙钟时间。
 

@@ -1,6 +1,6 @@
 # Goldbach Elastic CI v4 (`4.2.8`) — Agent 与开发者交接指南 (`AGENTS.md`)
 
-本文件面向在 `Goldbach-Proofs/elastic-ci`（`main` 分支，CI v4）进行开发、运维、升级或跨仓联调的 AI Agent 与人类开发者。
+本文件面向在 `Goldbach-Proofs/goldbach-ci`（`main` 分支，CI v4）进行开发、运维、升级或跨仓联调的 AI Agent 与人类开发者。
 
 > 旧版 v3（Jenkins / Docker / SSH forced-command）已冻结归档至 **`frozen` 分支**与 Release **`3.0.0-frozen`**，切勿把旧版脚本混入 `main`。
 
@@ -27,7 +27,7 @@
 ## 2. 仓库目录与模块职责
 
 ```text
-elastic-ci/
+goldbach-ci/
 ├── pyproject.toml                  # Python 3.14+ 项目元数据（当前版本 4.2.8）
 ├── uv.lock                         # 锁定的可复现依赖树
 ├── src/goldbach_ci/
