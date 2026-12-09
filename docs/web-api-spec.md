@@ -126,7 +126,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 3. 路径与模块段名严格符合 `^[A-Z][A-Za-z0-9]*$`，UTF-8 编码且仅允许 LF 换行（禁止 CRLF）。
 4. 禁止禁用词（`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`implemented_by`、`extern`、`native_decide`、`set_option debug.`、`#eval`、`#print` 等）及以 `add_` 开头的非规范声明。
 5. 入口模块必须存在，提交内部 `import` 构成无环 DAG 且所有文件必须从入口可达（无孤岛文件）。
-6. 外部 `Conjectures.*` 依赖必须**全部已合入主干 `main` 分支**，且传递闭包大小 `<= 128`。
+6. 外部 `Conjectures.*` 依赖必须**全部已合入主干 `main` 分支**，且传递闭包大小 `<= 1024`。
 
 ---
 

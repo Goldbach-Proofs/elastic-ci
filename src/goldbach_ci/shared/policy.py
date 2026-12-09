@@ -16,7 +16,7 @@ MAX_BUNDLE_FILES = 128  # <= 128 .lean files per submission
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024  # 16 MiB total source
 MAX_BUNDLE_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed .tar.gz cap
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
-MAX_EXTERNAL_CLOSURE = 128  # <= 128 transitive external Conjectures.* modules
+MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 transitive external Conjectures.* modules
 
 SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
