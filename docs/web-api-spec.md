@@ -1,6 +1,6 @@
 # Goldbach CI v4 — 对外 API 与 Webhook 接口规范（Web 集成指南）
 
-> **适用版本**：`goldbach-ci >= 4.0.0-beta.1`（`main` 分支）  
+> **适用版本**：`goldbach-ci >= 4.2.8`（`main` 分支）  
 > **目标读者**：`goldbach-web` 后端 / 前端改造开发者、CLI / 第三方监控接入方  
 > **权威代码来源**：`src/goldbach_ci/shared/protocol.py`、`src/goldbach_ci/master/app.py`、`src/goldbach_ci/shared/policy.py`
 
@@ -68,13 +68,13 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ## 3. Web → Master 接口详述
 
-### 3.1 提交核验作业：`POST /ci/v2/jobs`
+### 3.1 提交核验作业：`POST /ci/v4/jobs`（兼容别名 `/ci/v2/jobs`）
 
 - **Content-Type**：`multipart/form-data`
-- **鉴权**：`Authorization: Bearer <CI_WEB_INGEST_TOKEN>`
+- **鉴权**：`Authorization: Bearer <CI_WEB_TOKEN>`
 - **表单字段**：
   - `meta`（必填，string）：JSON 字符串，结构见下方 `JobSubmitMeta`。
-  - `bundle`（`kind` 为 `verify_proof` 或 `refute` 时必填，file）：标准 `.tar.gz` 证明压缩包二进制流（最大 `8 MiB`）。`kind="check_statement"` 时可省略。
+  - `bundle`（`kind` 为 `verify_proof` 或 `refute` 时必填，file）：标准 `.tar.gz` 证明压缩包二进制流（最大 `20 MiB`，解包后源码总计 `<= 16 MiB`）。`kind="check_statement"` 时可省略。
 
 #### `meta` JSON 字段说明
 
@@ -83,7 +83,8 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 | `job_id` | string (4..128) | 是 | 全局唯一幂等键（如 `sub-20261207-a1b2c3`）。相同 `job_id` 重复提交直接返回 `200 OK` 与已有作业信息 |
 | `task_id` | string | 是 | 平台题目/Gap ID（如 `L-goldbach-cut-001`） |
 | `kind` | enum | 是 | `"verify_proof"` \| `"check_statement"` \| `"refute"` |
-| `tier` | string | 否 | 目标资源档位，默认 `"standard"`，可选 `"grh"`（必须存在于 Master `[tiers.*]`） |
+| `tier` | string | 否 | 目标资源档位，默认 `"standard"`，可选 `"grh"` / `"statement"`（必须存在于 Master `[tiers.*]`） |
+| `compile_profile` | string \| null | 否 | 可选并发档位上限：`auto` / `8j2t` / `8j1t` / `4j2t` / `4j1t` / `2j2t` / `2j1t` / `1j1t` |
 | `module` | string | 是 | 入口 Lean 模块名（如 `Conjectures.Cuts.TaskDemo`） |
 | `entry_file` | string \| null | 否 | 入口文件相对路径（如 `lean/Conjectures/Cuts/TaskDemo.lean`），缺省按 `module` 推导 |
 | `frozen_statement` | string | 是 | 平台冻结的目标命题文本（`refute` 类型仍传原命题，Worker 自动包装 `¬ (...)`） |
@@ -102,7 +103,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 - **`202 Accepted`**：新建入队成功。
 - **`200 OK`**：幂等重入（相同 `job_id` 已存在）。
-- **`413 Payload Too Large`**：`bundle` 超过 8 MiB。
+- **`413 Payload Too Large`**：`bundle` 超过 20 MiB。
 - **`422 Unprocessable Entity`**：`meta` 格式错误、`tier` 不存在、SHA-256 不匹配或未通过 Policy v4 静态预检。
 
 ```json
@@ -388,7 +389,8 @@ def verify_ci_v2_webhook(
 | `bundle_unpack_error` | `rejected` | 解包压缩包 | 压缩包结构异常 |
 | `dep_compile_timeout` | `error` | 冷补编官方外部依赖 | 超过 `dep_compile_timeout_s`，**不归责用户**，可重试或改派 `grh` |
 | `dep_compile_oom` | `error` | 冷补编官方外部依赖 | 官方依赖在该档位 OOM，**不归责用户** |
-| `dep_compile_failed` | `error` | 冷补编官方外部依赖 | 主干依赖编译异常，需通知平台运维 |
+| `dep_compile_error` / `dep_compile_failed` | `error` | 冷补编官方外部依赖 | 主干依赖编译异常，**不归责用户**，需通知平台运维 |
+| `source_revision_unavailable` | `error` | 下载锁定提交冷源码 | 锁定提交 SHA 对应的主干源码不可用或校验不匹配，可重试 |
 | `compile_error` | `rejected` | 用户提交 Lean 编译 | Lean 语法/类型/证明错误，展示 `diagnostic` 与日志 |
 | `compile_timeout` | `rejected` | 用户提交 Lean 编译 | 超出该档位 `compile_timeout_s` |
 | `oom_killed` | `rejected` | 提交编译或 Leck 重放 | 超出该档位 `memory_mb` cgroup 硬墙（引导用户优化或选 `grh`） |
@@ -396,7 +398,9 @@ def verify_ci_v2_webhook(
 | `goal_mismatch` | `rejected` | Leck 独立内核重放 | 最终定理类型与 `frozen_statement` 不一致 |
 | `axiom_forbidden` | `rejected` | Leck 独立内核重放 | 使用了除 `propext` / `Classical.choice` / `Quot.sound` 外的公理 |
 | `leck_failed` | `rejected` / `error` | Leck 独立内核重放 | `leck` 返回非 0 退出码 |
-| `statement_type_error` | `rejected` | `check_statement` | 命题语法或类型检查未通过 |
+| `statement_type_error` | `rejected` | `check_statement` | `leck goal` 题面语法或类型检查未通过 |
+| `statement_timeout` / `statement_oom` | `error` | `check_statement` | 题面核验超出 `statement_timeout_s` 或内存上限 |
+| `statement_resource_exhausted` / `statement_import_error` | `error` | `check_statement` | `leck goal` 展开资源耗尽或导入解析异常 |
 | `job_timeout` | `error` | 整单总墙钟超限 | 触发 `job_timeout_s` 总兜底上限 |
 | `worker_lease_expired` | `error` | 租约回收 | Worker 多次失联超过 `max_attempts`，可重新提交 |
 | `cancelled` | `error` / `cancelled` | 任意阶段 | 被 Web 或管理员取消 |
