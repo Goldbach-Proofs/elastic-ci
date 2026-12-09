@@ -10,17 +10,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..shared.policy import relpath_from_module
-from ..shared.protocol import ResourceLimits
+from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compile_profile
 from .sandbox import SandboxRunner, format_mem_peak
 
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
-# On OOM, already-compiled .oleans are preserved and remaining modules resume at the next rung.
+# Defaults to 2t (matching Lean 4.36.0's practical per-file thread scaling without 4t transient heap bloat),
+# drops J first at high J (8j2t -> 4j2t -> 2j2t), then drops T (2j1t), and finishes at 1j1t.
 DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
-    (8, 4),
-    (4, 4),
-    (2, 4),
+    (8, 2),
+    (4, 2),
     (2, 2),
-    (1, 2),
+    (2, 1),
     (1, 1),
 )
 
@@ -30,15 +30,43 @@ def build_effective_ladder(
     max_parallel: int,
     max_cpus: float,
     raw_ladder: Sequence[tuple[int, int]] | None = None,
+    compile_profile: str | None = None,
 ) -> list[tuple[int, int]]:
-    """Clamp & deduplicate the OOM backoff ladder for the active tier/host, always ending with (1, 1)."""
+    """Clamp & deduplicate the OOM backoff ladder for the active tier/host, always ending with (1, 1).
+
+    When `compile_profile` is set (e.g. '4j2t', '2j1t', '8j4t'), it defines the starting ceiling:
+    AIMD never steps up above the requested (j, t), and OOM still backs off monotonically down to (1, 1).
+    """
     cpu_cap = max(1, int(max_cpus) or 1)
     job_cap = max(1, min(max_parallel, cpu_cap))
-    source = list(raw_ladder) if raw_ladder else list(DEFAULT_OOM_LADDER)
+    norm_profile = normalize_compile_profile(compile_profile)
+    if norm_profile is not None:
+        req_j, req_t = COMPILE_PROFILES[norm_profile]
+        job_cap = max(1, min(job_cap, req_j))
+        thread_cap = max(1, min(cpu_cap, req_t))
+        if req_t == 4:
+            source = [
+                (req_j, 4),
+                *([(4, 4)] if req_j > 4 else []),
+                *([(j, 2) for j in (4, 2) if j <= req_j]),
+                (2, 1),
+                (1, 1),
+            ]
+        elif req_t == 2:
+            source = [
+                *([(j, 2) for j in (8, 4, 2) if j <= req_j]),
+                (2, 1),
+                (1, 1),
+            ]
+        else:
+            source = [(j, 1) for j in (8, 4, 2, 1) if j <= req_j]
+    else:
+        thread_cap = cpu_cap
+        source = list(raw_ladder) if raw_ladder else list(DEFAULT_OOM_LADDER)
     out: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for j, t in source:
-        rung = (max(1, min(int(j), job_cap)), max(1, min(int(t), cpu_cap)))
+        rung = (max(1, min(int(j), job_cap)), max(1, min(int(t), thread_cap)))
         if rung not in seen:
             seen.add(rung)
             out.append(rung)
@@ -110,6 +138,7 @@ class DagCompiler:
         skip_modules: set[str] | None = None,
         is_dependency_phase: bool = False,
         timeout_s: float | None = None,
+        compile_profile: str | None = None,
     ) -> DagCompileResult:
         t_start = time.monotonic()
         default_budget = limits.dep_compile_timeout_s if is_dependency_phase else limits.compile_timeout_s
@@ -143,7 +172,12 @@ class DagCompiler:
             max_parallel=self.max_parallel,
             max_cpus=limits.cpus,
             raw_ladder=self.oom_ladder,
+            compile_profile=compile_profile,
         )
+        norm_profile = normalize_compile_profile(compile_profile)
+        if norm_profile is not None:
+            ladder_str = " -> ".join(f"{j}j/{t}t" for j, t in ladder)
+            log_fn(f"[PROFILE] user compile_profile={norm_profile}; effective ladder: {ladder_str}")
         rung_idx = 0
         backoff_steps = 0
         stepup_steps = 0

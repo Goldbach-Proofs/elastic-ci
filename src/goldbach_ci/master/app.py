@@ -59,6 +59,7 @@ from ..shared.protocol import (
     WorkerLeaseRequest,
     WorkerLeaseResponse,
     WorkerView,
+    normalize_compile_profile,
 )
 from .db import MasterStore, parse_dt, utc_now
 from .git_repo import ProofRepoManager
@@ -342,6 +343,10 @@ def create_app(
 
         if parsed.tier not in cfg.tiers:
             return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
+        try:
+            norm_compile_profile = normalize_compile_profile(parsed.compile_profile)
+        except ValueError as exc:
+            return _err(422, "invalid_compile_profile", str(exc))
 
         # Idempotent check before unpacking
         existing = master_store.get_job_row(parsed.job_id)
@@ -444,6 +449,7 @@ def create_app(
             bundle_sha256=bundle_sha,
             file_count=file_count,
             max_attempts=cfg.max_attempts,
+            compile_profile=norm_compile_profile,
         )
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
@@ -575,6 +581,7 @@ def create_app(
             kind=JobKind(row["kind"]),
             task_id=row["task_id"],
             tier=row["tier"],
+            compile_profile=row.get("compile_profile"),
             lease_token=row["lease_token"],
             lease_expires_at=lease_exp,
             module=row["module"],

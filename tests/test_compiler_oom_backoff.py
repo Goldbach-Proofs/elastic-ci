@@ -69,33 +69,57 @@ def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
 
 def test_build_effective_ladder_clamps_and_deduplicates() -> None:
     assert build_effective_ladder(max_parallel=8, max_cpus=16.0) == [
-        (8, 4),
-        (4, 4),
-        (2, 4),
+        (8, 2),
+        (4, 2),
         (2, 2),
-        (1, 2),
+        (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
-        (4, 4),
-        (2, 4),
+        (4, 2),
         (2, 2),
-        (1, 2),
+        (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=12.0) == [
-        (4, 4),
-        (2, 4),
+        (4, 2),
         (2, 2),
-        (1, 2),
+        (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=2.0) == [
         (2, 2),
-        (1, 2),
+        (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=1, max_cpus=1.0) == [(1, 1)]
+
+    # Explicit user compile_profile tiers cap both starting rung and AIMD step-up ceiling
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j4t") == [
+        (8, 4), (4, 4), (4, 2), (2, 2), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j4t") == [
+        (4, 4), (4, 2), (2, 2), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j2t") == [
+        (4, 2), (2, 2), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j1t") == [
+        (8, 1), (4, 1), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j1t") == [
+        (4, 1), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="2j2t") == [
+        (2, 2), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="2j1t") == [
+        (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="1j1t") == [(1, 1)]
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="auto") == [
+        (8, 2), (4, 2), (2, 2), (2, 1), (1, 1),
+    ]
 
 
 @pytest.mark.asyncio
@@ -156,15 +180,15 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
                 peak_swap_mb=2048.0,
             )
 
-        # M3 OOMs at threads=4 on 2j 4t, succeeds on 2j 2t (threads=2)
+        # M3 OOMs at threads=2 on 2j 2t, succeeds on 2j 1t (threads=1)
         if name == "M3":
-            if threads >= 4:
+            if threads >= 2:
                 await asyncio.sleep(0.02)
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M3")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
 
-        # M4 + sibling blow shared pool at 2j 2t (active >= 2), succeeds alone on 1j 2t
+        # M4 + sibling blow shared pool at 2j 1t (active >= 2), succeeds alone on 1j 1t
         if name == "M4":
             await asyncio.sleep(0.02)
             if rec["active_concurrency"] > 1:
@@ -172,7 +196,7 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
             rec["olean"].write_bytes(b"olean-M4")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=10000.0)
 
-        # Root needs 1j 1t -> OOMs on 1j 2t (threads=2), succeeds on 1j 1t (threads=1)
+        # Root needs 1j 1t
         if name == "Root":
             if threads > 1:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
@@ -194,9 +218,9 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
 
     assert res.ok is True
     assert set(res.compiled.keys()) == set(dag.keys())
-    # M1 compiled once on 4j 4t and NEVER recompiled across 4 backoff steps!
+    # M1 compiled once on 4j 2t and NEVER recompiled across 3 backoff steps!
     assert compile_counts["M1"] == 1
-    assert res.backoff_steps == 4
+    assert res.backoff_steps == 3
     assert res.final_profile == (1, 1)
     assert any("[OOM-BACKOFF]" in line for line in logs)
     assert any("ram=8.00+zram=2.00" in line for line in logs)
@@ -237,9 +261,9 @@ async def test_oom_at_final_1j1t_rejects_with_oom_killed(tmp_path: Path) -> None
     # Already-compiled Ok module is preserved in result!
     assert "Conjectures.Test.Ok" in res.compiled
     assert "Conjectures.Test.Huge" not in res.compiled
-    # Huge is single remaining module => shouldn't waste retries on duplicate (1, 2) rungs!
+    # Huge is single remaining module => tries 2t then 1t without wasting duplicate rungs!
     huge_calls = [(c["threads"], c["memory_mb_override"]) for c in sandbox.calls if c["src"] == "Huge"]
-    assert huge_calls == [(4, 16384), (2, 16384), (1, 16384)]
+    assert huge_calls == [(2, 16384), (1, 16384)]
 
 
 @pytest.mark.asyncio
@@ -292,8 +316,8 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
         name = rec["src"]
         threads = rec["threads"]
         if name == "Heavy":
-            # Heavy needs threads <= 2 (OOMs at 4j/4t and 2j/4t, succeeds at 2j/2t)
-            if threads > 2:
+            # Heavy needs threads <= 1 (OOMs at 4j/2t, succeeds at 2j/1t -> 1j/1t)
+            if threads > 1:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=49152.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-heavy")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=26000.0)
@@ -316,12 +340,50 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
     assert set(res.compiled.keys()) == set(dag.keys())
     assert res.backoff_steps >= 1
     assert res.stepup_steps >= 2
-    assert res.final_profile == (4, 4)
+    assert res.final_profile == (4, 2)
     assert any("[OOM-STEPUP]" in line for line in logs)
-    # Final 4-module wave T1..T4 must all compile at full 4j/4t with shared pool memory limit (49152)
+    # Final 4-module wave T1..T4 must all compile at full 4j/2t with shared pool memory limit (49152)
     tail_calls = [c for c in sandbox.calls if c["src"] in ("T1", "T2", "T3", "T4")]
     assert len(tail_calls) == 4
-    assert all(c["threads"] == 4 and c["memory_mb_override"] == 49152 for c in tail_calls)
+    assert all(c["threads"] == 2 and c["memory_mb_override"] == 49152 for c in tail_calls)
+
+
+@pytest.mark.asyncio
+async def test_user_compile_profile_enforces_ceiling_without_stepup_overshoot(tmp_path: Path) -> None:
+    """User-declared compile_profile='2j1t' starts at 2j/1t, backs off to 1j/1t on OOM, and never exceeds 2j/1t."""
+    dag = {
+        "Conjectures.Test.H": [],
+        "Conjectures.Test.A": ["Conjectures.Test.H"],
+        "Conjectures.Test.B": ["Conjectures.Test.H"],
+        "Conjectures.Test.C": ["Conjectures.Test.A", "Conjectures.Test.B"],
+        "Conjectures.Test.D": ["Conjectures.Test.A", "Conjectures.Test.B"],
+        "Conjectures.Test.E": ["Conjectures.Test.A", "Conjectures.Test.B"],
+        "Conjectures.Test.F": ["Conjectures.Test.A", "Conjectures.Test.B"],
+    }
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=16.0, memory_mb=65536, compile_timeout_s=300, replay_timeout_s=300)
+    logs: list[str] = []
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        assert rec["threads"] == 1
+        assert rec["active_concurrency"] <= 2
+        rec["olean"].write_bytes(b"ok")
+        return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1000.0)
+
+    sandbox = FakeSandbox(handler)
+    compiler = DagCompiler(sandbox=sandbox, lean_bin="lean", max_parallel=8)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=logs.append,
+        compile_profile="2j1t",
+    )
+    assert res.ok is True
+    assert res.final_profile == (2, 1)
+    assert any("[PROFILE] user compile_profile=2j1t" in l for l in logs)
 
 
 def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:

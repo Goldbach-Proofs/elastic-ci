@@ -190,11 +190,38 @@ class BaseSnapshotRef(BaseModel):
 # ── Web <-> Master contracts ──────────────────────────────────────────
 
 
+COMPILE_PROFILES: dict[str, tuple[int, int]] = {
+    "8j4t": (8, 4),
+    "8j2t": (8, 2),
+    "8j1t": (8, 1),
+    "4j4t": (4, 4),
+    "4j2t": (4, 2),
+    "4j1t": (4, 1),
+    "2j2t": (2, 2),
+    "2j1t": (2, 1),
+    "1j1t": (1, 1),
+}
+
+
+def normalize_compile_profile(raw: str | None) -> str | None:
+    """Normalize optional user-declared compile concurrency ceiling; None/'auto' means adaptive default."""
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val or val == "auto":
+        return None
+    if val not in COMPILE_PROFILES:
+        allowed = ", ".join(["auto", *COMPILE_PROFILES.keys()])
+        raise ValueError(f"invalid compile_profile {raw!r}; allowed: {allowed}")
+    return val
+
+
 class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
     kind: Literal["verify_proof", "check_statement", "refute"]
     tier: str = "standard"
+    compile_profile: str | None = None
     module: str
     entry_file: str | None = None
     frozen_statement: str
@@ -327,6 +354,7 @@ class WorkerLeaseResponse(BaseModel):
     kind: JobKind
     task_id: str
     tier: str
+    compile_profile: str | None = None
     lease_token: str
     lease_expires_at: datetime
     module: str
@@ -582,6 +610,7 @@ class JobSummaryView(BaseModel):
     task_points: int | None = None
     kind: JobKind
     tier: str
+    compile_profile: str | None = None
     module: str
     submitter: str
     status: JobStatus
