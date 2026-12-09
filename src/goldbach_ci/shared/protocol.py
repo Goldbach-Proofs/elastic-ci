@@ -102,6 +102,7 @@ class ResourceLimits(BaseModel):
     dep_compile_timeout_s: int = Field(default=900, ge=10)
     compile_timeout_s: int = Field(ge=10)
     replay_timeout_s: int = Field(ge=10)
+    statement_timeout_s: int = Field(default=120, ge=10)
     job_timeout_s: int = Field(default=0, ge=0)
     fsize_mb: int = Field(default=1024, ge=16)
 

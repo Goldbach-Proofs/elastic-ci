@@ -19,7 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__
 from ..shared.config import MasterConfig
 from ..shared.hashing import sha256_bytes, sha256_text, sign_local_storage_url, verify_local_storage_sig
-from ..shared.policy import MAX_BUNDLE_ARCHIVE_BYTES, is_grh_import, validate_bundle, validate_statement_text
+from ..shared.policy import (
+    MAX_BUNDLE_ARCHIVE_BYTES,
+    is_grh_import,
+    resolve_statement_imports,
+    validate_bundle,
+    validate_statement_text,
+)
 from ..shared.protocol import (
     AdminOverviewResponse,
     ArtifactKind,
@@ -379,8 +385,31 @@ def create_app(
         external_dag: dict[str, list[str]] = {}
         ext_hashes: dict[str, str] = {}
         uses_grh = any(is_grh_import(imp) for imp in parsed.statement_imports)
+        has_community_deps = False
+        snap = master_repo.snapshot
+        target_main_sha = snap.main_sha
 
-        if parsed.kind in ("verify_proof", "refute"):
+        if parsed.kind == "check_statement":
+            stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+            if not stmt_res.ok:
+                if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
+                    return _err(
+                        503,
+                        "repo_unavailable",
+                        "proof repository snapshot is not yet ready; retry shortly",
+                        [v.to_dict() for v in stmt_res.violations],
+                    )
+                return _err(
+                    422,
+                    "static_guard_failed",
+                    f"statement_imports failed static guard ({len(stmt_res.violations)} violation(s))",
+                    [v.to_dict() for v in stmt_res.violations],
+                )
+            external_dag = stmt_res.external_dag
+            ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
+            uses_grh = stmt_res.uses_grh
+            has_community_deps = stmt_res.has_community_deps
+        elif parsed.kind in ("verify_proof", "refute"):
             if bundle is None:
                 return _err(422, "missing_bundle", f"kind={parsed.kind} requires a .tar.gz bundle file")
             raw_archive = await bundle.read(MAX_BUNDLE_ARCHIVE_BYTES + 1)
@@ -390,7 +419,6 @@ def create_app(
             if parsed.bundle_sha256 and actual_sha != parsed.bundle_sha256.lower():
                 return _err(422, "bundle_sha256_mismatch", f"expected {parsed.bundle_sha256}, got {actual_sha}")
 
-            snap = master_repo.snapshot
             guard = validate_bundle(
                 raw_archive,
                 expected_module=parsed.module,
@@ -398,6 +426,13 @@ def create_app(
                 main_community_graph=snap.community_graph,
             )
             if not guard.ok:
+                if snap.main_sha is None and all(v.code == "unknown_external_import" for v in guard.violations):
+                    return _err(
+                        503,
+                        "repo_unavailable",
+                        "proof repository snapshot is not yet ready; retry shortly",
+                        [v.to_dict() for v in guard.violations],
+                    )
                 return _err(
                     422,
                     "static_guard_failed",
@@ -412,20 +447,41 @@ def create_app(
             external_dag = guard.external_dag or {}
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             uses_grh = uses_grh or guard.uses_grh
+            has_community_deps = bool(external_dag)
 
-        # Auto-route check_statement to dedicated `statement` tier when configured & online,
-        # falling back safely to grh/standard if no statement worker is available.
-        # When `route_all_to_grh` is enabled (or `uses_grh` is True), route all proof/refute
-        # jobs (and check_statement fallback) directly to `grh_tier`.
+        # Tier routing for check_statement (by actual transitive dependencies):
+        # - Direct or transitive GRH imports (Main/Statements/Lib.*/New.*) -> grh
+        # - Non-GRH community Conjectures.* imports -> grh when route_all_to_grh=True (avoid stranding
+        #   in an unmanned/removed standard queue), otherwise standard (needs full dep compile budget)
+        # - Pure base imports -> dedicated `statement` tier if configured & online; otherwise fall back
+        #   to grh (when route_all_to_grh=True) or standard
+        # For verify_proof/refute: when route_all_to_grh or uses_grh is True, route directly to grh_tier.
         effective_tier = parsed.tier
-        if (
-            parsed.kind == "check_statement"
-            and cfg.statement_tier in cfg.tiers
-            and master_store.has_online_worker(cfg.statement_tier)
-        ):
-            effective_tier = cfg.statement_tier
+        if parsed.kind == "check_statement":
+            if uses_grh and cfg.grh_tier in cfg.tiers:
+                effective_tier = cfg.grh_tier
+            elif has_community_deps:
+                if cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
+                    effective_tier = cfg.grh_tier
+                elif "standard" in cfg.tiers:
+                    effective_tier = "standard"
+                elif cfg.grh_tier in cfg.tiers:
+                    effective_tier = cfg.grh_tier
+                else:
+                    effective_tier = parsed.tier
+            elif cfg.statement_tier in cfg.tiers and master_store.has_online_worker(cfg.statement_tier):
+                effective_tier = cfg.statement_tier
+            elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
+                effective_tier = cfg.grh_tier
+            elif parsed.tier == cfg.statement_tier and "standard" in cfg.tiers:
+                effective_tier = "standard"
+            else:
+                effective_tier = parsed.tier
         elif (cfg.route_all_to_grh or uses_grh) and cfg.grh_tier in cfg.tiers:
             effective_tier = cfg.grh_tier
+
+        if target_main_sha:
+            master_repo.pin_commit(target_main_sha)
 
         guard_ms = int((time.monotonic() - t0) * 1000)
         row, created = master_store.create_job(
@@ -453,6 +509,7 @@ def create_app(
             file_count=file_count,
             max_attempts=cfg.max_attempts,
             compile_profile=norm_compile_profile,
+            target_main_sha=target_main_sha,
         )
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
@@ -658,15 +715,29 @@ def create_app(
                 seen_missing.add(item.module)
                 missing_modules.append(item.module)
 
+        job_sha = (row.get("target_main_sha") or "").strip() or None
+        expected_hashes: dict[str, str] = json.loads(row.get("external_sources_sha256_json") or "{}")
         missing_sources: list[SourceGrant] = []
         exp = int(time.time()) + cfg.storage.presign_ttl_seconds
         for mod in missing_modules:
-            src = master_repo.read_module_source(mod)
+            src = master_repo.read_module_source(mod, commit_sha=job_sha)
             if src is None:
+                LOG.warning("Pinned source unavailable for job %s module %s at commit %s", job_id, mod, job_sha)
                 continue
             rel, raw, digest = src
-            # Sign an on-demand read URL directly served by Master from proof-repo.git
-            src_key = f"__repo_source__/{mod}"
+            expected_sha = expected_hashes.get(mod)
+            if expected_sha and digest != expected_sha:
+                LOG.warning(
+                    "Pinned source digest mismatch for job %s module %s at commit %s: expected=%s actual=%s",
+                    job_id,
+                    mod,
+                    job_sha,
+                    expected_sha,
+                    digest,
+                )
+                continue
+            # Sign an on-demand read URL directly served by Master from proof-repo.git at exact pinned commit
+            src_key = f"__repo_source__/{job_sha}/{mod}" if job_sha else f"__repo_source__/{mod}"
             url = sign_local_storage_url(
                 cfg.public_url,
                 cfg.jwt_secret or "dev-local-storage-secret",
@@ -832,10 +903,15 @@ def create_app(
                 status_code=403, detail={"code": "invalid_signature", "message": "Invalid or expired URL"}
             )
         if key.startswith("__repo_source__/"):
-            mod = key.removeprefix("__repo_source__/")
-            src = master_repo.read_module_source(mod)
+            rest = key.removeprefix("__repo_source__/")
+            if "/" in rest:
+                commit_sha, mod = rest.split("/", 1)
+                src = master_repo.read_module_source(mod, commit_sha=commit_sha)
+            else:
+                mod = rest
+                src = master_repo.read_module_source(mod)
             if src is None:
-                raise HTTPException(status_code=404, detail={"code": "source_not_found", "message": f"missing {mod}"})
+                raise HTTPException(status_code=404, detail={"code": "source_not_found", "message": f"missing {rest}"})
             return Response(content=src[1], media_type="text/plain; charset=utf-8")
         if not isinstance(master_storage, LocalStorage):
             raise HTTPException(

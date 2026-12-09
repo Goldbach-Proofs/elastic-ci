@@ -25,6 +25,8 @@ from ..shared.policy import extract_and_validate_tar_gz, module_from_relpath, pa
 
 LOG = logging.getLogger("goldbach_ci.git_repo")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+PIN_REF_PREFIX = "refs/goldbach-ci/pins/"
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
 def _b64url(raw: bytes) -> bytes:
@@ -137,6 +139,8 @@ class ProofRepoManager:
         self._lock = threading.RLock()
         self._git_lock = threading.RLock()
         self._snapshot = MainGraphSnapshot(main_sha=None, community_graph={}, module_sha256={})
+        self._static_blobs: dict[str, bytes] | None = None
+        self._static_history: dict[str, dict[str, bytes]] = {}
         self._uid_cache: dict[str, int] = {}
         self._app_auth: GitHubAppAuth | None = (
             GitHubAppAuth(
@@ -169,6 +173,60 @@ class ProofRepoManager:
         with self._lock:
             self._snapshot = MainGraphSnapshot(main_sha=main_sha, community_graph=graph, module_sha256=hashes)
             self._static_blobs = dict(sources)
+            self._static_history[main_sha] = dict(sources)
+
+    def drop_static_revision(self, main_sha: str) -> None:
+        """Remove a previously seeded in-memory revision (used in tests for missing pinned commits)."""
+        with self._lock:
+            self._static_history.pop(main_sha, None)
+
+    def pin_commit(self, sha: str | None) -> bool:
+        """Retain a local bare-git ref for `sha` so subsequent shallow fetches never GC/lose it."""
+        if not sha or not _HEX_SHA_RE.fullmatch(sha):
+            return False
+        with self._lock:
+            if self._static_blobs is not None:
+                return sha in self._static_history
+        if not self.cfg.enabled or not (self.git_dir / "HEAD").is_file():
+            return False
+        with self._git_lock:
+            try:
+                self._run_git(["update-ref", f"{PIN_REF_PREFIX}{sha}", sha], timeout=30)
+                return True
+            except RuntimeError as exc:
+                LOG.warning("Failed to pin commit %s in %s: %s", sha[:12], self.git_dir, exc)
+                return False
+
+    def prune_pins(self, active_shas: set[str]) -> int:
+        """Delete local commit pin refs that are no longer referenced by any queued/running job."""
+        with self._lock:
+            if self._static_blobs is not None:
+                return 0
+        if not self.cfg.enabled or not (self.git_dir / "HEAD").is_file():
+            return 0
+        pruned = 0
+        with self._git_lock:
+            try:
+                raw = self._run_git(
+                    ["for-each-ref", "--format=%(refname)", PIN_REF_PREFIX],
+                    timeout=30,
+                )
+            except RuntimeError as exc:
+                LOG.warning("Failed to list commit pins in %s: %s", self.git_dir, exc)
+                return 0
+            for line in raw.decode("utf-8", errors="replace").splitlines():
+                ref = line.strip()
+                if not ref.startswith(PIN_REF_PREFIX):
+                    continue
+                sha = ref[len(PIN_REF_PREFIX) :]
+                if sha in active_shas:
+                    continue
+                try:
+                    self._run_git(["update-ref", "-d", ref], timeout=30)
+                    pruned += 1
+                except RuntimeError as exc:
+                    LOG.warning("Failed to prune commit pin %s: %s", ref, exc)
+        return pruned
 
     def _auth_remote_url(self) -> str:
         return self.cfg.remote_url
@@ -361,22 +419,43 @@ class ProofRepoManager:
             proc.wait(timeout=15)
         return sources
 
-    def read_module_source(self, module: str) -> tuple[str, bytes, str] | None:
-        """Read authoritative .lean bytes from static blobs or bare git. Returns (relpath, bytes, sha256)."""
+    def read_module_source(self, module: str, *, commit_sha: str | None = None) -> tuple[str, bytes, str] | None:
+        """Read authoritative .lean bytes from static blobs or bare git. Returns (relpath, bytes, sha256).
+
+        When `commit_sha` is specified, reads strictly from that revision and NEVER falls back to a
+        newer `main` snapshot if the pinned commit or file is missing.
+        """
         rel = relpath_from_module(module)
-        with self._lock:
-            static_blobs = getattr(self, "_static_blobs", None)
-            if static_blobs and module in static_blobs:
-                raw = static_blobs[module]
-                return rel, raw, sha256_bytes(raw)
-            sha = self._snapshot.main_sha
-            if not sha or not (self.git_dir / "HEAD").is_file():
+        if commit_sha is not None:
+            if not _HEX_SHA_RE.fullmatch(commit_sha):
+                return None
+            with self._lock:
+                if commit_sha in self._static_history:
+                    raw = self._static_history[commit_sha].get(module)
+                    if raw is None:
+                        return None
+                    return rel, raw, sha256_bytes(raw)
+                has_static = self._static_blobs is not None
+            if has_static or not (self.git_dir / "HEAD").is_file():
                 return None
             try:
-                raw = self._run_git(["cat-file", "blob", f"{sha}:{rel}"])
+                raw = self._run_git(["cat-file", "blob", f"{commit_sha}:{rel}"])
             except RuntimeError:
                 return None
             return rel, raw, sha256_bytes(raw)
+
+        with self._lock:
+            if self._static_blobs is not None and module in self._static_blobs:
+                raw = self._static_blobs[module]
+                return rel, raw, sha256_bytes(raw)
+            sha = self._snapshot.main_sha
+        if not sha or not (self.git_dir / "HEAD").is_file():
+            return None
+        try:
+            raw = self._run_git(["cat-file", "blob", f"{sha}:{rel}"])
+        except RuntimeError:
+            return None
+        return rel, raw, sha256_bytes(raw)
 
     async def resolve_github_uid(self, username: str) -> int | None:
         clean = username.strip()

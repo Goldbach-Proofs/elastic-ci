@@ -15,8 +15,9 @@ echo "[bootstrap] Syncing Python dependencies via uv..."
 uv sync --frozen
 
 echo "[bootstrap] Preparing runtime directories..."
-sudo mkdir -p /etc/goldbach-ci-v4/workers /var/lib/goldbach-ci-v4/{logs,storage,work,cache,base}
+sudo mkdir -p /etc/goldbach-ci-v4/workers /var/lib/goldbach-ci-v4/{logs,storage,work,cache,base,goal-env}
 sudo chmod 0750 /etc/goldbach-ci-v4 /etc/goldbach-ci-v4/workers
+sudo chmod 0755 /var/lib/goldbach-ci-v4/goal-env
 
 if [[ "$ROLE" == "worker" || "$ROLE" == "all" ]]; then
   if ! id -u goldbach-sandbox >/dev/null 2>&1; then

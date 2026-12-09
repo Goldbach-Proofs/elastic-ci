@@ -237,6 +237,8 @@ class WorkerConfig(BaseModel):
     work_dir: str = "/var/lib/goldbach-ci-v4/work"
     cache_dir: str = "/var/lib/goldbach-ci-v4/cache"
     base_dir: str = "/var/lib/goldbach-ci-v4/base"
+    goal_env_dir: str = "/var/lib/goldbach-ci-v4/goal-env"
+    auto_warm_goal_env: bool = True
     max_cache_gb: float = 500.0
     min_free_disk_gb: float = 5.0
 
@@ -292,6 +294,15 @@ class WorkerConfig(BaseModel):
             cfg.cache_dir = os.environ["CI_WORKER_CACHE_DIR"].strip()
         if os.environ.get("CI_WORKER_BASE_DIR"):
             cfg.base_dir = os.environ["CI_WORKER_BASE_DIR"].strip()
+        if os.environ.get("CI_WORKER_GOAL_ENV_DIR"):
+            cfg.goal_env_dir = os.environ["CI_WORKER_GOAL_ENV_DIR"].strip()
+        if os.environ.get("CI_WORKER_AUTO_WARM_GOAL_ENV"):
+            cfg.auto_warm_goal_env = os.environ["CI_WORKER_AUTO_WARM_GOAL_ENV"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
         if os.environ.get("CI_WORKER_MAX_CPUS"):
             cfg.max_cpus = float(os.environ["CI_WORKER_MAX_CPUS"])
         if os.environ.get("CI_WORKER_MAX_MEMORY_MB"):

@@ -5,6 +5,9 @@ work_dir = "/var/lib/goldbach-ci-v4/work"
 # 同机多个 Worker 指向同一个共享缓存目录，编译好的 .olean/.leck.tar.gz 0ms 互相复用
 cache_dir = "/var/lib/goldbach-ci-v4/cache"
 base_dir = "/var/lib/goldbach-ci-v4/base"
+# 同机共享只读题面环境快照目录（宿主机启动时自动 `leck goal warm` 预热一次，题面沙箱严格只读挂载）
+goal_env_dir = "/var/lib/goldbach-ci-v4/goal-env"
+auto_warm_goal_env = true
 # 预留 >= 250 GiB 容纳硬链接复用的老缓存与增量产物（避免首次 LRU 淘汰预热缓存）
 max_cache_gb = 500.0
 min_free_disk_gb = 10.0
@@ -17,10 +20,10 @@ sandbox_user = "goldbach-sandbox"
 # 默认 standard 32G+32G；GRH Worker 可在各自 .env 中通过 CI_WORKER_SANDBOX_SWAP_MB=65536 设为 64G+64G
 sandbox_slice = "goldbach-ci-workers.slice"
 sandbox_swap_mb = 32768
-# 若复用主 CI 现成工具链，可填绝对路径，例如：
+# 若复用主 CI 现成工具链，可填按版本隔离的绝对路径（需 leck >= 0.4.0），例如：
 # lean_bin = "/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean"
-# leck_bin = "/opt/goldbach-ci/checker-releases/leck-036-bc079c289-pr8178/bundle/leck"
-# leck_worker_bin = "/opt/goldbach-ci/checker-releases/leck-036-bc079c289-pr8178/bundle/leck-worker"
+# leck_bin = "/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/leck"
+# leck_worker_bin = "/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/leck-worker"
 lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"

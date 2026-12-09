@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.5 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.6 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.5"
-        assert __version__ == "4.2.5"
+        assert body["service_version"] == "4.2.6"
+        assert __version__ == "4.2.6"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -227,8 +227,8 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
                 "worker_peak_mem_mb": 48.0,
                 "active_sandboxes": 0,
                 "lean_version": "4.36.0",
-                "leck_version": "0.3.6",
-                "worker_version": "4.1.0",
+                "leck_version": "0.4.0",
+                "worker_version": "4.2.6",
                 "zram_used_mb": 1024.0,
                 "zram_total_mb": 131072.0,
                 "zram_phys_mb": 412.5,
@@ -350,7 +350,8 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
         assert r_fb_grh.status_code == 202
         assert (await client.get("/ci/v4/jobs/st-fb-2", headers=web_hdr)).json()["tier"] == "grh"
 
-        # 2. Bring stmt-1 online -> both standard & GRH check_statement auto-route to statement tier!
+        # 2. Bring stmt-1 online -> pure base check_statement routes to statement tier,
+        # while direct GRH check_statement still routes to grh tier!
         stmt_tok = issue_worker_jwt(
             secret=cfg.jwt_secret,
             worker_id="stmt-1",
@@ -368,11 +369,19 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
 
         r_ok = await client.post(
             "/ci/v4/jobs",
-            data={"meta": json.dumps(_meta("st-fast-1", imports=["Mathlib", "Statements"]))},
+            data={"meta": json.dumps(_meta("st-fast-1", imports=["Mathlib"]))},
             headers=web_hdr,
         )
         assert r_ok.status_code == 202
         assert (await client.get("/ci/v4/jobs/st-fast-1", headers=web_hdr)).json()["tier"] == "statement"
+
+        r_grh = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(_meta("st-grh-1", imports=["Mathlib", "Statements"]))},
+            headers=web_hdr,
+        )
+        assert r_grh.status_code == 202
+        assert (await client.get("/ci/v4/jobs/st-grh-1", headers=web_hdr)).json()["tier"] == "grh"
 
 
 @pytest.mark.asyncio

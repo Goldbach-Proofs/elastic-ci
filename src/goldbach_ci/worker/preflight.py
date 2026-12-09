@@ -52,6 +52,7 @@ async def run_worker_preflight(cfg: WorkerConfig, *, check_master: bool = True) 
         ("work_dir", Path(cfg.work_dir)),
         ("cache_dir", Path(cfg.cache_dir)),
         ("base_dir", Path(cfg.base_dir)),
+        ("goal_env_dir", Path(cfg.goal_env_dir)),
     ]:
         try:
             p.mkdir(parents=True, exist_ok=True)
@@ -78,7 +79,17 @@ async def run_worker_preflight(cfg: WorkerConfig, *, check_master: bool = True) 
         items.append(CheckItem("lean", lean_ok, lean_msg))
         leck_ok, leck_msg = _check_binary_version(cfg.leck_bin, ["--version"])
         items.append(CheckItem("leck", leck_ok, leck_msg))
-        lw_path = shutil.which(cfg.leck_worker_bin)
+        goal_ok, goal_msg = _check_binary_version(cfg.leck_bin, ["goal", "--help"])
+        items.append(
+            CheckItem(
+                "leck-goal",
+                goal_ok,
+                "supported" if goal_ok else f"`leck goal` unavailable (requires leck >= 0.4.0): {goal_msg}",
+            )
+        )
+        lw_path = shutil.which(cfg.leck_worker_bin) or (
+            cfg.leck_worker_bin if os.path.isfile(cfg.leck_worker_bin) else None
+        )
         items.append(
             CheckItem(
                 "leck-worker",

@@ -9,8 +9,10 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +47,7 @@ from ..shared.protocol import (
     WorkerLeaseResponse,
 )
 from .cache import SharedLocalCache
-from .compiler import DagCompiler
+from .compiler import DagCompiler, build_effective_ladder
 from .leck_runner import (
     LeckRunner,
     discover_base_olean_dirs,
@@ -73,14 +75,35 @@ def _worker_id_from_jwt(token: str) -> str:
     return f"pid{os.getpid()}"
 
 
+def _detect_leck_version(leck_bin: str) -> str:
+    """Probe the installed `leck --version` string (e.g. 'leck 0.4.0' -> '0.4.0')."""
+    resolved = shutil.which(leck_bin) or (leck_bin if os.path.isfile(leck_bin) else None)
+    if not resolved:
+        return ""
+    try:
+        proc = subprocess.run([resolved, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        out = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0 or not out:
+            return ""
+        first = out.splitlines()[0].strip()
+        parts = first.split()
+        if len(parts) >= 2 and parts[0].lower() == "leck":
+            return parts[1]
+        return first
+    except Exception:
+        return ""
+
+
 class WorkerAgent:
     def __init__(self, cfg: WorkerConfig, *, http_client: httpx.AsyncClient | None = None) -> None:
         self.cfg = cfg
         self.master_url = cfg.master_url.rstrip("/")
         self.work_dir = Path(cfg.work_dir).resolve()
         self.base_dir = Path(cfg.base_dir).resolve()
+        self.goal_env_dir = Path(cfg.goal_env_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._leck_version = "mock" if cfg.mock_executor else _detect_leck_version(cfg.leck_bin)
 
         self.cache = SharedLocalCache(Path(cfg.cache_dir), max_gb=cfg.max_cache_gb)
         self.sandbox = SandboxRunner(
@@ -118,6 +141,7 @@ class WorkerAgent:
         self._current_log_offset: int = 0
         self._target_snapshot: BaseSnapshotRef | None = None
         self._base_snapshot_id: str | None = self._read_local_snapshot_id()
+        self._warm_task: asyncio.Task[None] | None = None
 
     def _read_local_snapshot_id(self) -> str | None:
         marker = self.base_dir / "SNAPSHOT_ID"
@@ -145,6 +169,7 @@ class WorkerAgent:
                 pass
 
         hb_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
+        self._maybe_start_goal_env_warm()
         try:
             while not self._stop.is_set():
                 if self._drain:
@@ -158,8 +183,36 @@ class WorkerAgent:
         finally:
             self._stop.set()
             hb_task.cancel()
-            await asyncio.gather(hb_task, return_exceptions=True)
+            if self._warm_task is not None and not self._warm_task.done():
+                self._warm_task.cancel()
+            await asyncio.gather(
+                hb_task,
+                *([] if self._warm_task is None else [self._warm_task]),
+                return_exceptions=True,
+            )
             await self.close()
+
+    def _maybe_start_goal_env_warm(self) -> None:
+        if self.cfg.mock_executor or not self.cfg.auto_warm_goal_env:
+            return
+        if self._warm_task is not None and not self._warm_task.done():
+            return
+        self._warm_task = asyncio.create_task(self._warm_goal_env_background(), name="goal-env-warm")
+
+    async def _warm_goal_env_background(self) -> None:
+        try:
+            ok, detail = await self.leck.warm_goal_env(
+                base_dir=self.base_dir,
+                leck_store_dir=self.cache.root / "leck",
+                goal_env_dir=self.goal_env_dir,
+                log_fn=LOG.info,
+            )
+            if not ok:
+                LOG.warning("Background goal-env warm skipped/failed (will fall back to full import): %s", detail)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("Background goal-env warm error (will fall back to full import): %s", exc)
 
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
         telem = sample_host_telemetry(self.work_dir, sandbox_slice=self.cfg.sandbox_slice)
@@ -194,7 +247,7 @@ class WorkerAgent:
             worker_mem_limit_mb=self.cfg.max_memory_mb,
             worker_swap_limit_mb=self.cfg.sandbox_swap_mb,
             lean_version=self.cfg.expected_lean_version,
-            leck_version="0.3.6",
+            leck_version=self._leck_version,
             worker_version=__version__,
             zram_used_mb=telem.zram_used_mb,
             zram_total_mb=telem.zram_total_mb,
@@ -447,165 +500,26 @@ class WorkerAgent:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(content)
 
-        # 2. Compute external dependency cache keys & fetch from local/remote cache or cold source
-        await self._report_phase(lease, JobPhase.FETCHING_CACHE)
-        snap_id = self._base_snapshot_id or ""
-        ext_keys = self._compute_dag_cache_keys(
-            lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
-        )
-
-        cached_ext_modules: set[str] = set()
-        remote_queries: list[CacheKeyQuery] = []
-        for mod, ckey in ext_keys.items():
-            hit = self.cache.get(ArtifactKind.OLEAN, ckey)
-            if hit is not None:
-                rel = relpath_from_module(mod).removeprefix("lean/")
-                self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
-                cached_ext_modules.add(mod)
-                metrics.cache_hits += 1
-                # Check side-by-side .leck.tar.gz next to .olean; install if present, else fetch from OSS
-                leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
-                if leck_hit is not None:
-                    install_leck_bundle(self.cache.root / "leck", leck_hit.read_bytes())
-                elif lease.remote_cache_enabled:
-                    remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
-            else:
-                remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
-
-        async def _fetch_remote_cache_and_sources() -> None:
-            if not remote_queries:
-                return
-            ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
-            batch_size = 128
-            for offset in range(0, len(remote_queries), batch_size):
-                batch = remote_queries[offset : offset + batch_size]
-                cg_resp = await self._client.post(
-                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
-                    json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
-                    headers=self._auth_headers(),
-                )
-                cg_resp.raise_for_status()
-                cg = CacheGetResponse.model_validate(cg_resp.json())
-
-                for grant in cg.grants:
-                    data = await self._download_bytes(grant.url)
-                    if grant.sha256 and sha256_bytes(data) != grant.sha256:
-                        continue
-                    if grant.kind == ArtifactKind.LECK_RECORD:
-                        if install_leck_bundle(self.cache.root / "leck", data):
-                            self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
-                        continue
-                    stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
-                    mod = ckey_to_mod.get(grant.cache_key)
-                    if mod and grant.kind == ArtifactKind.OLEAN:
-                        rel = relpath_from_module(mod).removeprefix("lean/")
-                        self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
-                        cached_ext_modules.add(mod)
-                        metrics.cache_hits += 1
-
-                for src_grant in cg.missing_sources:
-                    raw_src = await self._download_bytes(src_grant.url)
-                    if sha256_bytes(raw_src) != src_grant.sha256:
-                        raise RuntimeError(f"source SHA-256 mismatch for {src_grant.module}")
-                    sub_rel = src_grant.relpath.removeprefix("lean/")
-                    dst = src_root / sub_rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(raw_src)
-                    metrics.cache_misses += 1
-
-        remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
-        try:
-            await asyncio.wait_for(_fetch_remote_cache_and_sources(), timeout=remaining_fetch)
-        except TimeoutError:
-            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
-            log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
-            return (
-                JobResultRequest(
-                    lease_token=lease.lease_token,
-                    verdict=Verdict.ERROR,
-                    error_code="cache_fetch_timeout",
-                    diagnostic=f"cache/source download timed out (budget={limits.cache_fetch_timeout_s}s)",
-                    metrics=metrics,
-                ),
-                artifact_paths,
-            )
-
-        metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
-
-        # 3. Cold-compile missing official external dependencies (independent dep_compile_timeout_s!)
+        # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
         base_olean_dirs = discover_base_olean_dirs(self.base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
-        if lease.external_dag and len(cached_ext_modules) < len(lease.external_dag):
-            missing_dep_count = len(lease.external_dag) - len(cached_ext_modules)
-            await self._report_phase(lease, JobPhase.COMPILING_DEPS, f"0/{missing_dep_count} official deps")
-            dep_budget = stage_budget(limits.dep_compile_timeout_s)
-            if dep_budget <= 0:
-                return (
-                    JobResultRequest(
-                        lease_token=lease.lease_token,
-                        verdict=Verdict.ERROR,
-                        error_code="job_timeout",
-                        diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling_deps",
-                        metrics=metrics,
-                    ),
-                    artifact_paths,
-                )
-            dep_res = await self.compiler.compile_dag(
-                dag=lease.external_dag,
-                src_root=src_root,
-                out_root=out_root,
-                base_olean_dirs=base_olean_dirs,
-                limits=limits,
-                log_fn=log_line,
-                progress_fn=lambda done, tot, mod: self._set_stage(
-                    JobPhase.COMPILING_DEPS.value, f"{done}/{tot} ({mod.rsplit('.', 1)[-1]})"
-                ),
-                cancel_event=cancel_event,
-                skip_modules=cached_ext_modules,
-                is_dependency_phase=True,
-                timeout_s=dep_budget,
-            )
-            metrics.dep_compile_ms = dep_res.total_ms
-            metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
-            def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
-                published: list[tuple[str, Path, ArtifactDescriptor]] = []
-                for mod, cm in dep_res.compiled.items():
-                    ckey = ext_keys[mod]
-                    cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
-                    sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
-                    published.append(
-                        (
-                            ckey,
-                            cached_p,
-                            ArtifactDescriptor(
-                                cache_key=ckey,
-                                module=mod,
-                                kind=ArtifactKind.OLEAN,
-                                size_bytes=cm.olean_bytes,
-                                sha256=sha_hex,
-                                md5_b64=md5_b64,
-                                is_dep_rebuild=True,
-                            ),
-                        )
-                    )
-                return published
-
-            for ckey, cached_p, desc in await asyncio.to_thread(_publish_dep_artifacts):
-                artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
-                new_artifacts.append(desc)
-                metrics.dep_rebuilt_count += 1
-            if not dep_res.ok:
-                return (
-                    JobResultRequest(
-                        lease_token=lease.lease_token,
-                        verdict=Verdict.ERROR,
-                        error_code=dep_res.error_code or "dep_compile_failed",
-                        diagnostic=dep_res.diagnostic,
-                        metrics=metrics,
-                        new_artifacts=new_artifacts,
-                    ),
-                    artifact_paths,
-                )
+        dep_err = await self._prepare_official_deps(
+            lease=lease,
+            src_root=src_root,
+            out_root=out_root,
+            base_olean_dirs=base_olean_dirs,
+            metrics=metrics,
+            artifact_paths=artifact_paths,
+            new_artifacts=new_artifacts,
+            log_line=log_line,
+            cancel_event=cancel_event,
+            stage_budget=stage_budget,
+            fetch_started_at=t_fetch,
+            is_statement=False,
+        )
+        if dep_err is not None:
+            return dep_err, artifact_paths
+        snap_id = self._base_snapshot_id or ""
 
         # 4. Compile submission DAG modules in parallel (independent compile_timeout_s!)
         await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
@@ -799,6 +713,268 @@ class WorkerAgent:
             artifact_paths,
         )
 
+    async def _prepare_official_deps(
+        self,
+        *,
+        lease: WorkerLeaseResponse,
+        src_root: Path,
+        out_root: Path,
+        base_olean_dirs: list[Path],
+        metrics: JobMetrics,
+        artifact_paths: dict[tuple[str, ArtifactKind], Path],
+        new_artifacts: list[ArtifactDescriptor],
+        log_line: Any,
+        cancel_event: asyncio.Event,
+        stage_budget: Callable[[int], float],
+        fetch_started_at: float | None = None,
+        is_statement: bool = False,
+    ) -> JobResultRequest | None:
+        """Fetch cached official community `.olean`s or cold-compile missing ones from pinned sources.
+
+        Shared by `verify_proof`, `refute`, and `check_statement`. Any rebuilt official `.olean`
+        is published to local cache and attached to `new_artifacts` with `is_dep_rebuild=True` so
+        remote cache backfill still happens even if downstream verification rejects or errors.
+        """
+        t_fetch = fetch_started_at if fetch_started_at is not None else time.monotonic()
+        if not lease.external_dag:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            return None
+
+        limits = lease.resource_limits
+        total_deps = len(lease.external_dag)
+        init_fetch_detail = f"检查题面依赖 · 共 {total_deps} 个外部依赖" if is_statement else ""
+        await self._report_phase(lease, JobPhase.FETCHING_CACHE, init_fetch_detail)
+
+        snap_id = self._base_snapshot_id or ""
+        ext_keys = self._compute_dag_cache_keys(
+            lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
+        )
+
+        cached_ext_modules: set[str] = set()
+        remote_queries: list[CacheKeyQuery] = []
+        for mod, ckey in ext_keys.items():
+            hit = self.cache.get(ArtifactKind.OLEAN, ckey)
+            if hit is not None:
+                rel = relpath_from_module(mod).removeprefix("lean/")
+                self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
+                cached_ext_modules.add(mod)
+                metrics.cache_hits += 1
+                if not is_statement:
+                    leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
+                    if leck_hit is not None:
+                        install_leck_bundle(self.cache.root / "leck", leck_hit.read_bytes())
+                    elif lease.remote_cache_enabled:
+                        remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
+            else:
+                remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
+
+        downloaded_sources: set[str] = set()
+        source_mismatch_err: str | None = None
+
+        async def _fetch_remote_cache_and_sources() -> None:
+            nonlocal source_mismatch_err
+            if not remote_queries:
+                return
+            ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
+            batch_size = 128
+            for offset in range(0, len(remote_queries), batch_size):
+                batch = remote_queries[offset : offset + batch_size]
+                cg_resp = await self._client.post(
+                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                    json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
+                    headers=self._auth_headers(),
+                )
+                cg_resp.raise_for_status()
+                cg = CacheGetResponse.model_validate(cg_resp.json())
+
+                for grant in cg.grants:
+                    data = await self._download_bytes(grant.url)
+                    if grant.sha256 and sha256_bytes(data) != grant.sha256:
+                        continue
+                    if grant.kind == ArtifactKind.LECK_RECORD:
+                        if not is_statement and install_leck_bundle(self.cache.root / "leck", data):
+                            self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
+                        continue
+                    stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
+                    mod = ckey_to_mod.get(grant.cache_key)
+                    if mod and grant.kind == ArtifactKind.OLEAN:
+                        rel = relpath_from_module(mod).removeprefix("lean/")
+                        self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
+                        cached_ext_modules.add(mod)
+                        metrics.cache_hits += 1
+
+                for src_grant in cg.missing_sources:
+                    raw_src = await self._download_bytes(src_grant.url)
+                    actual_digest = sha256_bytes(raw_src)
+                    expected_pinned = lease.external_sources_sha256.get(src_grant.module)
+                    if actual_digest != src_grant.sha256 or (expected_pinned and actual_digest != expected_pinned):
+                        source_mismatch_err = (
+                            f"pinned source SHA-256 mismatch for {src_grant.module} at commit {lease.target_main_sha}"
+                        )
+                        return
+                    sub_rel = src_grant.relpath.removeprefix("lean/")
+                    dst = src_root / sub_rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw_src)
+                    downloaded_sources.add(src_grant.module)
+                    metrics.cache_misses += 1
+
+        fetch_budget = stage_budget(limits.cache_fetch_timeout_s)
+        remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
+        try:
+            await asyncio.wait_for(_fetch_remote_cache_and_sources(), timeout=remaining_fetch)
+        except TimeoutError:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="cache_fetch_timeout",
+                diagnostic=f"cache/source download timed out (budget={limits.cache_fetch_timeout_s}s)",
+                metrics=metrics,
+            )
+
+        metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+        if source_mismatch_err is not None:
+            log_line(f"[FAIL] SRC  {source_mismatch_err}")
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="source_revision_unavailable",
+                diagnostic=source_mismatch_err,
+                metrics=metrics,
+            )
+
+        still_missing = sorted(
+            m for m in lease.external_dag if m not in cached_ext_modules and m not in downloaded_sources
+        )
+        if still_missing:
+            diag = (
+                f"pinned official source unavailable at commit {lease.target_main_sha or 'unknown'}: "
+                f"{', '.join(still_missing[:5])}"
+            )
+            log_line(f"[FAIL] SRC  {diag}")
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="source_revision_unavailable",
+                diagnostic=diag,
+                metrics=metrics,
+            )
+
+        hit_count = len(cached_ext_modules)
+        miss_count = total_deps - hit_count
+        if is_statement:
+            fetch_summary = f"检查题面依赖 · {total_deps} 个依赖，命中 {hit_count} 个，待补编 {miss_count} 个"
+            await self._report_phase(lease, JobPhase.FETCHING_CACHE, fetch_summary)
+            log_line(
+                f"[STMT-DEPS] total={total_deps} hit={hit_count} miss={miss_count} "
+                f"(commit={(lease.target_main_sha or '-')[:12]})"
+            )
+
+        if miss_count <= 0:
+            return None
+
+        init_ladder = build_effective_ladder(
+            max_parallel=self.compiler.max_parallel,
+            max_cpus=limits.cpus,
+            raw_ladder=self.compiler.oom_ladder,
+        )
+        cur_profile = [max(1, min(init_ladder[0][0], miss_count)), max(1, init_ladder[0][1])]
+        cur_done = [0]
+        cur_last = [""]
+
+        def _format_dep_progress() -> str:
+            if is_statement:
+                if cur_last[0]:
+                    return (
+                        f"补编题面依赖 {cur_done[0]}/{miss_count} · 刚完成 {cur_last[0]} · "
+                        f"当前 {cur_profile[0]} jobs × {cur_profile[1]} threads"
+                    )
+                return (
+                    f"补编题面依赖 {cur_done[0]}/{miss_count} · "
+                    f"当前 {cur_profile[0]} jobs × {cur_profile[1]} threads"
+                )
+            if cur_last[0]:
+                return f"{cur_done[0]}/{miss_count} ({cur_last[0]}) · {cur_profile[0]}j×{cur_profile[1]}t"
+            return f"0/{miss_count} official deps · {cur_profile[0]}j×{cur_profile[1]}t"
+
+        def _on_dep_profile(eff_j: int, eff_t: int) -> None:
+            cur_profile[0] = eff_j
+            cur_profile[1] = eff_t
+            self._set_stage(JobPhase.COMPILING_DEPS.value, _format_dep_progress())
+
+        def _on_dep_progress(done: int, _tot: int, mod: str) -> None:
+            cur_done[0] = done
+            cur_last[0] = mod.rsplit(".", 1)[-1]
+            self._set_stage(JobPhase.COMPILING_DEPS.value, _format_dep_progress())
+
+        await self._report_phase(lease, JobPhase.COMPILING_DEPS, _format_dep_progress())
+        dep_budget = stage_budget(limits.dep_compile_timeout_s)
+        if dep_budget <= 0:
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="job_timeout",
+                diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling_deps",
+                metrics=metrics,
+            )
+        dep_res = await self.compiler.compile_dag(
+            dag=lease.external_dag,
+            src_root=src_root,
+            out_root=out_root,
+            base_olean_dirs=base_olean_dirs,
+            limits=limits,
+            log_fn=log_line,
+            progress_fn=_on_dep_progress,
+            profile_fn=_on_dep_profile,
+            cancel_event=cancel_event,
+            skip_modules=cached_ext_modules,
+            is_dependency_phase=True,
+            timeout_s=dep_budget,
+        )
+        metrics.dep_compile_ms = dep_res.total_ms
+        metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
+
+        def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
+            published: list[tuple[str, Path, ArtifactDescriptor]] = []
+            for mod, cm in dep_res.compiled.items():
+                ckey = ext_keys[mod]
+                cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                published.append(
+                    (
+                        ckey,
+                        cached_p,
+                        ArtifactDescriptor(
+                            cache_key=ckey,
+                            module=mod,
+                            kind=ArtifactKind.OLEAN,
+                            size_bytes=cm.olean_bytes,
+                            sha256=sha_hex,
+                            md5_b64=md5_b64,
+                            is_dep_rebuild=True,
+                        ),
+                    )
+                )
+            return published
+
+        for ckey, cached_p, desc in await asyncio.to_thread(_publish_dep_artifacts):
+            artifact_paths[(ckey, ArtifactKind.OLEAN)] = cached_p
+            new_artifacts.append(desc)
+            metrics.dep_rebuilt_count += 1
+
+        if not dep_res.ok:
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code=dep_res.error_code or "dep_compile_error",
+                diagnostic=dep_res.diagnostic,
+                metrics=metrics,
+                new_artifacts=new_artifacts,
+            )
+        return None
+
     async def _run_statement_job(
         self,
         lease: WorkerLeaseResponse,
@@ -806,25 +982,104 @@ class WorkerAgent:
         log_line: Any,
         cancel_event: asyncio.Event,
     ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
-        await self._report_phase(lease, JobPhase.CHECKING_STATEMENT)
+        metrics = JobMetrics()
+        artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
+        new_artifacts: list[ArtifactDescriptor] = []
+        limits = lease.resource_limits
+        job_deadline = time.monotonic() + limits.effective_job_timeout_s()
+
+        def stage_budget(stage_limit_s: int) -> float:
+            return max(0.0, min(float(stage_limit_s), job_deadline - time.monotonic()))
+
+        src_root = job_tmp / "src"
+        out_root = job_tmp / "out"
+        src_root.mkdir()
+        out_root.mkdir()
+        try:
+            src_root.chmod(0o777)
+            out_root.chmod(0o777)
+            (self.cache.root / "leck").mkdir(parents=True, exist_ok=True)
+            (self.cache.root / "leck").chmod(0o777)
+        except OSError:
+            pass
+
+        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        dep_err = await self._prepare_official_deps(
+            lease=lease,
+            src_root=src_root,
+            out_root=out_root,
+            base_olean_dirs=base_olean_dirs,
+            metrics=metrics,
+            artifact_paths=artifact_paths,
+            new_artifacts=new_artifacts,
+            log_line=log_line,
+            cancel_event=cancel_event,
+            stage_budget=stage_budget,
+            is_statement=True,
+        )
+        if dep_err is not None:
+            return dep_err, artifact_paths
+
+        stmt_budget = stage_budget(limits.statement_timeout_s)
+        if stmt_budget <= 0:
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="job_timeout",
+                    diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before checking_statement",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
+
+        effective_imports = list(lease.statement_imports)
+        if not effective_imports and any((d / "Mathlib.olean").is_file() for d in base_olean_dirs):
+            effective_imports = ["Mathlib"]
+        has_warm_snap = (
+            effective_imports == ["Mathlib"]
+            and not lease.external_dag
+            and self.goal_env_dir.is_dir()
+            and any(
+                (p / "snapshot.bin").is_file() and (p / "manifest.json").is_file()
+                for p in self.goal_env_dir.iterdir()
+                if p.is_dir()
+            )
+        )
+        init_stmt_detail = (
+            "Leck 正在核验题面 · Mathlib 快照恢复" if has_warm_snap else "Leck 正在核验题面 · 完整导入"
+        )
+        await self._report_phase(lease, JobPhase.CHECKING_STATEMENT, init_stmt_detail)
+
+        uses_grh = lease.tier == "grh" or any(is_grh_import(imp) for imp in effective_imports)
         out = await self.leck.check_statement(
             statement_text=lease.frozen_statement,
             statement_imports=lease.statement_imports,
             work_dir=job_tmp,
             base_dir=self.base_dir,
-            limits=lease.resource_limits,
+            limits=limits,
             log_fn=log_line,
+            out_root=out_root if lease.external_dag else None,
+            leck_store_dir=self.cache.root / "leck",
+            goal_env_dir=self.goal_env_dir,
+            uses_grh=uses_grh,
             cancel_event=cancel_event,
+            timeout_s=stmt_budget,
+            stage_fn=lambda detail: self._set_stage(JobPhase.CHECKING_STATEMENT.value, detail),
         )
+        metrics.leck_replay_ms = out.replay_ms
+        metrics.peak_mem_mb = max(metrics.peak_mem_mb, out.peak_mem_mb)
         return (
             JobResultRequest(
                 lease_token=lease.lease_token,
                 verdict=out.verdict,
                 error_code=out.error_code,
                 diagnostic=out.diagnostic,
-                metrics=JobMetrics(leck_replay_ms=out.replay_ms, peak_mem_mb=out.peak_mem_mb),
+                metrics=metrics,
+                new_artifacts=new_artifacts,
             ),
-            {},
+            artifact_paths,
         )
 
     async def _run_base_snapshot_job(
@@ -871,32 +1126,91 @@ class WorkerAgent:
 
         # Exercise /cache-get even in mock mode when external_dag is non-empty
         snap_id = self._base_snapshot_id or "mock-snap"
+        is_stmt = lease.kind == JobKind.CHECK_STATEMENT
         if lease.external_dag:
-            await self._report_phase(lease, JobPhase.FETCHING_CACHE)
+            total_deps = len(lease.external_dag)
+            await self._report_phase(
+                lease,
+                JobPhase.FETCHING_CACHE,
+                f"检查题面依赖 · 共 {total_deps} 个外部依赖" if is_stmt else "",
+            )
             ext_keys = self._compute_dag_cache_keys(
                 lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
             )
-            queries = [
-                CacheKeyQuery(module=m, cache_key=ck, kind=ArtifactKind.OLEAN)
-                for m, ck in ext_keys.items()
-                if self.cache.get(ArtifactKind.OLEAN, ck) is None
-            ]
-            if queries:
-                cg_resp = await self._client.post(
-                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
-                    json=CacheGetRequest(lease_token=lease.lease_token, items=queries).model_dump(mode="json"),
-                    headers=self._auth_headers(),
-                )
-                cg_resp.raise_for_status()
-                cg = CacheGetResponse.model_validate(cg_resp.json())
-                for g in cg.grants:
-                    data = await self._download_bytes(g.url)
-                    self.cache.put_bytes(g.kind, g.cache_key, data)
+            cached_mods: set[str] = set()
+            queries: list[CacheKeyQuery] = []
+            for m, ck in ext_keys.items():
+                if self.cache.get(ArtifactKind.OLEAN, ck) is not None:
+                    cached_mods.add(m)
                     metrics.cache_hits += 1
-                if cg.missing_sources:
-                    await self._report_phase(lease, JobPhase.COMPILING_DEPS, f"0/{len(cg.missing_sources)} official deps")
-                for sg in cg.missing_sources:
+                else:
+                    queries.append(CacheKeyQuery(module=m, cache_key=ck, kind=ArtifactKind.OLEAN))
+            downloaded_src_mods: set[str] = set()
+            missing_sources = []
+            if queries:
+                ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
+                batch_size = 128
+                for offset in range(0, len(queries), batch_size):
+                    batch = queries[offset : offset + batch_size]
+                    cg_resp = await self._client.post(
+                        f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                        json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
+                        headers=self._auth_headers(),
+                    )
+                    cg_resp.raise_for_status()
+                    cg = CacheGetResponse.model_validate(cg_resp.json())
+                    for g in cg.grants:
+                        data = await self._download_bytes(g.url)
+                        self.cache.put_bytes(g.kind, g.cache_key, data)
+                        if g.cache_key in ckey_to_mod:
+                            cached_mods.add(ckey_to_mod[g.cache_key])
+                        metrics.cache_hits += 1
+                    for sg in cg.missing_sources:
+                        missing_sources.append(sg)
+                        downloaded_src_mods.add(sg.module)
+
+            still_missing = sorted(m for m in lease.external_dag if m not in cached_mods and m not in downloaded_src_mods)
+            if still_missing:
+                return (
+                    JobResultRequest(
+                        lease_token=lease.lease_token,
+                        verdict=Verdict.ERROR,
+                        error_code="source_revision_unavailable",
+                        diagnostic=f"pinned official source unavailable: {', '.join(still_missing[:5])}",
+                        metrics=metrics,
+                    ),
+                    artifact_paths,
+                )
+
+            if is_stmt:
+                await self._report_phase(
+                    lease,
+                    JobPhase.FETCHING_CACHE,
+                    f"检查题面依赖 · {total_deps} 个依赖，命中 {len(cached_mods)} 个，待补编 {len(missing_sources)} 个",
+                )
+            if missing_sources:
+                miss_n = len(missing_sources)
+                await self._report_phase(
+                    lease,
+                    JobPhase.COMPILING_DEPS,
+                    f"补编题面依赖 0/{miss_n} · 当前 1 jobs × 1 threads" if is_stmt else f"0/{miss_n} official deps",
+                )
+                for idx, sg in enumerate(missing_sources, start=1):
                     src = await self._download_bytes(sg.url)
+                    actual_sha = sha256_bytes(src)
+                    expected_sha = lease.external_sources_sha256.get(sg.module)
+                    if actual_sha != sg.sha256 or (expected_sha and actual_sha != expected_sha):
+                        return (
+                            JobResultRequest(
+                                lease_token=lease.lease_token,
+                                verdict=Verdict.ERROR,
+                                error_code="source_revision_unavailable",
+                                diagnostic=f"pinned source SHA-256 mismatch for {sg.module}",
+                                metrics=metrics,
+                                new_artifacts=new_artifacts,
+                            ),
+                            artifact_paths,
+                        )
                     log_line(f"[DEP] Cold-built {sg.module} ({len(src)} B)")
                     ck = ext_keys[sg.module]
                     fake_olean = self.cache.put_bytes(ArtifactKind.OLEAN, ck, b"MOCK_OLEAN:" + src)
@@ -915,6 +1229,14 @@ class WorkerAgent:
                     metrics.cache_misses += 1
                     metrics.dep_rebuilt_count += 1
                     metrics.dep_compile_ms += 10
+                    if is_stmt:
+                        self._set_stage(
+                            JobPhase.COMPILING_DEPS.value,
+                            f"补编题面依赖 {idx}/{miss_n} · 刚完成 {sg.module.rsplit('.', 1)[-1]} · 当前 1 jobs × 1 threads",
+                        )
+
+        if is_stmt:
+            await self._report_phase(lease, JobPhase.CHECKING_STATEMENT, "Leck 正在核验题面 · 完整导入")
 
         if lease.submission_dag:
             await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
@@ -1144,6 +1466,7 @@ class WorkerAgent:
                 return
             (self.base_dir / "SNAPSHOT_ID").write_text(ref.snapshot_id + "\n", encoding="ascii")
             self._base_snapshot_id = ref.snapshot_id
+            self._maybe_start_goal_env_warm()
         except Exception as exc:
             LOG.warning("Base snapshot sync failed: %s", exc)
 

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tarfile
 import tempfile
 import time
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..shared.hashing import sha256_file
-from ..shared.policy import is_grh_import, parse_imports_fast, relpath_from_module
+from ..shared.policy import is_base_import, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
 from .sandbox import SandboxRunner, format_mem_peak
 
@@ -226,13 +227,56 @@ def _ensure_leck_store_dirs(leck_store_dir: Path) -> tuple[Path, Path]:
     """Create Leck store directories writable by both Worker and goldbach-sandbox UID."""
     records_dir = leck_store_dir / "records"
     objects_dir = leck_store_dir / "objects"
-    for d in (leck_store_dir, records_dir, objects_dir):
+    queries_dir = leck_store_dir / "queries"
+    for d in (
+        leck_store_dir,
+        records_dir,
+        objects_dir,
+        queries_dir,
+        queries_dir / "records",
+        queries_dir / "objects",
+        queries_dir / "goals",
+    ):
         d.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(d, 0o777)
         except OSError:
             pass
     return records_dir, objects_dir
+
+
+def _resolve_binary_path(binary: str) -> Path | None:
+    resolved = shutil.which(binary) or (binary if os.path.isfile(binary) else None)
+    return Path(resolved).resolve() if resolved else None
+
+
+def _resolve_toolchain_dir(lean_bin: str, base_dir: Path) -> Path:
+    """Resolve Lean sysroot (`<dir>/lib/lean/Init.olean`) or project dir with `lean-toolchain`."""
+    resolved = _resolve_binary_path(lean_bin)
+    if resolved is not None:
+        cand = resolved.parent.parent
+        if (cand / "lib" / "lean" / "Init.olean").is_file():
+            return cand
+    lean_proj = base_dir / "lean"
+    if (lean_proj / "lean-toolchain").is_file():
+        return lean_proj
+    return base_dir
+
+
+def _module_olean_exists(base_dirs: list[Path], mod: str) -> bool:
+    rel = Path(*mod.split(".")).with_suffix(".olean")
+    return any((d / rel).is_file() for d in base_dirs)
+
+
+def _dedup_paths(paths: Sequence[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        key = str(p)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
 
 
 def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
@@ -635,6 +679,108 @@ class LeckRunner:
         # Unreachable because ladder is always non-empty
         return LeckOutcome(Verdict.ERROR, "leck_failed", "empty leck ladder", replay_ms=int((time.monotonic() - t0) * 1000))
 
+    async def warm_goal_env(
+        self,
+        *,
+        base_dir: Path,
+        leck_store_dir: Path,
+        goal_env_dir: Path,
+        log_fn: Callable[[str], None] | None = None,
+        timeout_s: float = 300.0,
+    ) -> tuple[bool, str]:
+        """Pre-warm the shared read-only Mathlib `goal-env` snapshot on the host (idempotent & locked)."""
+        base_dirs = discover_base_olean_dirs(base_dir)
+        if not base_dirs or not _module_olean_exists(base_dirs, "Mathlib"):
+            return False, "Mathlib.olean not found in base_dir"
+
+        goal_env_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(goal_env_dir, 0o755)
+        except OSError:
+            pass
+        _ensure_leck_store_dirs(leck_store_dir)
+
+        tc_dir = _resolve_toolchain_dir(self.lean_bin, base_dir)
+        baseline_mods = ["Mathlib"]
+        baseline_id = compute_baseline_identity(base_dir, base_dirs, baseline_mods)
+        cmd: list[str] = [
+            self.leck_bin,
+            "goal",
+            "warm",
+            "--toolchain-dir",
+            str(tc_dir),
+            "--worker",
+            self.leck_worker_bin,
+            "--artifact-dir",
+            str(leck_store_dir),
+            "--goal-env-dir",
+            str(goal_env_dir),
+            "--baseline-module",
+            "Mathlib",
+            "--baseline-identity",
+            baseline_id,
+            "--json",
+        ]
+        for d in base_dirs:
+            cmd.extend(["--base-search-path", str(d)])
+
+        env = dict(os.environ)
+        env.pop("LEAN_PATH", None)
+        env["LECK_WORKER"] = self.leck_worker_bin
+        env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
+        lean_path_obj = _resolve_binary_path(self.lean_bin)
+        if lean_path_obj is not None:
+            lean_bin_dir = str(lean_path_obj.parent)
+            parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+            if lean_bin_dir not in parts_p:
+                env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+
+        t0 = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, timeout_s))
+        except TimeoutError:
+            try:
+                proc.kill()  # type: ignore[possibly-undefined]
+                await proc.wait()  # type: ignore[possibly-undefined]
+            except Exception:
+                pass
+            msg = f"leck goal warm timed out after {timeout_s:.0f}s"
+            if log_fn:
+                log_fn(f"[GOAL-ENV] {msg}")
+            return False, msg
+        except OSError as exc:
+            msg = f"leck goal warm spawn failed: {exc}"
+            if log_fn:
+                log_fn(f"[GOAL-ENV] {msg}")
+            return False, msg
+
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        wall_s = time.monotonic() - t0
+        report = _parse_json_tail(stdout)
+        if proc.returncode != 0 or report is None:
+            diag = (stderr or stdout or f"rc={proc.returncode}").strip()[-1000:]
+            if log_fn:
+                log_fn(f"[GOAL-ENV] warm failed (rc={proc.returncode}, wall={wall_s:.2f}s): {diag}")
+            return False, diag
+
+        env_key = str(report.get("env_key") or "")
+        reused = bool(report.get("reused"))
+        snap_bytes = int(report.get("snapshot_bytes") or 0)
+        msg = (
+            f"env_key={env_key[:16]} reused={reused} "
+            f"snapshot={snap_bytes / (1024 * 1024):.1f}MiB wall={wall_s:.2f}s"
+        )
+        if log_fn:
+            log_fn(f"[GOAL-ENV] ready: {msg}")
+        return True, msg
+
     async def check_statement(
         self,
         *,
@@ -644,50 +790,217 @@ class LeckRunner:
         base_dir: Path,
         limits: ResourceLimits,
         log_fn: Callable[[str], None],
+        out_root: Path | None = None,
+        leck_store_dir: Path | None = None,
+        goal_env_dir: Path | None = None,
+        uses_grh: bool = False,
         cancel_event: asyncio.Event | None = None,
         timeout_s: float | None = None,
+        stage_fn: Callable[[str], None] | None = None,
     ) -> LeckOutcome:
+        """Check and freeze one Lean proposition via `leck goal` inside SandboxRunner."""
         t0 = time.monotonic()
-        effective_timeout = min(60.0, float(limits.compile_timeout_s)) if timeout_s is None else max(1.0, float(timeout_s))
+        effective_timeout = (
+            float(limits.statement_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
+        )
         base_dirs = discover_base_olean_dirs(base_dir)
-        lines = [f"import {imp}" for imp in statement_imports]
-        if not lines and any((d / "Mathlib.olean").is_file() for d in base_dirs):
-            lines.append("import Mathlib")
-        lines.append("")
-        lines.append(f"def _goldbach_check_statement : Prop := ({statement_text})")
-        check_file = work_dir / "CheckStatement.lean"
-        check_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        imports = list(statement_imports)
+        if not imports and _module_olean_exists(base_dirs, "Mathlib"):
+            imports = ["Mathlib"]
+
+        body = (statement_text or "").strip()
+        if imports:
+            stmt_src = "\n".join(f"import {imp}" for imp in imports) + "\n\n" + body + "\n"
+        else:
+            stmt_src = body + "\n"
+        stmt_file = work_dir / "statement.lean"
+        stmt_file.write_text(stmt_src, encoding="utf-8")
+
+        store_dir = leck_store_dir or (work_dir / "leck-store")
+        _ensure_leck_store_dirs(store_dir)
+        tc_dir = _resolve_toolchain_dir(self.lean_bin, base_dir)
+
+        has_community_oleans = bool(out_root is not None and out_root.is_dir() and any(out_root.rglob("*.olean")))
+        is_pure_mathlib = imports == ["Mathlib"] and not has_community_oleans
+
+        cmd: list[str] = [
+            self.leck_bin,
+            "goal",
+            str(stmt_file),
+            "--toolchain-dir",
+            str(tc_dir),
+            "--worker",
+            self.leck_worker_bin,
+            "--artifact-dir",
+            str(store_dir),
+            "--json",
+        ]
+        if goal_env_dir is not None:
+            cmd.extend(["--goal-env-dir", str(goal_env_dir)])
+        if has_community_oleans and out_root is not None:
+            cmd.extend(["--search-path", str(out_root)])
+        if base_dirs:
+            for d in base_dirs:
+                cmd.extend(["--base-search-path", str(d)])
+            if is_pure_mathlib:
+                baseline_mods = ["Mathlib"]
+            else:
+                baseline_mods = []
+                if _module_olean_exists(base_dirs, "Mathlib"):
+                    baseline_mods.append("Mathlib")
+                if _module_olean_exists(base_dirs, "ResearchSupport.Defs"):
+                    baseline_mods.append("ResearchSupport.Defs")
+                if uses_grh or any(is_grh_import(imp) for imp in imports):
+                    if _module_olean_exists(base_dirs, "Main"):
+                        baseline_mods.append("Main")
+                    if _module_olean_exists(base_dirs, "Statements"):
+                        baseline_mods.append("Statements")
+                for imp in imports:
+                    if is_base_import(imp) and imp not in baseline_mods and _module_olean_exists(base_dirs, imp):
+                        baseline_mods.append(imp)
+            if baseline_mods:
+                for bm in baseline_mods:
+                    cmd.extend(["--baseline-module", bm])
+                cmd.extend(["--baseline-identity", compute_baseline_identity(base_dir, base_dirs, baseline_mods)])
 
         env = dict(os.environ)
-        if base_dirs:
-            env["LEAN_PATH"] = os.pathsep.join(str(d) for d in base_dirs)
+        env.pop("LEAN_PATH", None)
+        env["LECK_WORKER"] = self.leck_worker_bin
+        env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
+        env["TMPDIR"] = str(work_dir)
 
-        cmd = [
-            self.lean_bin,
-            "--threads=2",
-            "--tstack=131072",
-            "-DautoImplicit=false",
-            "-DrelaxedAutoImplicit=false",
-            str(check_file),
-        ]
+        ro_paths: list[Path] = [base_dir]
+        if tc_dir.exists():
+            ro_paths.append(tc_dir)
+        for bin_str in (self.lean_bin, self.leck_bin, self.leck_worker_bin):
+            resolved_bin = _resolve_binary_path(bin_str)
+            if resolved_bin is not None:
+                ro_paths.append(resolved_bin.parent)
+                if bin_str == self.lean_bin:
+                    lean_bin_dir = str(resolved_bin.parent)
+                    parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+                    if lean_bin_dir not in parts_p:
+                        env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+        if goal_env_dir is not None and goal_env_dir.exists():
+            ro_paths.append(goal_env_dir)
+        if out_root is not None and out_root.exists():
+            ro_paths.append(out_root)
+        ro_paths = _dedup_paths(ro_paths)
+
+        log_fn(
+            f"[STMT] Running: leck goal statement.lean (imports={imports or ['Init']}, "
+            f"community_oleans={has_community_oleans}, timeout={effective_timeout:.0f}s)"
+        )
         res = await self.sandbox.run(
             cmd,
             cwd=work_dir,
             env=env,
             limits=limits,
             timeout_s=effective_timeout,
-            readonly_paths=[base_dir],
-            readwrite_paths=[work_dir],
+            readonly_paths=ro_paths,
+            readwrite_paths=[work_dir, store_dir],
             cancel_event=cancel_event,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        if res.returncode == 0:
-            log_fn(f"[STMT] ACCEPTED wall={res.wall_s:.2f}s")
+
+        if res.cancelled:
+            log_fn(f"[STMT] CANCELLED wall={res.wall_s:.2f}s")
+            return LeckOutcome(
+                Verdict.ERROR,
+                "cancelled",
+                "cancelled by master",
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        if res.timed_out:
+            log_fn(f"[STMT] TIMEOUT wall={res.wall_s:.2f}s (budget={effective_timeout:.0f}s)")
+            return LeckOutcome(
+                Verdict.ERROR,
+                "statement_timeout",
+                f"leck goal timed out (budget={effective_timeout:.0f}s)",
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        alloc_oom = (
+            not res.oom_killed
+            and res.returncode != 0
+            and bool(_LECK_ALLOC_OOM_RE.search((res.stderr or "") + "\n" + (res.stdout or "")))
+        )
+        if res.oom_killed or alloc_oom:
+            peak_str = format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)
+            log_fn(f"[STMT] OOM wall={res.wall_s:.2f}s peak={peak_str}")
+            return LeckOutcome(
+                Verdict.ERROR,
+                "statement_oom",
+                "leck goal exceeded memory limit",
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        report = _parse_json_tail(res.stdout)
+        if report is None:
+            diag = (res.stderr or res.stdout or f"leck goal exited {res.returncode}").strip()[-2000:]
+            log_fn(f"[STMT] ERROR (leck_failed) rc={res.returncode} wall={res.wall_s:.2f}s: {diag}")
+            return LeckOutcome(
+                Verdict.ERROR,
+                "leck_failed",
+                diag,
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        outcome = str(report.get("outcome") or "")
+        code = str(report.get("code") or "")
+        snap_hit = bool(report.get("env_snapshot_hit"))
+        cache_hit = bool(report.get("goal_cache_hit"))
+        fb_reason = report.get("env_snapshot_fallback_reason")
+        if stage_fn is not None and is_pure_mathlib and not snap_hit and not cache_hit and fb_reason:
+            stage_fn("Leck 正在核验题面 · 完整导入")
+
+        if outcome == "verified" and res.returncode == 0:
+            goal_id = str(report.get("goal_id") or "")
+            obj_sha = str(report.get("object") or "")
+            peak_str = format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)
+            fb_part = f" fallback={fb_reason}" if fb_reason else ""
+            log_fn(
+                f"[STMT] ACCEPTED wall={res.wall_s:.2f}s peak={peak_str} "
+                f"goal_id={goal_id[:16]} object={obj_sha[:16]} "
+                f"cache_hit={cache_hit} snap_hit={snap_hit}{fb_part}"
+            )
             return LeckOutcome(Verdict.ACCEPTED, replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb)
-        diag = (res.stderr or res.stdout or f"lean exited {res.returncode}").strip()[-2000:]
-        log_fn(f"[STMT] REJECTED wall={res.wall_s:.2f}s: {diag}")
+
+        if outcome == "rejected":
+            diag = str(
+                report.get("reason") or report.get("message") or res.stderr or "statement failed elaboration"
+            ).strip()[-2000:]
+            log_fn(f"[STMT] REJECTED (statement_type_error) wall={res.wall_s:.2f}s: {diag}")
+            return LeckOutcome(
+                Verdict.REJECTED,
+                "statement_type_error",
+                diag,
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+            )
+
+        err_map = {
+            "resource_exhausted": "statement_resource_exhausted",
+            "import_error": "statement_import_error",
+            "setup_error": "statement_setup_error",
+            "worker_error": "statement_worker_error",
+        }
+        err_code = err_map.get(code, f"statement_{code}" if code else "leck_failed")
+        diag = str(
+            report.get("reason") or report.get("message") or res.stderr or f"leck goal incomplete ({code or res.returncode})"
+        ).strip()[-2000:]
+        log_fn(f"[STMT] ERROR ({err_code}) wall={res.wall_s:.2f}s: {diag}")
         return LeckOutcome(
-            Verdict.REJECTED, "statement_type_error", diag, replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb
+            Verdict.ERROR,
+            err_code,
+            diag,
+            replay_ms=elapsed_ms,
+            peak_mem_mb=res.peak_mem_mb,
         )
 
 
