@@ -1,6 +1,8 @@
-# Goldbach Elastic CI v4 (`4.0.0-beta.1`) — 系统架构设计
+# Goldbach Elastic CI v4 (`v4.2.8`) — 系统架构设计
 
-本文档描述 `elastic-ci`（CI v4）的内部架构、通信协议、四段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j4t → 4j4t → 2j4t → 2j2t → 1j2t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、资源隔离与数据持久化设计。
+本文档描述 `elastic-ci`（CI v4）的内部架构、通信协议、五段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、`leck v0.4.0` 题面核验与 `goal-env` 快照、Commit SHA Pinning、`zstd zram` + `cgroup v2` 双层资源隔离以及本地漂移自动滚动升级设计。
+
+> 实战背景、历史痛点与现网实测数据另见 **[技术实战复盘报告](technical-report.md)**。
 
 ---
 
@@ -10,7 +12,7 @@
 flowchart LR
     Web["goldbach-web\n(研究台控制面)"]
     Admin["运维浏览器\n(/ & /admin Vue 3 SPA)"]
-    GH["GitHub 主证明仓\n(GBPF-DepRebuild)"]
+    GH["GitHub 主证明仓\n(goldbach-proofs)"]
     Obj["对象存储\n(Alibaba OSS 或 Master LocalStorage)"]
 
     subgraph MasterHost["CI Master (单进程 FastAPI + SQLite WAL)"]
@@ -18,34 +20,34 @@ flowchart LR
         Guard["Policy v4 毫秒级预检"]
         Sched["调度器 / 租约回收 / Outbox / Merge Train"]
         DB["SQLite WAL (5+1 表)"]
-        Git["bare proof-repo.git"]
+        Git["bare proof-repo.git (含 Commit Pin)"]
     end
 
     subgraph Workers["Zero-Git Worker 集群 (纯出站 HTTPS)"]
-        WStd["standard Workers\n(e.g. 4C16G)"]
-        WHvy["grh Workers\n(e.g. 12C48G)"]
-        LCache["宿主机共享 LRU .olean 缓存\n+ 只读 Base Snapshot"]
+        WStmt["statement Worker\n(4C / 16G + goal-env)"]
+        WGrh["grh Workers\n(16C / 64G+64G zram)"]
+        LCache["宿主机共享 LRU 缓存\n(0ms 硬链接 + 只读 Base/Goal-Env)"]
     end
 
-    Web -->|"POST /ci/v2/jobs (multipart)\nGET status/log · POST cancel"| API
+    Web -->|"POST /ci/v4/jobs (multipart)\nGET status/log · POST cancel"| API
     Sched -->|"HMAC-SHA256 Outbox\n/events & /archived"| Web
     Admin -->|"HTTP/HTTPS"| API
     Sched <-->|"轮询 main / 提 PR 合入"| GH
     API <-->|"预签名 URL / 元数据"| Obj
 
-    WStd -->|"Bearer JWT (7 REST 端点)"| API
-    WHvy -->|"Bearer JWT (7 REST 端点)"| API
-    WStd -.->|"短期预签名直传 GET/PUT"| Obj
-    WHvy -.->|"短期预签名直传 GET/PUT"| Obj
-    WStd --- LCache
-    WHvy --- LCache
+    WStmt -->|"Bearer JWT (7 REST 端点)"| API
+    WGrh -->|"Bearer JWT (7 REST 端点)"| API
+    WStmt -.->|"短期预签名直传 GET/PUT"| Obj
+    WGrh -.->|"短期预签名直传 GET/PUT"| Obj
+    WStmt --- LCache
+    WGrh --- LCache
 ```
 
 ### 核心设计原则
 
-1. **控制面与执行面彻底解耦**：Web 只感知作业提交、阶段、裁决与归档；Worker 仅面向 Master 通信，无 Git/GitHub 凭据、无 OSS 密钥、无公网入站端口。
-2. **无状态 Worker 鉴权**：HS256 JWT 内嵌 `sub`（`worker_id`）、`tier`、`trust`、`jti`、`exp`。`v1` 严格拒收 `trust="untrusted"`，Master 校验零查库。
-3. **单一真相源（Zero Overlay）**：所有允许被外部引用的社区模块必须已合入主仓 `main`；Master 定时扫描 `proof-repo.git` 内存构建社区模块图与 SHA-256 快照。
+1. **控制面与执行面彻底解耦**：Web 只感知作业提交、阶段、裁决与归档；Worker 仅面向 Master 通信，无 Git/GitHub 凭据、无 OSS 密钥、无公网入站端口；Master 重启 `< 2s` 且不中断在跑任务。
+2. **无状态 Worker 鉴权**：HS256 JWT 内嵌 `sub`（`worker_id`）、`tier`、`trust`、`jti`、`exp`。`v1` 严格拒收 `trust="untrusted"`，支持 5 分钟热接入外部按量/高校支援节点。
+3. **单一真相源 + Commit SHA Pinning**：所有允许被外部引用的社区模块必须已合入主干 `main`；作业入队时在 `proof-repo.git` 通过 `refs/goldbach-ci/pins/<sha>`（带内存去重 + `asyncio.to_thread` 异步执行）锁定提交，避免浅克隆推进导致冷源码漂移，任务结束后由 hygiene loop 自动回收 pin。
 
 ---
 
@@ -84,17 +86,19 @@ Worker 收到 `verify_proof` / `refute` 租约后，按严格隔离的五段预�
 2. **归责准确**：下载超时（`cache_fetch_timeout`）与冷依赖补编失败/OOM/超时（`dep_compile_*`）统一记为 `verdict="error"`；只有用户自身提交导致的编译失败/超时/OOM 或 Leck 核验失败才判 `verdict="rejected"`。
 3. **局部自愈**：即使冷依赖补编中途超时/失败，或后续用户提交本身被 `rejected`，冷依赖阶段已成功编出的官方模块 `.olean` 仍会写入宿主机共享缓存并获准上传远端缓存，加速后续作业。
 
-### 推荐档位配额对比
+### 推荐档位配额对比（`v4.2.8` 生产对齐）
 
-| 参数 | 生产 `standard` | 生产 `grh` | 小机冒烟 `standard` | 小机冒烟 `grh` |
-| --- | --- | --- | --- | --- |
-| `cpus` | `4` | `12` | `1` | `2` |
-| `memory_mb` | `16384` (16 GiB) | `49152` (48 GiB) | `4096` (4 GiB) | `8192` (8 GiB) |
-| `cache_fetch_timeout_s` | `120s` | `300s` | `60s` | `120s` |
-| `dep_compile_timeout_s` | `900s` | `1800s` | `300s` | `600s` |
-| `compile_timeout_s` | `900s` | `3600s` | `300s` | `600s` |
-| `replay_timeout_s` | `600s` | `4500s` | `300s` | `600s` |
-| `job_timeout_s` | `2700s` | `10800s` | `1020s` | `2040s` |
+| 参数 | 生产 `statement` | 生产 `standard` | 生产 `grh` |
+| --- | --- | --- | --- |
+| `cpus` | `4` | `8` | `16` |
+| `memory_mb` (+ `zram`) | `16384` (16 GiB) | `32768` (+ 32 GiB zram) | `65536` (+ 64 GiB zram = 128 GiB) |
+| `cache_fetch_timeout_s` | `120s` | `300s` | `300s` |
+| `dep_compile_timeout_s` | `600s` | `5400s` (90m) | `5400s` (90m) |
+| `compile_timeout_s` | `300s` | `7200s` (120m) | `10800s` (180m) |
+| `replay_timeout_s` | `300s` | `7200s` (120m) | `10800s` (180m) |
+| `statement_timeout_s` | `120s` | `120s` | `120s` |
+| `job_timeout_s` | `900s` (15m) | `21600s` (6h) | `28800s` (8h) |
+| `fsize_mb` | `512` | `1024` | `1024` |
 
 ---
 
@@ -114,17 +118,25 @@ cache_key = sha256(
 - **同机共享**：同宿主机上多个 `goldbach-ci-worker@<id>` 共享同一个 `cache_dir`（原子写 + 硬链接/复制 + LRU 清理），冷编一次全机受益。
 - **跨机同步**：开启 `cache.remote_sync = true` 时，Master 统一索引 `cache_objects` 并签发 OSS 或 LocalStorage 预签名直传 URL。
 
-### 4.2 纯 `lean` DAG 并发编译 + `leck match` 重放
+### 4.2 纯 `lean` DAG 并发编译 + `leck` 内核重放与题面核验
 
-- **编译阶段（`DagCompiler`）**：不启动 `lake`，直接根据 Master 预检产出的 `submission_dag` / `external_dag` 动态维护入度表，并发度 `min(max_parallel_modules, floor(limits.cpus))`，调用 `lean --threads=1 -DautoImplicit=false -DrelaxedAutoImplicit=false -o <out.olean> <src.lean>`。
-- **核验阶段（`LeckRunner`）**：调用 `leck match +<module> --no-build --theorem <module> --expect <stmt> --artifact-dir <store> --json`（存在 `ResearchSupport.Defs` 时自动追加 `--context +ResearchSupport.Defs`），共享只读 Mathlib/Base 快照，峰值内存远低于传统 CheckLemma。
+- **编译阶段（`DagCompiler`）**：不启动 `lake`，按 `submission_dag` / `external_dag` 动态维护拓扑入度表，严格执行 `j × t <= cpu_cap`，默认从 `8j2t` 起步（支持用户通过 `compile_profile` 主动申报上限）；遇 cgroup OOM 时保留已编完 `.olean` 沿 **`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`** 自动退避续编。用户提交强制 `-DautoImplicit=false -DrelaxedAutoImplicit=false --tstack=400000`；官方历史依赖阶段（`is_dependency_phase=True`）对齐主仓 `lakefile.toml` 编译参数。
+- **证明重放（`LeckRunner`）**：调用 `leck verify` / `leck match`（独立 Rust 内核重放器，内置 `4j1t → 2j1t → 1j1t` 重放 OOM 退避），支持共享只读基础库快照与 `0ms` 本地硬链接复用。
+- **题面核验（`leck v0.4.0` `leck goal` + `goal-env` 快照）**：纯基础库题面优先走 `statement` 档位从共享只读 Mathlib `goal-env` 快照秒级恢复；带社区 `Conjectures.*` 依赖的题面自动路由到 `grh`/`standard` 补编依赖后再核验。宿主机通过 `goal-env/.warm.lock`（`fcntl.flock`）与 `0ms` marker 快路径防止同机多节点预热惊群。
 
-### 4.3 Linux `systemd-run --scope` 沙箱隔离
+### 4.3 Linux `systemd-run` 沙箱与 `zstd zram` 双层护栏
 
-生产环境（`sandbox = "systemd"`）每次调用 `lean` 或 `leck` 均在瞬态 cgroup v2 scope 中执行：
-- 非特权用户 `goldbach-sandbox`（无网络权限 `PrivateNetwork=yes`、只读挂载底座快照）。
-- 硬限制：`CPUQuota`、`MemoryMax`、`MemorySwapMax=0`（禁 Swap 防抖动）、`TasksMax=256`、`LimitFSIZE`。
-- 触发 cgroup OOM（exit code `137` / `MemoryEvents`）时精确识别并标记 `oom_killed`。
+生产环境（`sandbox = "systemd"`）每次调用 `lean` 或 `leck` 均由内核原生瞬态 unit 拉起：
+- 非特权用户 `goldbach-sandbox`（`PrivateNetwork=yes`、`ProtectSystem=strict`、精确 `ReadOnlyPaths`/`ReadWritePaths`）。
+- **单容器硬限**：`CPUQuota`、`MemoryMax`（GRH `64 GiB`）、`MemorySwapMax`（接入 `zstd zram` 气囊，GRH `64 GiB`，单槽总计可扛 **`128 GiB`** 尖峰）、`LimitSTACK=512 MiB`、`TasksMax=4096`、`LimitCORE=0`、`LimitFSIZE`。
+- **宿主机总护栏（`goldbach-ci-workers.slice`）**：`MemoryHigh=205G` / `MemoryMax=230G` / `MemorySwapMax=448G`，配合 768 GiB 纯内存 `zstd zram`（实测 ~2.6× 压缩比）与 0B 磁盘 swap 兜底，保护 OS 与 Master 永不失联。
+- 触发 cgroup OOM（exit code `137` / `MemoryEvents`）时精确识别并进入退避阶梯，仅在 `1j1t` 仍 OOM 时判 `oom_killed`。
+
+### 4.4 零中断升级与日志持久化（`v4.2.7` / `v4.2.8`）
+
+- **混跑版本门控**：Master `lease_next_job` 派发 `check_statement` 时校验 `worker_version >= 4.2.6` 且 `leck_version >= 0.4.0`，防止滚动升级期间旧 Worker 误领新版题面任务。
+- **本地磁盘漂移自动优雅重启**：Worker 启用 `auto_restart_on_upgrade = true` 后，仅检测本机磁盘 `goldbach_ci/__init__.py` `__version__` 或 `worker.toml` `leck_bin` 变更，发现升级后优雅完成在跑任务再交由 systemd 5 秒拉起新版；外部未更新磁盘的支援节点绝不会陷入重启死循环。
+- **永久日志留存**：`log_retention_days = 0`（默认）永久保留所有作业 `.log` 与 SQLite `jobs` / `job_metrics` 遥测记录。
 
 ---
 
