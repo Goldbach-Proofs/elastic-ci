@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.2 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.3 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.2"
-        assert __version__ == "4.2.2"
+        assert body["service_version"] == "4.2.3"
+        assert __version__ == "4.2.3"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -535,3 +535,133 @@ async def test_public_jobs_sort_by_points_and_time_filter(tmp_path) -> None:
         r_old = await client.get("/api/public/v1/jobs?sort=created_asc")
         assert r_old.status_code == 200
         assert [it["job_id"] for it in r_old.json()["items"]] == ["job_low", "job_none", "job_high", "job_mid"]
+
+
+@pytest.mark.asyncio
+async def test_route_all_to_grh_preserves_statement_tier(tmp_path: Path) -> None:
+    from goldbach_ci.shared.protocol import ResourceLimits, TrustLevel
+
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+        route_all_to_grh=True,
+    )
+    cfg.ensure_runtime_secrets()
+    # Remove `standard` from configured tiers to verify legacy `tier="standard"` still routes cleanly to `grh`.
+    cfg.tiers.pop("standard", None)
+    cfg.tiers["statement"] = ResourceLimits(
+        cpus=2.0,
+        memory_mb=8192,
+        cache_fetch_timeout_s=60,
+        dep_compile_timeout_s=120,
+        compile_timeout_s=120,
+        replay_timeout_s=120,
+        job_timeout_s=300,
+        fsize_mb=256,
+    )
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    stmt = "1 + 1 = 2"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        # 1. verify_proof with legacy tier="standard" routes to `grh`
+        mod = "Conjectures.Goldbach.AllGrhTest"
+        entry = "lean/Conjectures/Goldbach/AllGrhTest.lean"
+        bundle = _make_tar_gz({entry: f"import Mathlib\ntheorem {mod} : 1 + 1 = 2 := rfl\n"})
+        r_proof = await client.post(
+            "/ci/v4/jobs",
+            data={
+                "meta": json.dumps(
+                    {
+                        "job_id": "v4-all-grh-proof",
+                        "task_id": "L-goldbach-all-grh-1",
+                        "kind": "verify_proof",
+                        "tier": "standard",
+                        "module": mod,
+                        "entry_file": entry,
+                        "frozen_statement": stmt,
+                        "statement_sha256": sha256_text(stmt),
+                        "submitter": "alice",
+                        "submitted_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+            },
+            files={"bundle": ("bundle.tar.gz", bundle, "application/gzip")},
+            headers=web_hdr,
+        )
+        assert r_proof.status_code == 202, r_proof.text
+        assert r_proof.json()["tier"] == "grh"
+
+        # 2. check_statement falls back to `grh` when no statement worker is online
+        r_stmt_fb = await client.post(
+            "/ci/v4/jobs",
+            data={
+                "meta": json.dumps(
+                    {
+                        "job_id": "v4-all-grh-stmt-fb",
+                        "task_id": "L-goldbach-all-grh-2",
+                        "kind": "check_statement",
+                        "tier": "standard",
+                        "module": "Conjectures.Goldbach.AllGrhStmt1",
+                        "frozen_statement": stmt,
+                        "statement_sha256": sha256_text(stmt),
+                        "statement_imports": ["Mathlib"],
+                        "submitter": "setter",
+                        "submitted_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+            },
+            headers=web_hdr,
+        )
+        assert r_stmt_fb.status_code == 202, r_stmt_fb.text
+        assert r_stmt_fb.json()["tier"] == "grh"
+
+        # 3. Once a statement worker is online, check_statement still routes to `statement`
+        from goldbach_ci.shared.protocol import WorkerHeartbeatRequest, WorkerJwtClaims
+
+        app.state.store.record_heartbeat(
+            WorkerJwtClaims(sub="stmt-1", trust=TrustLevel.TRUSTED, tier="statement", jti="jti-stmt-1", iat=0, exp=9999999999),
+            WorkerHeartbeatRequest(
+                worker_id="stmt-1",
+                lean_version="4.36.0",
+                leck_version="0.3.6",
+                base_snapshot_id="abc12345",
+                cpu_cores=2,
+                cpu_pct=0.0,
+                mem_used_mb=100,
+                mem_total_mb=8192,
+                disk_free_gb=50.0,
+                hostname="ci-host",
+                worker_version="4.2.3",
+            ),
+            lease_timeout_s=cfg.lease_timeout_s,
+        )
+        r_stmt = await client.post(
+            "/ci/v4/jobs",
+            data={
+                "meta": json.dumps(
+                    {
+                        "job_id": "v4-all-grh-stmt-ok",
+                        "task_id": "L-goldbach-all-grh-3",
+                        "kind": "check_statement",
+                        "tier": "standard",
+                        "module": "Conjectures.Goldbach.AllGrhStmt2",
+                        "frozen_statement": stmt,
+                        "statement_sha256": sha256_text(stmt),
+                        "statement_imports": ["Mathlib"],
+                        "submitter": "setter",
+                        "submitted_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+            },
+            headers=web_hdr,
+        )
+        assert r_stmt.status_code == 202, r_stmt.text
+        assert r_stmt.json()["tier"] == "statement"

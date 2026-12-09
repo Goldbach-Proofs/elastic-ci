@@ -342,7 +342,8 @@ def create_app(
             return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
 
         if parsed.tier not in cfg.tiers:
-            return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
+            if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
+                return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
         try:
             norm_compile_profile = normalize_compile_profile(parsed.compile_profile)
         except ValueError as exc:
@@ -413,7 +414,9 @@ def create_app(
             uses_grh = uses_grh or guard.uses_grh
 
         # Auto-route check_statement to dedicated `statement` tier when configured & online,
-        # falling back safely to standard/grh if no statement worker is available.
+        # falling back safely to grh/standard if no statement worker is available.
+        # When `route_all_to_grh` is enabled (or `uses_grh` is True), route all proof/refute
+        # jobs (and check_statement fallback) directly to `grh_tier`.
         effective_tier = parsed.tier
         if (
             parsed.kind == "check_statement"
@@ -421,7 +424,7 @@ def create_app(
             and master_store.has_online_worker(cfg.statement_tier)
         ):
             effective_tier = cfg.statement_tier
-        elif uses_grh and cfg.grh_tier in cfg.tiers:
+        elif (cfg.route_all_to_grh or uses_grh) and cfg.grh_tier in cfg.tiers:
             effective_tier = cfg.grh_tier
 
         guard_ms = int((time.monotonic() - t0) * 1000)
