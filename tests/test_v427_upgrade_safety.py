@@ -328,12 +328,52 @@ def test_local_upgrade_drift_prevents_external_worker_crash_loop(tmp_path: Path)
         'leck_worker_bin = "/opt/leck-0.3.6/bin/leck-worker"\n',
         encoding="utf-8",
     )
-    fake_init.write_text('__version__ = "4.2.8"\n', encoding="utf-8")
+    fake_init.write_text('__version__ = "9.9.9"\n', encoding="utf-8")
     reason_ver = agent._detect_local_upgrade_drift()
-    assert reason_ver is not None and "4.2.8" in reason_ver
+    assert reason_ver is not None and "9.9.9" in reason_ver
     assert agent._check_local_upgrade_drift() is True
     assert agent._stop.is_set() is True
 
     # 3. Disabling auto_restart_on_upgrade suppresses drift
     cfg.auto_restart_on_upgrade = False
     assert agent._detect_local_upgrade_drift() is None
+
+
+def test_permanent_log_retention_when_zero(tmp_path: Path) -> None:
+    """log_retention_days = 0 retains job logs permanently; >0 prunes only expired logs."""
+    import time
+
+    from goldbach_ci.master.scheduler import MasterRuntime
+    from goldbach_ci.master.storage import LocalStorage
+    from goldbach_ci.shared.config import MasterConfig
+
+    logs_dir = tmp_path / "logs"
+    jobs_dir = logs_dir / "jobs"
+    jobs_dir.mkdir(parents=True)
+    old_log = jobs_dir / "old.log"
+    new_log = jobs_dir / "new.log"
+    old_log.write_text("ancient log\n", encoding="utf-8")
+    new_log.write_text("fresh log\n", encoding="utf-8")
+    ancient = time.time() - 365 * 86400
+    os.utime(old_log, (ancient, ancient))
+
+    cfg = MasterConfig(db_path=str(tmp_path / "m.sqlite"), logs_dir=str(logs_dir), log_retention_days=0)
+    assert MasterConfig().log_retention_days == 0
+    store = MasterStore(tmp_path / "m.sqlite", logs_dir)
+    try:
+        storage = LocalStorage(tmp_path / "storage", "http://127.0.0.1:8780", "secret")
+        repo = ProofRepoManager(GitHubSyncConfig(enabled=False))
+        rt = MasterRuntime(cfg, store, storage, repo)
+
+        # log_retention_days=0 -> never deletes even 1-year-old logs
+        assert rt.prune_expired_logs() == 0
+        assert old_log.is_file()
+        assert new_log.is_file()
+
+        # Positive log_retention_days -> prunes only expired log
+        cfg.log_retention_days = 30
+        assert rt.prune_expired_logs() == 1
+        assert not old_log.exists()
+        assert new_log.is_file()
+    finally:
+        store.close()
