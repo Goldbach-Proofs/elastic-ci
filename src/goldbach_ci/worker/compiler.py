@@ -66,7 +66,11 @@ def build_effective_ladder(
     out: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for j, t in source:
-        rung = (max(1, min(int(j), job_cap)), max(1, min(int(t), thread_cap)))
+        eff_t = max(1, min(int(t), thread_cap))
+        # In default auto mode, keep j * t <= cpu_cap so 8C standard workers start at 4j/2t
+        # (no 2x thread oversubscription) while 16C GRH workers start at 8j/2t.
+        per_rung_j_cap = job_cap if norm_profile is not None else max(1, min(job_cap, cpu_cap // eff_t))
+        rung = (max(1, min(int(j), per_rung_j_cap)), eff_t)
         if rung not in seen:
             seen.add(rung)
             out.append(rung)
