@@ -141,6 +141,7 @@ class ProofRepoManager:
         self._snapshot = MainGraphSnapshot(main_sha=None, community_graph={}, module_sha256={})
         self._static_blobs: dict[str, bytes] | None = None
         self._static_history: dict[str, dict[str, bytes]] = {}
+        self._pinned_shas: set[str] = set()
         self._uid_cache: dict[str, int] = {}
         self._app_auth: GitHubAppAuth | None = (
             GitHubAppAuth(
@@ -187,11 +188,18 @@ class ProofRepoManager:
         with self._lock:
             if self._static_blobs is not None:
                 return sha in self._static_history
+            if sha in self._pinned_shas:
+                return True
         if not self.cfg.enabled or not (self.git_dir / "HEAD").is_file():
             return False
         with self._git_lock:
+            with self._lock:
+                if sha in self._pinned_shas:
+                    return True
             try:
                 self._run_git(["update-ref", f"{PIN_REF_PREFIX}{sha}", sha], timeout=30)
+                with self._lock:
+                    self._pinned_shas.add(sha)
                 return True
             except RuntimeError as exc:
                 LOG.warning("Failed to pin commit %s in %s: %s", sha[:12], self.git_dir, exc)
@@ -223,6 +231,8 @@ class ProofRepoManager:
                     continue
                 try:
                     self._run_git(["update-ref", "-d", ref], timeout=30)
+                    with self._lock:
+                        self._pinned_shas.discard(sha)
                     pruned += 1
                 except RuntimeError as exc:
                     LOG.warning("Failed to prune commit pin %s: %s", ref, exc)

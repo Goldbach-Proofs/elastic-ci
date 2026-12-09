@@ -239,6 +239,8 @@ class WorkerConfig(BaseModel):
     base_dir: str = "/var/lib/goldbach-ci-v4/base"
     goal_env_dir: str = "/var/lib/goldbach-ci-v4/goal-env"
     auto_warm_goal_env: bool = True
+    auto_restart_on_upgrade: bool = True
+    config_path: str = Field(default="", exclude=True)
     max_cache_gb: float = 500.0
     min_free_disk_gb: float = 5.0
 
@@ -277,6 +279,8 @@ class WorkerConfig(BaseModel):
         if config_path is not None:
             raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
         cfg = cls.model_validate(raw)
+        if config_path is not None:
+            cfg.config_path = str(config_path.resolve())
 
         if os.environ.get("CI_MASTER_URL"):
             cfg.master_url = os.environ["CI_MASTER_URL"].strip()
@@ -298,6 +302,13 @@ class WorkerConfig(BaseModel):
             cfg.goal_env_dir = os.environ["CI_WORKER_GOAL_ENV_DIR"].strip()
         if os.environ.get("CI_WORKER_AUTO_WARM_GOAL_ENV"):
             cfg.auto_warm_goal_env = os.environ["CI_WORKER_AUTO_WARM_GOAL_ENV"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        if os.environ.get("CI_WORKER_AUTO_RESTART_ON_UPGRADE"):
+            cfg.auto_restart_on_upgrade = os.environ["CI_WORKER_AUTO_RESTART_ON_UPGRADE"].strip().lower() not in (
                 "0",
                 "false",
                 "no",
