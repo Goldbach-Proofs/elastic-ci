@@ -31,8 +31,8 @@ FORWARDED_ENV_KEYS = (
     "HOME",
 )
 
-# 128 MiB stack ceiling (lazily demand-paged on Linux: untouched pages cost 0 RSS)
-DEFAULT_STACK_LIMIT_BYTES = 128 * 1024 * 1024
+# 512 MiB stack ceiling (lazily demand-paged on Linux: untouched pages cost 0 RSS, supports Lean --tstack=400000)
+DEFAULT_STACK_LIMIT_BYTES = 512 * 1024 * 1024
 
 
 @dataclass

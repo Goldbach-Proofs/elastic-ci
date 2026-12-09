@@ -435,22 +435,22 @@ def test_streaming_leck_bundle_export_and_combined_hash(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_128m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sandbox must raise LimitSTACK to 128 MiB (avoiding 8 MiB systemd default) and Lean uses --tstack=131072."""
+async def test_512m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandbox must raise LimitSTACK to 512 MiB and Lean uses --tstack=400000."""
     from goldbach_ci.worker import sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod.platform, "system", lambda: "Linux")
     runner = sandbox_mod.SandboxRunner(mode="systemd", sandbox_user="goldbach-sandbox")
     limits = ResourceLimits(cpus=16.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
     cmd, _ = runner.build_command(
-        ["lean", "--tstack=131072", "Foo.lean"],
+        ["lean", "--tstack=400000", "Foo.lean"],
         cwd=tmp_path,
         env={"RUST_MIN_STACK": "134217728"},
         limits=limits,
         readonly_paths=[],
         readwrite_paths=[tmp_path],
     )
-    assert f"--property=LimitSTACK={128 * 1024 * 1024}" in cmd
+    assert f"--property=LimitSTACK={512 * 1024 * 1024}" in cmd
     assert "--property=TasksMax=4096" in cmd
     assert "--property=LimitCORE=0" in cmd
     assert "--setenv=RUST_MIN_STACK=134217728" in cmd
@@ -476,7 +476,44 @@ async def test_128m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeyp
         log_fn=lambda _: None,
     )
     assert res.ok is True
-    assert captured_cmds and "--tstack=131072" in captured_cmds[0]
+    assert captured_cmds and "--tstack=400000" in captured_cmds[0]
+    assert "-DautoImplicit=false" in captured_cmds[0]
+    assert "-DrelaxedAutoImplicit=false" in captured_cmds[0]
+
+    # Official historical dependency cold-compile matches lakefile.toml Conjectures defaults
+    captured_cmds.clear()
+    res_dep = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=lambda _: None,
+        is_dependency_phase=True,
+    )
+    assert res_dep.ok is True
+    assert captured_cmds and "--tstack=400000" in captured_cmds[0]
+    assert "-DautoImplicit=false" not in captured_cmds[0]
+    assert "-DrelaxedAutoImplicit=false" not in captured_cmds[0]
+
+
+def test_extract_lean_error_diag_preserves_errors_over_trailing_warnings() -> None:
+    from goldbach_ci.worker.compiler import _extract_lean_error_diag
+
+    warnings = "\n".join(
+        f"/work/Foo.lean:{20000 + i}:10: warning: `if_pos` has been deprecated: Use `ite_eq_left` instead"
+        for i in range(120)
+    )
+    combined = (
+        "/work/Foo.lean:100:5: warning: unused variable\n"
+        "/work/Foo.lean:4321:12: error: unknown identifier `n`\n"
+        "  in theorem bar\n"
+        + warnings
+    )
+    diag = _extract_lean_error_diag(combined, returncode=1, limit=2000)
+    assert "error: unknown identifier `n`" in diag
+    assert "in theorem bar" in diag
+    assert len(diag) <= 2000
 
 
 def test_sandbox_slice_and_swap_cushion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
