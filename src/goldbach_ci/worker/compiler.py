@@ -96,6 +96,51 @@ class DagCompileResult:
     final_profile: tuple[int, int] = (1, 1)
 
 
+def _extract_lean_error_diag(combined: str, returncode: int, limit: int = 2000) -> str:
+    """Extract high-signal error lines from Lean compiler output so trailing warnings cannot drown errors."""
+    if not combined:
+        return f"lean exited {returncode}"
+    if len(combined) <= limit:
+        return combined
+    lines = combined.splitlines()
+    error_indices: list[int] = []
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        if (
+            ": error:" in low
+            or low.startswith("error:")
+            or "deterministic timeout" in low
+            or "maximum recursion depth" in low
+            or "internal exception" in low
+            or "panic" in low
+        ):
+            error_indices.append(idx)
+    if not error_indices:
+        return combined[-limit:]
+
+    selected: list[str] = []
+    seen: set[int] = set()
+    used_len = 0
+    for idx in error_indices:
+        # Include the error line and up to 5 context lines (stop before next warning/error header)
+        end = min(len(lines), idx + 6)
+        for j in range(idx, end):
+            if j in seen:
+                continue
+            if j > idx and (": warning:" in lines[j].lower() or ": info:" in lines[j].lower()):
+                break
+            line = lines[j]
+            add_len = len(line) + (1 if selected else 0)
+            if used_len + add_len > limit:
+                if not selected:
+                    return line[:limit]
+                return "\n".join(selected)
+            seen.add(j)
+            selected.append(line)
+            used_len += add_len
+    return "\n".join(selected) if selected else combined[-limit:]
+
+
 class DagCompiler:
     """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
 
@@ -242,14 +287,23 @@ class DagCompiler:
                 cmd = [
                     self.lean_bin,
                     f"-j{_eff_t}",
-                    "--tstack=131072",
+                    "--tstack=400000",
                     f"--root={src_root}",
-                    "-DautoImplicit=false",
-                    "-DrelaxedAutoImplicit=false",
-                    "-o",
-                    str(olean_file),
-                    str(src_file),
                 ]
+                if not is_dependency_phase:
+                    cmd.extend(
+                        [
+                            "-DautoImplicit=false",
+                            "-DrelaxedAutoImplicit=false",
+                        ]
+                    )
+                cmd.extend(
+                    [
+                        "-o",
+                        str(olean_file),
+                        str(src_file),
+                    ]
+                )
                 res = await self.sandbox.run(
                     cmd,
                     cwd=src_root,
@@ -299,7 +353,7 @@ class DagCompiler:
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
-                    diag = (combined or f"lean exited {res.returncode}")[-2000:]
+                    diag = _extract_lean_error_diag(combined, res.returncode, limit=2000)
                     log_fn(
                         f"[FAIL] ERR  {mod}  wall={res.wall_s:.2f}s  "
                         f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)}  "
