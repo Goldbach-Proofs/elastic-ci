@@ -339,6 +339,7 @@ class WorkerHeartbeatResponse(BaseModel):
     cancel_jobs: list[str] = Field(default_factory=list)
     drain: bool = False
     target_base_snapshot: BaseSnapshotRef | None = None
+    master_version: str = ""
 
 
 class WorkerLeaseRequest(BaseModel):

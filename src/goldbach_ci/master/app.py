@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -481,7 +482,7 @@ def create_app(
             effective_tier = cfg.grh_tier
 
         if target_main_sha:
-            master_repo.pin_commit(target_main_sha)
+            await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
 
         guard_ms = int((time.monotonic() - t0) * 1000)
         row, created = master_store.create_job(
@@ -606,6 +607,7 @@ def create_app(
             cancel_jobs=cancel_jobs,
             drain=drain,
             target_base_snapshot=target_snap,
+            master_version=__version__,
         )
 
     @app.post("/api/worker/v1/jobs/lease")

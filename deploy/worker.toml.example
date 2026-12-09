@@ -5,9 +5,11 @@ work_dir = "/var/lib/goldbach-ci-v4/work"
 # 同机多个 Worker 指向同一个共享缓存目录，编译好的 .olean/.leck.tar.gz 0ms 互相复用
 cache_dir = "/var/lib/goldbach-ci-v4/cache"
 base_dir = "/var/lib/goldbach-ci-v4/base"
-# 同机共享只读题面环境快照目录（宿主机启动时自动 `leck goal warm` 预热一次，题面沙箱严格只读挂载）
+# 同机共享只读题面环境快照目录（宿主机启动时自动 `leck goal warm` 预热一次，同机多节点通过 flock 去重防惊群）
 goal_env_dir = "/var/lib/goldbach-ci-v4/goal-env"
 auto_warm_goal_env = true
+# 检测到本机磁盘包版本或 worker.toml 的 leck 路径变更时，跑完当前单自动优雅退场交由 systemd 拉起新版（未更新磁盘的外部节点绝不循环重启）
+auto_restart_on_upgrade = true
 # 预留 >= 250 GiB 容纳硬链接复用的老缓存与增量产物（避免首次 LRU 淘汰预热缓存）
 max_cache_gb = 500.0
 min_free_disk_gb = 10.0

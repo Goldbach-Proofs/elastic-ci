@@ -7,16 +7,20 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+import goldbach_ci as _goldbach_ci_pkg
 
 from .. import __version__
 from ..shared.config import WorkerConfig
@@ -73,6 +77,26 @@ def _worker_id_from_jwt(token: str) -> str:
         except Exception:
             pass
     return f"pid{os.getpid()}"
+
+
+_DISK_VERSION_RE = re.compile(r'^\s*__version__\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+
+
+def _read_disk_package_version(init_path: Path | None = None) -> str:
+    """Read `__version__` directly from the installed `goldbach_ci/__init__.py` on disk."""
+    target = init_path
+    if target is None:
+        pkg_file = getattr(_goldbach_ci_pkg, "__file__", None)
+        if not pkg_file:
+            return ""
+        target = Path(pkg_file).resolve()
+    try:
+        if not target.is_file():
+            return ""
+        m = _DISK_VERSION_RE.search(target.read_text(encoding="utf-8"))
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
 
 
 def _detect_leck_version(leck_bin: str) -> str:
@@ -142,6 +166,46 @@ class WorkerAgent:
         self._target_snapshot: BaseSnapshotRef | None = None
         self._base_snapshot_id: str | None = self._read_local_snapshot_id()
         self._warm_task: asyncio.Task[None] | None = None
+        self._package_init_path: Path | None = (
+            Path(_goldbach_ci_pkg.__file__).resolve() if getattr(_goldbach_ci_pkg, "__file__", None) else None
+        )
+
+    def _detect_local_upgrade_drift(self) -> str | None:
+        """Detect on-disk package or worker.toml leck binary upgrades without looping external nodes.
+
+        Only triggers when the *local disk* differs from the currently running process, so an
+        external worker whose disk has not been upgraded yet will NEVER crash-loop.
+        """
+        if not self.cfg.auto_restart_on_upgrade or self.cfg.mock_executor:
+            return None
+        disk_ver = _read_disk_package_version(self._package_init_path)
+        if disk_ver and disk_ver != __version__:
+            return f"installed package upgraded on disk ({__version__} -> {disk_ver})"
+        cfg_path = Path(self.cfg.config_path) if self.cfg.config_path else None
+        if cfg_path is not None and cfg_path.is_file():
+            try:
+                raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            if not os.environ.get("CI_WORKER_LECK_BIN"):
+                disk_leck = str(raw.get("leck_bin") or "").strip()
+                if disk_leck and disk_leck != self.cfg.leck_bin:
+                    return f"worker.toml leck_bin updated ({self.cfg.leck_bin} -> {disk_leck})"
+            if not os.environ.get("CI_WORKER_LECK_WORKER_BIN"):
+                disk_lw = str(raw.get("leck_worker_bin") or "").strip()
+                if disk_lw and disk_lw != self.cfg.leck_worker_bin:
+                    return f"worker.toml leck_worker_bin updated ({self.cfg.leck_worker_bin} -> {disk_lw})"
+        return None
+
+    def _check_local_upgrade_drift(self) -> bool:
+        if self._stop.is_set():
+            return False
+        reason = self._detect_local_upgrade_drift()
+        if reason is None:
+            return False
+        LOG.info("Local upgrade drift detected (%s); scheduling graceful restart after active job", reason)
+        self.request_graceful_stop()
+        return True
 
     def _read_local_snapshot_id(self) -> str | None:
         marker = self.base_dir / "SNAPSHOT_ID"
@@ -172,6 +236,8 @@ class WorkerAgent:
         self._maybe_start_goal_env_warm()
         try:
             while not self._stop.is_set():
+                if self._check_local_upgrade_drift():
+                    break
                 if self._drain:
                     await self._sleep(2.0)
                     continue
@@ -284,6 +350,7 @@ class WorkerAgent:
         # cancels this task in its finally block.
         while True:
             try:
+                self._check_local_upgrade_drift()
                 resp = await self.send_heartbeat_once()
                 if resp is None:
                     # Fatal auth rejection (401/403) already set self._stop.
@@ -294,6 +361,8 @@ class WorkerAgent:
 
     async def run_one_job(self, *, wait_s: int = 20) -> bool:
         """Long-poll for one job and execute it end-to-end. Returns True if a job ran."""
+        if self._stop.is_set():
+            return False
         req = WorkerLeaseRequest(
             base_snapshot_id=self._base_snapshot_id,
             max_cpus=self.cfg.max_cpus,

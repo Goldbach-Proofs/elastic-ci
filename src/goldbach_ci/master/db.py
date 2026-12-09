@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -204,6 +205,31 @@ CREATE TABLE IF NOT EXISTS kv_state (
     updated_at        TEXT NOT NULL
 );
 """
+
+
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+MIN_STATEMENT_WORKER_VERSION = (4, 2, 6)
+MIN_STATEMENT_LECK_VERSION = (0, 4, 0)
+
+
+def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    m = _SEMVER_RE.match(raw)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def _worker_supports_v426_statement(worker_version: str | None, leck_version: str | None) -> bool:
+    """Gate `check_statement` jobs so pre-4.2.6 / pre-leck-0.4.0 workers never false-reject them."""
+    wv = _parse_semver_tuple(worker_version)
+    if wv is not None and wv < MIN_STATEMENT_WORKER_VERSION:
+        return False
+    lv = _parse_semver_tuple(leck_version)
+    if lv is not None and lv < MIN_STATEMENT_LECK_VERSION:
+        return False
+    return True
 
 
 def utc_now() -> datetime:
@@ -412,6 +438,13 @@ class MasterStore:
             ).fetchall()
             return {str(r["target_main_sha"]) for r in rows}
 
+    def is_worker_draining(self, worker_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT drain_requested FROM workers WHERE worker_id = ?", (worker_id,)
+            ).fetchone()
+            return bool(row and row["drain_requested"])
+
     def lease_next_job(
         self,
         *,
@@ -427,12 +460,19 @@ class MasterStore:
         now_ts = time.time()
         now_iso = utc_iso()
         with self._lock:
-            # Check worker drain state first
+            # Check worker drain state & version capability first
             wrow = self._conn.execute(
-                "SELECT drain_requested FROM workers WHERE worker_id = ?", (worker_id,)
+                "SELECT drain_requested, worker_version, leck_version FROM workers WHERE worker_id = ?",
+                (worker_id,),
             ).fetchone()
             if wrow and wrow["drain_requested"]:
                 return None
+
+            can_run_stmt = (
+                _worker_supports_v426_statement(wrow["worker_version"], wrow["leck_version"])
+                if wrow is not None
+                else True
+            )
 
             target_snap = self.get_kv("target_base_snapshot_id")
             if target_snap and base_snapshot_id != target_snap:
@@ -440,6 +480,17 @@ class MasterStore:
                 row = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'build_base_snapshot' "
                     "ORDER BY created_at ASC LIMIT 1",
+                    (tier,),
+                ).fetchone()
+            elif not can_run_stmt:
+                # Mixed-version rolling upgrade safety: prevent pre-4.2.6 / pre-leck-0.4.0 workers
+                # from leasing check_statement jobs that require external dep compilation or `leck goal`.
+                row = self._conn.execute(
+                    "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind != 'check_statement' "
+                    "ORDER BY CASE "
+                    "WHEN kind = 'build_base_snapshot' THEN 0 "
+                    "WHEN submitter = 'goldbach-assembly' THEN 1 "
+                    "ELSE 2 END, created_at ASC LIMIT 1",
                     (tier,),
                 ).fetchone()
             else:

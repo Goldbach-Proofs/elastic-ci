@@ -16,6 +16,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows dev hosts
+    fcntl = None  # type: ignore[assignment]
+
 from ..shared.hashing import sha256_file
 from ..shared.policy import is_base_import, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
@@ -277,6 +282,74 @@ def _dedup_paths(paths: Sequence[Path]) -> list[Path]:
             seen.add(key)
             out.append(p)
     return out
+
+
+def _chmod_tree_world_readable(root: Path) -> None:
+    """Ensure goal-env snapshot directories (0755) and files (0644) are readable by goldbach-sandbox."""
+    if not root.exists():
+        return
+    try:
+        if root.is_dir():
+            os.chmod(root, 0o755)
+            for dirpath, dirnames, filenames in os.walk(root):
+                dp = Path(dirpath)
+                try:
+                    os.chmod(dp, 0o755)
+                except OSError:
+                    pass
+                for d in dirnames:
+                    try:
+                        os.chmod(dp / d, 0o755)
+                    except OSError:
+                        pass
+                for f in filenames:
+                    try:
+                        os.chmod(dp / f, 0o644)
+                    except OSError:
+                        pass
+        else:
+            os.chmod(root, 0o644)
+    except OSError:
+        pass
+
+
+def _leck_binary_signature(leck_bin: str) -> tuple[str, int]:
+    resolved = _resolve_binary_path(leck_bin)
+    if resolved is None:
+        return (leck_bin, 0)
+    try:
+        return (str(resolved), int(resolved.stat().st_mtime_ns))
+    except OSError:
+        return (str(resolved), 0)
+
+
+def _goal_env_marker_path(goal_env_dir: Path, baseline_id: str) -> Path:
+    return goal_env_dir / f".warmed-{baseline_id[:32]}.json"
+
+
+def _read_valid_goal_env_marker(
+    goal_env_dir: Path,
+    baseline_id: str,
+    leck_sig: tuple[str, int],
+) -> str | None:
+    marker = _goal_env_marker_path(goal_env_dir, baseline_id)
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if data.get("baseline_identity") != baseline_id:
+        return None
+    if data.get("leck_bin") != leck_sig[0] or int(data.get("leck_mtime_ns") or 0) != leck_sig[1]:
+        return None
+    env_key = str(data.get("env_key") or "").strip()
+    if not env_key:
+        return None
+    snap_dir = goal_env_dir / env_key
+    if (snap_dir / "snapshot.bin").is_file() and (snap_dir / "manifest.json").is_file():
+        return env_key
+    return None
 
 
 def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
@@ -703,83 +776,155 @@ class LeckRunner:
         tc_dir = _resolve_toolchain_dir(self.lean_bin, base_dir)
         baseline_mods = ["Mathlib"]
         baseline_id = compute_baseline_identity(base_dir, base_dirs, baseline_mods)
-        cmd: list[str] = [
-            self.leck_bin,
-            "goal",
-            "warm",
-            "--toolchain-dir",
-            str(tc_dir),
-            "--worker",
-            self.leck_worker_bin,
-            "--artifact-dir",
-            str(leck_store_dir),
-            "--goal-env-dir",
-            str(goal_env_dir),
-            "--baseline-module",
-            "Mathlib",
-            "--baseline-identity",
-            baseline_id,
-            "--json",
-        ]
-        for d in base_dirs:
-            cmd.extend(["--base-search-path", str(d)])
+        leck_sig = _leck_binary_signature(self.leck_bin)
 
-        env = dict(os.environ)
-        env.pop("LEAN_PATH", None)
-        env["LECK_WORKER"] = self.leck_worker_bin
-        env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
-        lean_path_obj = _resolve_binary_path(self.lean_bin)
-        if lean_path_obj is not None:
-            lean_bin_dir = str(lean_path_obj.parent)
-            parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-            if lean_bin_dir not in parts_p:
-                env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+        # Fast-path: if another co-located worker already warmed this exact baseline + leck binary,
+        # skip spawning `leck goal warm` entirely (0ms, zero thundering herd across co-located workers).
+        existing_key = _read_valid_goal_env_marker(goal_env_dir, baseline_id, leck_sig)
+        if existing_key is not None:
+            msg = f"env_key={existing_key[:16]} reused=True (fast-path)"
+            if log_fn:
+                log_fn(f"[GOAL-ENV] ready: {msg}")
+            return True, msg
 
-        t0 = time.monotonic()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, timeout_s))
-        except TimeoutError:
+        lock_file = None
+        lock_path = goal_env_dir / ".warm.lock"
+        if fcntl is not None:
             try:
-                proc.kill()  # type: ignore[possibly-undefined]
-                await proc.wait()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
-            msg = f"leck goal warm timed out after {timeout_s:.0f}s"
-            if log_fn:
-                log_fn(f"[GOAL-ENV] {msg}")
-            return False, msg
-        except OSError as exc:
-            msg = f"leck goal warm spawn failed: {exc}"
-            if log_fn:
-                log_fn(f"[GOAL-ENV] {msg}")
-            return False, msg
+                lock_file = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if lock_file is not None:
+                    lock_file.close()
+                msg = "delegated to concurrent co-located warm"
+                if log_fn:
+                    log_fn(f"[GOAL-ENV] another co-located worker is already warming goal-env; {msg}")
+                return True, msg
+            except OSError:
+                if lock_file is not None:
+                    lock_file.close()
+                    lock_file = None
 
-        stdout = stdout_b.decode("utf-8", errors="replace")
-        stderr = stderr_b.decode("utf-8", errors="replace")
-        wall_s = time.monotonic() - t0
-        report = _parse_json_tail(stdout)
-        if proc.returncode != 0 or report is None:
-            diag = (stderr or stdout or f"rc={proc.returncode}").strip()[-1000:]
-            if log_fn:
-                log_fn(f"[GOAL-ENV] warm failed (rc={proc.returncode}, wall={wall_s:.2f}s): {diag}")
-            return False, diag
+        try:
+            # Double-check marker after acquiring host lock
+            existing_key = _read_valid_goal_env_marker(goal_env_dir, baseline_id, leck_sig)
+            if existing_key is not None:
+                msg = f"env_key={existing_key[:16]} reused=True (fast-path)"
+                if log_fn:
+                    log_fn(f"[GOAL-ENV] ready: {msg}")
+                return True, msg
 
-        env_key = str(report.get("env_key") or "")
-        reused = bool(report.get("reused"))
-        snap_bytes = int(report.get("snapshot_bytes") or 0)
-        msg = (
-            f"env_key={env_key[:16]} reused={reused} "
-            f"snapshot={snap_bytes / (1024 * 1024):.1f}MiB wall={wall_s:.2f}s"
-        )
-        if log_fn:
-            log_fn(f"[GOAL-ENV] ready: {msg}")
-        return True, msg
+            cmd: list[str] = [
+                self.leck_bin,
+                "goal",
+                "warm",
+                "--toolchain-dir",
+                str(tc_dir),
+                "--worker",
+                self.leck_worker_bin,
+                "--artifact-dir",
+                str(leck_store_dir),
+                "--goal-env-dir",
+                str(goal_env_dir),
+                "--baseline-module",
+                "Mathlib",
+                "--baseline-identity",
+                baseline_id,
+                "--json",
+            ]
+            for d in base_dirs:
+                cmd.extend(["--base-search-path", str(d)])
+
+            env = dict(os.environ)
+            env.pop("LEAN_PATH", None)
+            env["LECK_WORKER"] = self.leck_worker_bin
+            env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
+            lean_path_obj = _resolve_binary_path(self.lean_bin)
+            if lean_path_obj is not None:
+                lean_bin_dir = str(lean_path_obj.parent)
+                parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+                if lean_bin_dir not in parts_p:
+                    env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+
+            t0 = time.monotonic()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, timeout_s))
+            except TimeoutError:
+                try:
+                    proc.kill()  # type: ignore[possibly-undefined]
+                    await proc.wait()  # type: ignore[possibly-undefined]
+                except Exception:
+                    pass
+                msg = f"leck goal warm timed out after {timeout_s:.0f}s"
+                if log_fn:
+                    log_fn(f"[GOAL-ENV] {msg}")
+                return False, msg
+            except OSError as exc:
+                msg = f"leck goal warm spawn failed: {exc}"
+                if log_fn:
+                    log_fn(f"[GOAL-ENV] {msg}")
+                return False, msg
+
+            stdout = stdout_b.decode("utf-8", errors="replace")
+            stderr = stderr_b.decode("utf-8", errors="replace")
+            wall_s = time.monotonic() - t0
+            report = _parse_json_tail(stdout)
+            if proc.returncode != 0 or report is None:
+                diag = (stderr or stdout or f"rc={proc.returncode}").strip()[-1000:]
+                if log_fn:
+                    log_fn(f"[GOAL-ENV] warm failed (rc={proc.returncode}, wall={wall_s:.2f}s): {diag}")
+                return False, diag
+
+            env_key = str(report.get("env_key") or "")
+            reused = bool(report.get("reused"))
+            snap_bytes = int(report.get("snapshot_bytes") or 0)
+            if env_key:
+                _chmod_tree_world_readable(goal_env_dir / env_key)
+                marker_path = _goal_env_marker_path(goal_env_dir, baseline_id)
+                tmp_marker = goal_env_dir / f".warmed-{baseline_id[:16]}-{os.getpid()}.tmp"
+                try:
+                    tmp_marker.write_text(
+                        json.dumps(
+                            {
+                                "baseline_identity": baseline_id,
+                                "env_key": env_key,
+                                "leck_bin": leck_sig[0],
+                                "leck_mtime_ns": leck_sig[1],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.chmod(tmp_marker, 0o644)
+                    os.replace(tmp_marker, marker_path)
+                except OSError:
+                    try:
+                        tmp_marker.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            msg = (
+                f"env_key={env_key[:16]} reused={reused} "
+                f"snapshot={snap_bytes / (1024 * 1024):.1f}MiB wall={wall_s:.2f}s"
+            )
+            if log_fn:
+                log_fn(f"[GOAL-ENV] ready: {msg}")
+            return True, msg
+        finally:
+            if lock_file is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_file.close()
+                except OSError:
+                    pass
 
     async def check_statement(
         self,

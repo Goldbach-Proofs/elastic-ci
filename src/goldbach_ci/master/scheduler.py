@@ -269,6 +269,8 @@ class MasterRuntime:
             if row is not None:
                 self.enqueue_job_event(row, "running")
                 return row
+            if self.store.is_worker_draining(worker_id):
+                return None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
