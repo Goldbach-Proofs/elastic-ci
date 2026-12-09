@@ -475,40 +475,43 @@ class WorkerAgent:
         async def _fetch_remote_cache_and_sources() -> None:
             if not remote_queries:
                 return
-            cg_resp = await self._client.post(
-                f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
-                json=CacheGetRequest(lease_token=lease.lease_token, items=remote_queries).model_dump(mode="json"),
-                headers=self._auth_headers(),
-            )
-            cg_resp.raise_for_status()
-            cg = CacheGetResponse.model_validate(cg_resp.json())
-
             ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
-            for grant in cg.grants:
-                data = await self._download_bytes(grant.url)
-                if grant.sha256 and sha256_bytes(data) != grant.sha256:
-                    continue
-                if grant.kind == ArtifactKind.LECK_RECORD:
-                    if install_leck_bundle(self.cache.root / "leck", data):
-                        self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
-                    continue
-                stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
-                mod = ckey_to_mod.get(grant.cache_key)
-                if mod and grant.kind == ArtifactKind.OLEAN:
-                    rel = relpath_from_module(mod).removeprefix("lean/")
-                    self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
-                    cached_ext_modules.add(mod)
-                    metrics.cache_hits += 1
+            batch_size = 128
+            for offset in range(0, len(remote_queries), batch_size):
+                batch = remote_queries[offset : offset + batch_size]
+                cg_resp = await self._client.post(
+                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                    json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
+                    headers=self._auth_headers(),
+                )
+                cg_resp.raise_for_status()
+                cg = CacheGetResponse.model_validate(cg_resp.json())
 
-            for src_grant in cg.missing_sources:
-                raw_src = await self._download_bytes(src_grant.url)
-                if sha256_bytes(raw_src) != src_grant.sha256:
-                    raise RuntimeError(f"source SHA-256 mismatch for {src_grant.module}")
-                sub_rel = src_grant.relpath.removeprefix("lean/")
-                dst = src_root / sub_rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(raw_src)
-                metrics.cache_misses += 1
+                for grant in cg.grants:
+                    data = await self._download_bytes(grant.url)
+                    if grant.sha256 and sha256_bytes(data) != grant.sha256:
+                        continue
+                    if grant.kind == ArtifactKind.LECK_RECORD:
+                        if install_leck_bundle(self.cache.root / "leck", data):
+                            self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
+                        continue
+                    stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
+                    mod = ckey_to_mod.get(grant.cache_key)
+                    if mod and grant.kind == ArtifactKind.OLEAN:
+                        rel = relpath_from_module(mod).removeprefix("lean/")
+                        self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
+                        cached_ext_modules.add(mod)
+                        metrics.cache_hits += 1
+
+                for src_grant in cg.missing_sources:
+                    raw_src = await self._download_bytes(src_grant.url)
+                    if sha256_bytes(raw_src) != src_grant.sha256:
+                        raise RuntimeError(f"source SHA-256 mismatch for {src_grant.module}")
+                    sub_rel = src_grant.relpath.removeprefix("lean/")
+                    dst = src_root / sub_rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw_src)
+                    metrics.cache_misses += 1
 
         remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
         try:

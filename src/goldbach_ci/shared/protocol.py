@@ -378,7 +378,7 @@ class CacheKeyQuery(BaseModel):
 
 class CacheGetRequest(BaseModel):
     lease_token: str
-    items: list[CacheKeyQuery] = Field(max_length=128)
+    items: list[CacheKeyQuery] = Field(max_length=2048)
 
 
 class CacheGetResponse(BaseModel):
