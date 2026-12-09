@@ -34,8 +34,9 @@ def build_effective_ladder(
 ) -> list[tuple[int, int]]:
     """Clamp & deduplicate the OOM backoff ladder for the active tier/host, always ending with (1, 1).
 
-    When `compile_profile` is set (e.g. '4j2t', '2j1t', '8j4t'), it defines the starting ceiling:
-    AIMD never steps up above the requested (j, t), and OOM still backs off monotonically down to (1, 1).
+    When `compile_profile` is set (e.g. '4j2t', '2j1t', '1j1t'), it defines the starting ceiling:
+    AIMD never steps up above the requested (j, t), `j * t <= cpu_cap` is always enforced to prevent
+    CPU oversubscription, and OOM still backs off monotonically down to (1, 1).
     """
     cpu_cap = max(1, int(max_cpus) or 1)
     job_cap = max(1, min(max_parallel, cpu_cap))
@@ -44,15 +45,7 @@ def build_effective_ladder(
         req_j, req_t = COMPILE_PROFILES[norm_profile]
         job_cap = max(1, min(job_cap, req_j))
         thread_cap = max(1, min(cpu_cap, req_t))
-        if req_t == 4:
-            source = [
-                (req_j, 4),
-                *([(4, 4)] if req_j > 4 else []),
-                *([(j, 2) for j in (4, 2) if j <= req_j]),
-                (2, 1),
-                (1, 1),
-            ]
-        elif req_t == 2:
+        if req_t == 2:
             source = [
                 *([(j, 2) for j in (8, 4, 2) if j <= req_j]),
                 (2, 1),
@@ -67,9 +60,9 @@ def build_effective_ladder(
     seen: set[tuple[int, int]] = set()
     for j, t in source:
         eff_t = max(1, min(int(t), thread_cap))
-        # In default auto mode, keep j * t <= cpu_cap so 8C standard workers start at 4j/2t
-        # (no 2x thread oversubscription) while 16C GRH workers start at 8j/2t.
-        per_rung_j_cap = job_cap if norm_profile is not None else max(1, min(job_cap, cpu_cap // eff_t))
+        # Always keep j * t <= cpu_cap so 8C standard workers cap 2t rungs at 4j/2t
+        # (no 2x thread oversubscription) while 16C GRH workers allow 8j/2t.
+        per_rung_j_cap = max(1, min(job_cap, cpu_cap // eff_t))
         rung = (max(1, min(int(j), per_rung_j_cap)), eff_t)
         if rung not in seen:
             seen.add(rung)

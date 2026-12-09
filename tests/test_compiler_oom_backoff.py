@@ -102,11 +102,15 @@ def test_build_effective_ladder_clamps_and_deduplicates() -> None:
     assert build_effective_ladder(max_parallel=1, max_cpus=1.0) == [(1, 1)]
 
     # Explicit user compile_profile tiers cap both starting rung and AIMD step-up ceiling
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j4t") == [
-        (8, 4), (4, 4), (4, 2), (2, 2), (2, 1), (1, 1),
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j2t") == [
+        (8, 2), (4, 2), (2, 2), (2, 1), (1, 1),
     ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j4t") == [
-        (4, 4), (4, 2), (2, 2), (2, 1), (1, 1),
+    # On 8C standard hosts, explicit 8j2t still respects j*t <= cpu_cap (4j2t), while 8j1t stays 8j1t
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="8j2t") == [
+        (4, 2), (2, 2), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="8j1t") == [
+        (8, 1), (4, 1), (2, 1), (1, 1),
     ]
     assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j2t") == [
         (4, 2), (2, 2), (2, 1), (1, 1),
@@ -127,6 +131,10 @@ def test_build_effective_ladder_clamps_and_deduplicates() -> None:
     assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="auto") == [
         (8, 2), (4, 2), (2, 2), (2, 1), (1, 1),
     ]
+    # 4t profiles are permanently disabled
+    for removed in ("8j4t", "4j4t"):
+        with pytest.raises(ValueError, match="invalid compile_profile"):
+            build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile=removed)
 
 
 @pytest.mark.asyncio
