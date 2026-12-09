@@ -665,3 +665,49 @@ async def test_route_all_to_grh_preserves_statement_tier(tmp_path: Path) -> None
         )
         assert r_stmt.status_code == 202, r_stmt.text
         assert r_stmt.json()["tier"] == "statement"
+
+
+def test_assembly_jobs_prioritized_ahead_of_regular_submissions(tmp_path: Path):
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.protocol import JobKind
+
+    db = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+
+    def _enqueue(job_id: str, submitter: str, kind: JobKind = JobKind.VERIFY_PROOF) -> None:
+        db.create_job(
+            job_id=job_id,
+            task_id=f"L-goldbach-{job_id}",
+            kind=kind,
+            tier="grh",
+            module=f"Conjectures.Cuts.{job_id.replace('-', '')}",
+            entry_file=f"lean/Conjectures/Cuts/{job_id.replace('-', '')}.lean",
+            frozen_statement="True",
+            statement_sha256=sha256_text("True"),
+            statement_imports=["Mathlib"],
+            submission_dag={},
+            external_dag={},
+            external_sources_sha256={},
+            submitter=submitter,
+            submitter_github_id=None,
+            submitted_at=datetime.now(UTC),
+            model="",
+            harness="",
+            harness_version="",
+            callback_url=None,
+            bundle_key=f"bundles/{job_id}.tar.gz",
+            bundle_sha256="0" * 64,
+            file_count=1,
+        )
+
+    _enqueue("regular-first", "alice")
+    _enqueue("asm-second", "goldbach-assembly")
+    _enqueue("base-third", "system", kind=JobKind.BUILD_BASE_SNAPSHOT)
+
+    j1 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    assert j1 is not None and j1["job_id"] == "base-third"
+
+    j2 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    assert j2 is not None and j2["job_id"] == "asm-second"
+
+    j3 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    assert j3 is not None and j3["job_id"] == "regular-first"

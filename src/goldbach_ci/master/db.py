@@ -412,7 +412,7 @@ class MasterStore:
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
-        Priority: build_base_snapshot jobs run ahead of ordinary proof jobs.
+        Priority: build_base_snapshot > official goldbach-assembly > ordinary proof jobs.
         """
         now_ts = time.time()
         now_iso = utc_iso()
@@ -435,7 +435,10 @@ class MasterStore:
             else:
                 row = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
-                    "ORDER BY CASE WHEN kind = 'build_base_snapshot' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+                    "ORDER BY CASE "
+                    "WHEN kind = 'build_base_snapshot' THEN 0 "
+                    "WHEN submitter = 'goldbach-assembly' THEN 1 "
+                    "ELSE 2 END, created_at ASC LIMIT 1",
                     (tier,),
                 ).fetchone()
             if row is None:
