@@ -68,6 +68,7 @@ def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
 
 
 def test_build_effective_ladder_clamps_and_deduplicates() -> None:
+    # 16C GRH -> 8j/2t (16 threads = exact 16C)
     assert build_effective_ladder(max_parallel=8, max_cpus=16.0) == [
         (8, 2),
         (4, 2),
@@ -75,8 +76,14 @@ def test_build_effective_ladder_clamps_and_deduplicates() -> None:
         (2, 1),
         (1, 1),
     ]
-    assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
+    # 8C standard -> 4j/2t (8 threads = exact 8C, no 16-thread oversubscription)
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0) == [
         (4, 2),
+        (2, 2),
+        (2, 1),
+        (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
         (2, 2),
         (2, 1),
         (1, 1),
@@ -88,7 +95,7 @@ def test_build_effective_ladder_clamps_and_deduplicates() -> None:
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=2.0) == [
-        (2, 2),
+        (1, 2),
         (2, 1),
         (1, 1),
     ]
@@ -138,7 +145,7 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
         ],
     }
     src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
-    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+    limits = ResourceLimits(cpus=8.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
     logs: list[str] = []
     compile_counts: dict[str, int] = {}
 
@@ -235,7 +242,7 @@ async def test_oom_at_final_1j1t_rejects_with_oom_killed(tmp_path: Path) -> None
         "Conjectures.Test.Huge": ["Conjectures.Test.Ok"],
     }
     src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
-    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+    limits = ResourceLimits(cpus=8.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
     logs: list[str] = []
 
     async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
@@ -270,7 +277,7 @@ async def test_oom_at_final_1j1t_rejects_with_oom_killed(tmp_path: Path) -> None
 async def test_compile_error_fails_fast_without_oom_backoff(tmp_path: Path) -> None:
     dag = {"Conjectures.Test.Broken": []}
     src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
-    limits = ResourceLimits(cpus=4.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+    limits = ResourceLimits(cpus=8.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
 
     async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
         return ExecResult(returncode=1, stdout="", stderr="type mismatch", wall_s=0.01, peak_mem_mb=400.0)
