@@ -15,6 +15,9 @@ max_job_log_bytes = 4194304
 log_retention_days = 30
 bundle_retention_days = 7
 grh_tier = "grh"
+statement_tier = "statement"
+# 开启后所有证明/反驳任务统一路由到 grh 档位（16C/64G）；check_statement 仍优先路由到 statement 档位供出题组验题
+route_all_to_grh = true
 
 [tiers.standard]
 cpus = 8
