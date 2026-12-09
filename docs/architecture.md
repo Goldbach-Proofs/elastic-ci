@@ -1,6 +1,6 @@
 # Goldbach Elastic CI v4 (`v4.2.8`) — 系统架构设计
 
-本文档描述 `elastic-ci`（CI v4）的内部架构、通信协议、五段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、`leck v0.4.0` 题面核验与 `goal-env` 快照、Commit SHA Pinning、`zstd zram` + `cgroup v2` 双层资源隔离以及本地漂移自动滚动升级设计。
+本文档描述 `goldbach-ci`（CI v4）的内部架构、通信协议、五段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、`leck v0.4.0` 题面核验与 `goal-env` 快照、Commit SHA Pinning、`zstd zram` + `cgroup v2` 双层资源隔离以及本地漂移自动滚动升级设计。
 
 > 实战背景、历史痛点与现网实测数据另见 **[技术实战复盘报告](technical-report.md)**。
 

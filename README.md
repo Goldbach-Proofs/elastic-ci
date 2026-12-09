@@ -56,7 +56,7 @@ flowchart LR
 | 🚀 **[docs/deployment.md](docs/deployment.md)** | **部署与弹性运维手册** | 运维工程师 / 外部算力支援方 | Linux 生产一键初始化、`zram` & `slice` 调优、systemd 模板、5 分钟免密钥接入外部临时 Worker、零中断升级与排障指南 |
 | 🤖 **[AGENTS.md](AGENTS.md)** | **开发与协作规范** | 代码贡献者 / AI Agent | 仓内模块边界、前端 Vue 3 重编译规范、测试命令与跨仓契约检查清单 |
 
-> 旧版 v3（Jenkins + Docker）已冻结归档在 [`frozen`](https://github.com/Goldbach-Proofs/elastic-ci/tree/frozen) 分支与 Release `3.0.0-frozen`。
+> 旧版 v3（Jenkins + Docker）已冻结归档在 [`frozen`](https://github.com/Goldbach-Proofs/goldbach-ci/tree/frozen) 分支与 Release `3.0.0-frozen`。
 
 ---
 
@@ -96,7 +96,7 @@ goldbach-ci worker run          --config /etc/goldbach-ci-v4/worker.toml [--skip
 ## 仓库目录速览
 
 ```text
-elastic-ci/
+goldbach-ci/
 ├── README.md                  # 项目门面入口（本文件）
 ├── docs/                      # 分领域文档中心
 │   ├── README.md              # 文档总索引
