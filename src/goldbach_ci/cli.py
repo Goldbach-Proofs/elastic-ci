@@ -11,6 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from . import __version__
+from .autoscaler import AutoscalerConfig, AutoscalerWatchdog, summarize_signal_log
 from .master.app import create_app
 from .master.jwt_auth import issue_worker_jwt
 from .master.preflight import format_preflight_report, run_master_preflight
@@ -76,6 +77,32 @@ def main(argv: list[str] | None = None) -> int:
 
     w_chk = worker_sub.add_parser("check", help="Run Worker startup preflight check")
     w_chk.add_argument("--config", help="Path to worker.toml")
+
+    # ── autoscaler subcommands ────────────────────────────────────────
+    auto_p = sub.add_parser("autoscaler", help="External GRH load-aware autoscaler watchdog")
+    auto_sub = auto_p.add_subparsers(dest="action", required=True)
+
+    a_run = auto_sub.add_parser("run", help="Run the autoscaler watchdog daemon (dry-run by default)")
+    a_run.add_argument("--config", help="Optional path to autoscaler.toml")
+    a_run.add_argument("--master-url", help="Override Master base URL (default: http://127.0.0.1:8780)")
+    a_run.add_argument("--min-workers", type=int, help="Hard floor of GRH workers (default: 6)")
+    a_run.add_argument("--base-workers", type=int, help="Idle steady-state GRH workers (default: 8)")
+    a_run.add_argument("--max-workers", type=int, help="Hard ceiling of GRH workers (default: 16)")
+    a_run.add_argument("--log-jsonl", help="Path to append JSONL signal records")
+    a_run.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually start/drain/stop systemd worker units (omit for safe --dry-run signal collection)",
+    )
+    a_run.add_argument("--once", action="store_true", help="Run a single sampling tick and exit")
+
+    a_rep = auto_sub.add_parser("report", help="Summarize recorded autoscaler JSONL signal log")
+    a_rep.add_argument(
+        "--log",
+        default="/var/lib/goldbach-ci-v4/logs/autoscaler-signals.jsonl",
+        help="Path to autoscaler JSONL signal log",
+    )
+    a_rep.add_argument("--max-events", type=int, default=30)
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
@@ -145,6 +172,33 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
             agent = WorkerAgent(cfg)
             asyncio.run(agent.run_forever())
+            return 0
+
+    if args.role == "autoscaler":
+        if args.action == "report":
+            print(summarize_signal_log(Path(args.log), max_events=args.max_events))
+            return 0
+        if args.action == "run":
+            cfg_path = Path(args.config) if args.config else None
+            if cfg_path is not None and not cfg_path.is_file():
+                raise SystemExit(f"Config file not found: {cfg_path}")
+            cfg = AutoscalerConfig.load(cfg_path)
+            if args.master_url:
+                cfg.master_url = args.master_url.rstrip("/")
+            if args.min_workers is not None:
+                cfg.min_workers = max(1, args.min_workers)
+            if args.base_workers is not None:
+                cfg.base_workers = max(cfg.min_workers, args.base_workers)
+            if args.max_workers is not None:
+                cfg.max_workers = max(cfg.base_workers, args.max_workers)
+            if args.log_jsonl:
+                cfg.jsonl_log_path = args.log_jsonl
+            cfg.dry_run = not args.apply
+            watchdog = AutoscalerWatchdog(cfg)
+            if args.once:
+                asyncio.run(watchdog.tick_once())
+            else:
+                asyncio.run(watchdog.run_forever())
             return 0
 
     return 0

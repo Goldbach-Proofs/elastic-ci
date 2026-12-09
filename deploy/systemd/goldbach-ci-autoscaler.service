@@ -1,0 +1,17 @@
+[Unit]
+Description=Goldbach CI v4 External GRH Autoscaler Watchdog (dry-run by default)
+After=network-online.target goldbach-ci-master.service
+Wants=goldbach-ci-master.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/goldbach-ci-v4
+Environment=NO_PROXY=127.0.0.1,localhost
+# Default runs in safe dry-run mode to collect 24h telemetry signals into /var/lib/goldbach-ci-v4/logs/autoscaler-signals.jsonl.
+# Add --apply only after reviewing dry-run signals with `goldbach-ci autoscaler report`.
+ExecStart=/opt/goldbach-ci-v4/.venv/bin/goldbach-ci autoscaler run --min-workers 6 --base-workers 8 --max-workers 16
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
