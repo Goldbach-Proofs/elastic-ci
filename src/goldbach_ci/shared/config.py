@@ -75,7 +75,7 @@ class MasterConfig(BaseModel):
     reaper_interval_s: int = 15
     max_attempts: int = 2
     max_job_log_bytes: int = 4 * 1024 * 1024
-    log_retention_days: int = 30
+    log_retention_days: int = 0  # 0 = retain job logs permanently; >0 = delete logs older than N days
     bundle_retention_days: int = 7
     grh_tier: str = "grh"
     statement_tier: str = "statement"

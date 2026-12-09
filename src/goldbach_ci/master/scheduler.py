@@ -614,15 +614,28 @@ class MasterRuntime:
         active = self.store.list_active_pinned_shas()
         return self.repo.prune_pins(active)
 
+    def prune_expired_logs(self) -> int:
+        """Delete job logs older than `log_retention_days` (0 = retain permanently)."""
+        if self.cfg.log_retention_days <= 0:
+            return 0
+        cutoff = time.time() - self.cfg.log_retention_days * 86400
+        logs_dir = Path(self.cfg.logs_dir) / "jobs"
+        if not logs_dir.is_dir():
+            return 0
+        removed = 0
+        for f in logs_dir.glob("*.log"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
     async def _hygiene_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                cutoff = time.time() - self.cfg.log_retention_days * 86400
-                logs_dir = Path(self.cfg.logs_dir) / "jobs"
-                if logs_dir.is_dir():
-                    for f in logs_dir.glob("*.log"):
-                        if f.stat().st_mtime < cutoff:
-                            f.unlink(missing_ok=True)
+                self.prune_expired_logs()
                 pruned = await asyncio.to_thread(self.prune_unused_pins)
                 if pruned:
                     LOG.info("Pruned %d unused commit pin ref(s) from proof-repo mirror", pruned)
