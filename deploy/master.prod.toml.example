@@ -30,12 +30,12 @@ fsize_mb = 1024
 [tiers.grh]
 cpus = 16
 memory_mb = 65536
-# GRH 档位对齐现网 16C/64G 与 90m/90m/90m/270m 超时预算
+# GRH 档位对齐现网 16C/64G 与 90m 冷依赖 / 180m 源码编译 / 180m 内核复核 / 480m(8h) 总硬限
 cache_fetch_timeout_s = 300
 dep_compile_timeout_s = 5400
-compile_timeout_s = 5400
-replay_timeout_s = 5400
-job_timeout_s = 16200
+compile_timeout_s = 10800
+replay_timeout_s = 10800
+job_timeout_s = 28800
 fsize_mb = 1024
 
 [storage]
