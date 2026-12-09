@@ -1,1 +1,1 @@
-"""Goldbach CI v2 Master control plane (zero Lean dependency)."""
+"""Goldbach CI v4 Master control plane (zero Lean dependency)."""

@@ -102,8 +102,8 @@ sudo chmod 600 /etc/goldbach-ci-v4/master.env
 > - **提交 SHA 锁定回源**：入队时记录 `target_main_sha` 并在本地 bare 镜像保留 `refs/goldbach-ci/pins/<sha>`，直至关联作业终态后再由清理循环回收；
 > - **Leck 题面核验与只读快照**：统一调用 `leck goal`（`>= v0.4.0`，官方发布包 `leck-v0.4.0-x86_64-unknown-linux-gnu.tar.gz` SHA-256 `d14ca6df4586629bf10e30bd8e939f1f81d33e49c41f4a837ea1597e0b325c55`），宿主机启动时自动将纯 Mathlib 环境预热到 `/var/lib/goldbach-ci-v4/goal-env`（`root:root 0755`），题面沙箱严格以只读方式挂载；新版 `leck` 与 `leck-worker` 建议按版本目录并存安装（如 `/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/{leck,leck-worker}`），切流时不覆盖在途作业使用的旧二进制。
 
-> **沙箱内核级硬限（自 `4.0.2` / `4.0.3` 内置，无需手配）**：
-> - **128 MiB 栈上限**：`systemd-run` 显式设置 `LimitSTACK=134217728`（消除 Linux/systemd 默认 8 MiB 主线程栈对深层 `@Nat.rec` / `decide +kernel` 的栈溢出），Lean 统一传入 `--tstack=131072`，Leck 内核重放统一注入 `RUST_MIN_STACK=134217728`；
+> **沙箱内核级硬限（内置，无需手配）**：
+> - **512 MiB 栈上限**：`systemd-run` 显式设置 `LimitSTACK=536870912`（消除 Linux/systemd 默认 8 MiB 主线程栈对深层 `@Nat.rec` / `decide +kernel` 的栈溢出），Lean 统一传入 `--tstack=400000`，Leck 内核重放统一注入 `RUST_MIN_STACK=134217728`；
 > - **线程与核心转储上限**：`TasksMax=4096`（消除万行大文件触发 Lean 线程池打满 `256` 报 `failed to create thread: Resource temporarily unavailable`）+ `LimitCORE=0`。
 
 在 `/etc/goldbach-ci-v4/master.env`（`chmod 600`）填入密钥：
@@ -190,11 +190,11 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 - `grh`（配额 `16C / 48G`）：平均峰值内存 **1.71 GiB**，单文件最大 **8.19 GiB**；遇到重型计算触发 AIMD 退避至 `1j 1t` 后，单作业通常稳定在 **~10 GiB / 1 核**。
 - 因此标称 `5×32G + 5×48G = 400 GiB`（约 `1.59x` 轻度超售）在绝大多数时间仅占用 25~90 GiB 物理内存，可将 48 核利用率从不足 20% 显著拉升，同时通过**三层护栏**保证极端并发尖峰绝不拖死宿主机、Master 或 SSH 隧道：
 
-| 护栏层级 | 配置位置 | 现网参数 | 作用 |
+| 护栏层级 | 配置位置 | 现网参数（`v4.2.8`） | 作用 |
 | --- | --- | --- | --- |
-| **1. 宿主机 ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `99-goldbach-zram.conf` | `128G zstd`（48 并发流，prio `100`）；`vm.swappiness=20`、`vm.page-cluster=0`、`vm.watermark_scale_factor=200` | 平时零触发；极端尖峰时把冷页按 ~2.5–3x 压缩比压入内存盘，远优于磁盘 swap |
-| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `goldbach-ci-worker@.service.d/10-slice.conf` | `MemoryHigh=205G`、`MemoryMax=230G`、`MemorySwapMax=64G` | 将全部 Worker **以及所有瞬态 `gbci-job-*` 沙箱**装入同一父级 cgroup v2 slice，为 OS + Master + SSH 隧道锁死 **21+ GiB** 绝对安全垫 |
-| **3. 单沙箱可控气囊** | `/etc/goldbach-ci-v4/worker.toml`（`4.0.4+`） | `sandbox_slice = "goldbach-ci-workers.slice"`、`sandbox_swap_mb = 4096` | 允许单沙箱最多借用 4 GiB zram 扛过短时尖峰；失控单模块仍会撞单沙箱 `MemoryMax` 触发 cgroup OOMKill → AIMD `8j4t → 1j1t` 降级 |
+| **1. 宿主机 ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `99-goldbach-zram.conf` | `768G zstd`（48 并发流，prio `100`）；`vm.swappiness=20`、`vm.page-cluster=0`、`vm.watermark_scale_factor=200` | 极端尖峰时把冷页按 ~2.6–3.2× 压缩比压入纯内存盘，零磁盘 swap 抖动 |
+| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `goldbach-ci-worker@.service.d/10-slice.conf` | `MemoryHigh=205G`、`MemoryMax=230G`、`MemorySwapMax=448G` | 将全部 Worker **以及所有瞬态 `gbci-job-*` 沙箱**装入同一父级 cgroup v2 slice，为 OS + Master + SSH 隧道锁死 **21+ GiB** 绝对安全垫 |
+| **3. 单沙箱可控气囊** | `/etc/goldbach-ci-v4/worker.toml` + `workers/*.env` | `sandbox_slice = "goldbach-ci-workers.slice"`、GRH `CI_WORKER_SANDBOX_SWAP_MB=65536` | 允许 GRH 单沙箱最多借用 64 GiB zram 扛住高达 128 GiB 的短时尖峰；撞墙触发 cgroup OOMKill → 保留已编 `.olean` 按 `8j2t → 1j1t` 退避降级 |
 
 > **关键实现细节（`4.0.4+`）**：systemd 会将带短横线的 slice 名按前缀展开为多级目录（`goldbach-ci-workers.slice` 对应 `/sys/fs/cgroup/goldbach.slice/goldbach-ci.slice/goldbach-ci-workers.slice`）。`SandboxRunner` 内置 `_slice_cgroup_dir()` 自动解析该路径，确保接入自定义 slice 后实时 CPU / 内存 / OOM 监控不受影响。
 
@@ -274,10 +274,10 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2 --role master
 
 ### 8.2 生产机（`goldbach-main-ci`）现状与交接清单
 
-- **当前版本**：`4.0.4`（老 CI v3 的 5 个 Jenkins 容器及全部旧 v3 服务/定时器/旧监控已彻底停用并取消自启，当前运行中 Docker 容器数为 **0**）。
+- **当前版本**：`4.2.8`（老 CI v3 的 5 个 Jenkins 容器及全部旧 v3 服务/定时器/旧监控已彻底停用并取消自启，当前运行中 Docker 容器数为 **0**）。
 - **在跑核心服务（全部 `enabled`）**：
-  - CI v4 控制面与计算节点：`goldbach-ci-master`、`goldbach-ci-worker@{std-1..5, grh-1..5}`（共 **10 个 Worker**，全部归属 `goldbach-ci-workers.slice`）；
-  - 宿主机内存气囊：`goldbach-zram-swap.service`（128G `zstd` ZRAM，prio `100`）；
+  - CI v4 控制面与计算节点：`goldbach-ci-master`、`goldbach-ci-worker@{grh-1..8, stmt-1}`（常驻 **8 GRH + 1 STMT**，洪峰可秒拉 `grh-9..16`，全部归属 `goldbach-ci-workers.slice`）；
+  - 宿主机内存气囊：`goldbach-zram-swap.service`（768G `zstd` ZRAM，prio `100`）；
   - 必要隧道（切勿误停）：
     - `goldbach-ci-v4-tunnel.service`（`-R 127.0.0.1:8780:127.0.0.1:8780 xupt-ci-tunnel@47.108.30.3`，Web 主站直连 Master 与公网监控面板）；
     - `goldbach-xupt-tunnel.service`（`-R 127.0.0.1:2222:...`，跳板 SSH + Beszel）；

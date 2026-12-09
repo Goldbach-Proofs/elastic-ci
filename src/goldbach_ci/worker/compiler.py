@@ -144,7 +144,7 @@ def _extract_lean_error_diag(combined: str, returncode: int, limit: int = 2000) 
 class DagCompiler:
     """Compiles a Lean module DAG using pure `lean` (zero `lake` overhead) inside SandboxRunner.
 
-    Uses AIMD-style adaptive concurrency over the ladder: 8j 4t <-> 4j 4t <-> 2j 4t <-> 2j 2t <-> 1j 2t <-> 1j 1t.
+    Uses adaptive OOM-backoff concurrency over the ladder: 8j 2t -> 4j 2t -> 2j 2t -> 2j 1t -> 1j 1t.
     - On cgroup/kernel OOM: preserves every already-compiled module on disk, aborts sibling in-flight
       processes cleanly, and steps DOWN one rung. Only if 1j 1t still hits OOM does it report OOM.
     - On module success while below the top rung: lets already-in-flight siblings finish naturally
