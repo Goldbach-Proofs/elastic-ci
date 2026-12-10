@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "goldbach-ci"
-version = "4.2.8"
+version = "4.2.9"
 description = "Goldbach CI v4 — decoupled Master/Worker distributed Lean 4.36.0 + Leck verification cluster (with V3 compat bridge)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ dependencies = [
     "pydantic>=2.9,<3.0",
     "python-multipart>=0.0.12,<1.0",
     "PyJWT>=2.9,<3.0",
-    "httpx>=0.27,<1.0",
+    "httpx[http2]>=0.27,<1.0",
     "prometheus-client>=0.24.0,<1.0",
     "psutil>=6.0",
 ]

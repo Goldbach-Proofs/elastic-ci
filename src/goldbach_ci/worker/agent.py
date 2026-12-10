@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import logging
 import os
@@ -56,12 +57,13 @@ from .leck_runner import (
     LeckRunner,
     discover_base_olean_dirs,
     export_module_leck_bundle_to_file,
-    install_leck_bundle,
+    install_leck_bundle_manifest,
 )
 from .sandbox import SandboxRunner
 from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 
 LOG = logging.getLogger("goldbach_ci.worker")
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
 
 def _worker_id_from_jwt(token: str) -> str:
@@ -744,9 +746,14 @@ class WorkerAgent:
                     )
                 for mod, ckey in all_keys.items():
                     leck_dst = self.cache.path_for(ArtifactKind.LECK_RECORD, ckey)
-                    size = export_module_leck_bundle_to_file(leck_store, mod, leck_dst, compresslevel=1)
+                    manifest: list[str] = []
+                    size = export_module_leck_bundle_to_file(
+                        leck_store, mod, leck_dst, compresslevel=1, out_manifest=manifest
+                    )
                     if size is None:
                         continue
+                    if manifest:
+                        self.cache.mark_leck_bundle_installed(ckey, manifest)
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(leck_dst)
                     published.append(
                         (
@@ -821,77 +828,142 @@ class WorkerAgent:
 
         cached_ext_modules: set[str] = set()
         remote_queries: list[CacheKeyQuery] = []
-        for mod, ckey in ext_keys.items():
-            hit = self.cache.get(ArtifactKind.OLEAN, ckey)
-            if hit is not None:
-                rel = relpath_from_module(mod).removeprefix("lean/")
-                self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
-                cached_ext_modules.add(mod)
-                metrics.cache_hits += 1
-                if not is_statement:
-                    leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
-                    if leck_hit is not None:
-                        install_leck_bundle(self.cache.root / "leck", leck_hit.read_bytes())
-                    elif lease.remote_cache_enabled:
-                        remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
-            else:
-                remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
+        pending_local_leck_installs: list[tuple[str, Path]] = []
+        leck_store_dir = self.cache.root / "leck"
+
+        def _scan_local_cache() -> None:
+            for mod, ckey in ext_keys.items():
+                hit = self.cache.get(ArtifactKind.OLEAN, ckey)
+                if hit is not None:
+                    rel = relpath_from_module(mod).removeprefix("lean/")
+                    self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
+                    cached_ext_modules.add(mod)
+                    metrics.cache_hits += 1
+                    if not is_statement:
+                        leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
+                        if self.cache.is_leck_bundle_installed(ckey):
+                            continue
+                        if leck_hit is not None:
+                            pending_local_leck_installs.append((ckey, leck_hit))
+                        elif lease.remote_cache_enabled:
+                            remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
+                else:
+                    remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
+
+        def _install_and_mark_leck(ckey: str, bundle_bytes: bytes) -> bool:
+            installed = install_leck_bundle_manifest(leck_store_dir, bundle_bytes)
+            if installed is None:
+                return False
+            self.cache.mark_leck_bundle_installed(ckey, installed)
+            return True
+
+        def _install_local_leck_file(ckey: str, leck_path: Path) -> bool:
+            try:
+                return _install_and_mark_leck(ckey, leck_path.read_bytes())
+            except OSError:
+                return False
 
         downloaded_sources: set[str] = set()
         source_mismatch_err: str | None = None
+        fetch_conc = max(1, int(self.cfg.cache_fetch_concurrency))
 
-        async def _fetch_remote_cache_and_sources() -> None:
+        async def _prepare_and_fetch_cache() -> None:
             nonlocal source_mismatch_err
+            await asyncio.to_thread(_scan_local_cache)
+
+            if pending_local_leck_installs:
+                local_sem = asyncio.Semaphore(fetch_conc)
+
+                async def _install_one_local(ckey: str, leck_path: Path) -> None:
+                    async with local_sem:
+                        await asyncio.to_thread(_install_local_leck_file, ckey, leck_path)
+
+                await asyncio.gather(*(_install_one_local(ck, p) for ck, p in pending_local_leck_installs))
+
             if not remote_queries:
                 return
+
             ckey_to_mod = {ck: m for m, ck in ext_keys.items()}
             batch_size = 128
-            for offset in range(0, len(remote_queries), batch_size):
-                batch = remote_queries[offset : offset + batch_size]
-                cg_resp = await self._client.post(
-                    f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
-                    json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
-                    headers=self._auth_headers(),
-                )
-                cg_resp.raise_for_status()
-                cg = CacheGetResponse.model_validate(cg_resp.json())
+            dl_sem = asyncio.Semaphore(fetch_conc)
 
-                for grant in cg.grants:
-                    data = await self._download_bytes(grant.url)
-                    if grant.sha256 and sha256_bytes(data) != grant.sha256:
-                        continue
-                    if grant.kind == ArtifactKind.LECK_RECORD:
-                        if not is_statement and install_leck_bundle(self.cache.root / "leck", data):
-                            self.cache.put_bytes(ArtifactKind.LECK_RECORD, grant.cache_key, data)
-                        continue
-                    stored = self.cache.put_bytes(grant.kind, grant.cache_key, data)
-                    mod = ckey_to_mod.get(grant.cache_key)
-                    if mod and grant.kind == ArtifactKind.OLEAN:
-                        rel = relpath_from_module(mod).removeprefix("lean/")
-                        self.cache.link_or_copy(stored, out_root / Path(rel).with_suffix(".olean"))
-                        cached_ext_modules.add(mod)
-                        metrics.cache_hits += 1
+            async with self._make_external_http_client(timeout_s=300.0) as ext_client:
+                for offset in range(0, len(remote_queries), batch_size):
+                    batch = remote_queries[offset : offset + batch_size]
+                    cg_resp = await self._client.post(
+                        f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
+                        json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
+                        headers=self._auth_headers(),
+                    )
+                    cg_resp.raise_for_status()
+                    cg = CacheGetResponse.model_validate(cg_resp.json())
 
-                for src_grant in cg.missing_sources:
-                    raw_src = await self._download_bytes(src_grant.url)
-                    actual_digest = sha256_bytes(raw_src)
-                    expected_pinned = lease.external_sources_sha256.get(src_grant.module)
-                    if actual_digest != src_grant.sha256 or (expected_pinned and actual_digest != expected_pinned):
-                        source_mismatch_err = (
-                            f"pinned source SHA-256 mismatch for {src_grant.module} at commit {lease.target_main_sha}"
-                        )
-                        return
-                    sub_rel = src_grant.relpath.removeprefix("lean/")
-                    dst = src_root / sub_rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(raw_src)
-                    downloaded_sources.add(src_grant.module)
-                    metrics.cache_misses += 1
+                    async def _fetch_grant(grant: Any) -> None:
+                        async with dl_sem:
+                            data = await self._download_bytes(grant.url, client=ext_client)
+                            if grant.sha256:
+                                actual_sha = await asyncio.to_thread(sha256_bytes, data)
+                                if actual_sha != grant.sha256:
+                                    return
+                            if grant.kind == ArtifactKind.LECK_RECORD:
+                                if not is_statement:
+                                    ok = await asyncio.to_thread(_install_and_mark_leck, grant.cache_key, data)
+                                    if ok:
+                                        await asyncio.to_thread(
+                                            self.cache.put_bytes, ArtifactKind.LECK_RECORD, grant.cache_key, data
+                                        )
+                                return
+                            stored = await asyncio.to_thread(self.cache.put_bytes, grant.kind, grant.cache_key, data)
+                            mod = ckey_to_mod.get(grant.cache_key)
+                            if mod and grant.kind == ArtifactKind.OLEAN:
+                                rel = relpath_from_module(mod).removeprefix("lean/")
+                                await asyncio.to_thread(
+                                    self.cache.link_or_copy, stored, out_root / Path(rel).with_suffix(".olean")
+                                )
+                                cached_ext_modules.add(mod)
+                                metrics.cache_hits += 1
+
+                    if cg.grants:
+                        await asyncio.gather(*(_fetch_grant(g) for g in cg.grants))
+
+                    async def _fetch_missing_source(src_grant: Any) -> None:
+                        nonlocal source_mismatch_err
+                        if source_mismatch_err is not None:
+                            return
+                        async with dl_sem:
+                            if source_mismatch_err is not None:
+                                return
+                            raw_src = await self._download_bytes(src_grant.url, client=ext_client)
+                            actual_digest = await asyncio.to_thread(sha256_bytes, raw_src)
+                            expected_pinned = lease.external_sources_sha256.get(src_grant.module)
+                            if actual_digest != src_grant.sha256 or (
+                                expected_pinned and actual_digest != expected_pinned
+                            ):
+                                source_mismatch_err = (
+                                    f"pinned source SHA-256 mismatch for {src_grant.module} "
+                                    f"at commit {lease.target_main_sha}"
+                                )
+                                return
+
+                            def _write_src() -> None:
+                                sub_rel = src_grant.relpath.removeprefix("lean/")
+                                dst = src_root / sub_rel
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                dst.write_bytes(raw_src)
+
+                            await asyncio.to_thread(_write_src)
+                            downloaded_sources.add(src_grant.module)
+                            metrics.cache_misses += 1
+
+                    if cg.missing_sources:
+                        await asyncio.gather(*(_fetch_missing_source(sg) for sg in cg.missing_sources))
+                        if source_mismatch_err is not None:
+                            return
 
         fetch_budget = stage_budget(limits.cache_fetch_timeout_s)
         remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
         try:
-            await asyncio.wait_for(_fetch_remote_cache_and_sources(), timeout=remaining_fetch)
+            await asyncio.wait_for(_prepare_and_fetch_cache(), timeout=remaining_fetch)
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
             log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
@@ -1426,12 +1498,23 @@ class WorkerAgent:
             return f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
         return None
 
-    async def _download_bytes(self, url: str) -> bytes:
+    def _make_external_http_client(self, *, timeout_s: float = 300.0) -> httpx.AsyncClient:
+        conc = max(1, int(self.cfg.cache_fetch_concurrency))
+        limits = httpx.Limits(max_connections=max(12, conc * 2), max_keepalive_connections=max(8, conc))
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_s, connect=30.0),
+            limits=limits,
+            http2=_HTTP2_AVAILABLE,
+        )
+
+    async def _download_bytes(self, url: str, *, client: httpx.AsyncClient | None = None) -> bytes:
         rel = self._master_relative_storage_path(url)
         if rel is not None:
             resp = await self._client.get(rel)
+        elif client is not None:
+            resp = await client.get(url)
         else:
-            async with httpx.AsyncClient(timeout=120.0) as ext:
+            async with self._make_external_http_client(timeout_s=120.0) as ext:
                 resp = await ext.get(url)
         resp.raise_for_status()
         return resp.content
@@ -1458,7 +1541,7 @@ class WorkerAgent:
                         break
                     yield chunk
 
-        async with httpx.AsyncClient(timeout=600.0) as ext:
+        async with self._make_external_http_client(timeout_s=600.0) as ext:
             for g in grants:
                 path = artifact_paths.get((g.cache_key, g.kind))
                 if path is None or not path.is_file():
