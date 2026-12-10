@@ -539,8 +539,6 @@ class MasterStore:
         idempotency_key: str | None = None,
         max_extra_compile_s: int = 28800,
         max_extra_replay_s: int = 28800,
-        require_step_multiple: bool = False,
-        step_seconds: int = 3600,
     ) -> tuple[dict[str, Any] | None, bool, bool, str | None, str]:
         """Atomically extend/update per-job compile & replay timeout boost.
 
@@ -608,16 +606,6 @@ class MasterStore:
                     "compile_phase_already_passed",
                     f"cannot add compile timeout while job is already in phase {phase}",
                 )
-
-            if require_step_multiple and step_seconds > 0:
-                if (new_c % step_seconds) != 0 or (new_r % step_seconds) != 0:
-                    return (
-                        dict(row),
-                        False,
-                        False,
-                        "timeout_boost_invalid_step",
-                        f"extra timeout must be a multiple of {step_seconds}s",
-                    )
 
             if new_c > max_extra_compile_s:
                 return (

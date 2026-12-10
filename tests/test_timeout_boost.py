@@ -104,13 +104,13 @@ async def test_timeout_boost_policy_validation_and_live_extension(tmp_path: Path
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Public & Web policy endpoints expose 8h+8h ceiling & 100 pts/hr defaults
+        # 1. Public & Web policy endpoints expose minimal 8h+8h resource ceilings
         pub_pol = (await client.get("/api/public/v1/policy/timeout-boost")).json()
         assert pub_pol["enabled"] is True
-        assert pub_pol["points_per_hour"] == 100
-        assert pub_pol["step_seconds"] == 3600
         assert pub_pol["max_compile_timeout_s"] == 28800
         assert pub_pol["max_replay_timeout_s"] == 28800
+        assert "points_per_hour" not in pub_pol
+        assert "step_seconds" not in pub_pol
         assert pub_pol["tiers"]["grh"]["base_compile_timeout_s"] == 3600
         assert pub_pol["tiers"]["grh"]["max_extra_compile_timeout_s"] == 25200
         assert pub_pol["tiers"]["grh"]["base_replay_timeout_s"] == 4500
@@ -269,13 +269,13 @@ async def test_timeout_boost_policy_validation_and_live_extension(tmp_path: Path
         # 11. Admin PATCH policy updates runtime config & persists across restart
         patch_r = await client.patch(
             "/api/admin/v1/policy/timeout-boost",
-            json={"require_step_multiple": True, "max_concurrent_boosted_global": 2, "enabled": False},
+            json={"max_compile_timeout_s": 21600, "max_concurrent_boosted_global": 2, "enabled": False},
             headers=adm_h,
         )
         assert patch_r.status_code == 200
         pj = patch_r.json()
         assert pj["enabled"] is False
-        assert pj["require_step_multiple"] is True
+        assert pj["max_compile_timeout_s"] == 21600
         assert pj["max_concurrent_boosted_global"] == 2
 
         # Web submit-time boost now rejected while disabled
@@ -294,7 +294,7 @@ async def test_timeout_boost_policy_validation_and_live_extension(tmp_path: Path
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app2), base_url="http://testserver") as c2:
         pol2 = (await c2.get("/api/admin/v1/policy/timeout-boost", headers=adm_h)).json()
         assert pol2["enabled"] is False
-        assert pol2["require_step_multiple"] is True
+        assert pol2["max_compile_timeout_s"] == 21600
         assert pol2["max_concurrent_boosted_global"] == 2
 
 
@@ -362,6 +362,86 @@ async def test_boosted_concurrency_quotas_prevent_head_of_line_blocking(tmp_path
 
         l4_after = (await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=workers[3])).json()
         assert l4_after["job_id"] == "carol-b1"
+
+
+@pytest.mark.asyncio
+async def test_admin_tier_default_timeout_override_and_reset(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+
+    web_h = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    adm_h = {"Authorization": f"Bearer {cfg.admin_token}"}
+    tok = issue_worker_jwt(
+        secret=cfg.jwt_secret,
+        worker_id="grh-t1",
+        tier="grh",
+        trust=TrustLevel.TRUSTED,
+        days=7,
+        master_url=cfg.public_url,
+    ).jwt
+    wrk_h = {"Authorization": f"Bearer {tok}"}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        # 1. Update grh default timeouts live via Admin API
+        r = await client.patch(
+            "/api/admin/v1/tiers/grh/timeouts",
+            json={
+                "compile_timeout_s": 7200,
+                "replay_timeout_s": 10800,
+                "dep_compile_timeout_s": 5400,
+                "cache_fetch_timeout_s": 1200,
+                "job_timeout_s": 25200,
+            },
+            headers=adm_h,
+        )
+        assert r.status_code == 200, r.text
+        pol = r.json()
+        grh = pol["tiers"]["grh"]
+        assert grh["has_override"] is True
+        assert grh["base_compile_timeout_s"] == 7200
+        assert grh["base_replay_timeout_s"] == 10800
+        assert grh["base_dep_compile_timeout_s"] == 5400
+        assert grh["base_cache_fetch_timeout_s"] == 1200
+        assert grh["base_job_timeout_s"] == 25200
+        assert grh["max_extra_compile_timeout_s"] == 28800 - 7200
+        assert grh["max_extra_replay_timeout_s"] == 28800 - 10800
+
+        # 2. Newly leased ordinary job gets the updated tier defaults immediately
+        m, b = _proof_payload("tier-ov-1")
+        sub_r = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(m)},
+            files={"bundle": ("bundle.tar.gz", b, "application/gzip")},
+            headers=web_h,
+        )
+        assert sub_r.status_code == 202
+        lease = (await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=wrk_h)).json()
+        assert lease["resource_limits"]["compile_timeout_s"] == 7200
+        assert lease["resource_limits"]["replay_timeout_s"] == 10800
+        assert lease["resource_limits"]["dep_compile_timeout_s"] == 5400
+        assert lease["resource_limits"]["cache_fetch_timeout_s"] == 1200
+        assert lease["resource_limits"]["job_timeout_s"] == 25200
+
+        # 3. /api/admin/v1/tiers reflects live override
+        tiers_resp = (await client.get("/api/admin/v1/tiers", headers=adm_h)).json()
+        assert tiers_resp["grh"]["compile_timeout_s"] == 7200
+        assert tiers_resp["grh"]["replay_timeout_s"] == 10800
+
+    # 4. Persists across restart, and DELETE cleanly reverts to TOML defaults
+    app2 = create_app(cfg, repo=repo, start_loops=False)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app2), base_url="http://testserver") as c2:
+        pol2 = (await c2.get("/api/admin/v1/policy/timeout-boost", headers=adm_h)).json()
+        assert pol2["tiers"]["grh"]["has_override"] is True
+        assert pol2["tiers"]["grh"]["base_compile_timeout_s"] == 7200
+
+        rst = await c2.delete("/api/admin/v1/tiers/grh/timeouts", headers=adm_h)
+        assert rst.status_code == 200
+        rst_grh = rst.json()["tiers"]["grh"]
+        assert rst_grh["has_override"] is False
+        assert rst_grh["base_compile_timeout_s"] == 3600
+        assert rst_grh["base_replay_timeout_s"] == 4500
 
 
 @pytest.mark.asyncio

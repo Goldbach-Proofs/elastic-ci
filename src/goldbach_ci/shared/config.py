@@ -65,12 +65,9 @@ class AlertsConfig(BaseModel):
 
 
 class TimeoutBoostConfig(BaseModel):
-    """Policy & hard ceilings for per-job compile/replay timeout extensions (e.g. points redemption)."""
+    """Minimal resource guardrails for per-job compile/replay timeout extensions (seconds-only)."""
 
     enabled: bool = True
-    points_per_hour: int = Field(default=100, ge=0)
-    step_seconds: int = Field(default=3600, ge=60)
-    require_step_multiple: bool = False
     max_compile_timeout_s: int = Field(default=28800, ge=60, le=86400)  # 8h hard ceiling (base + extra)
     max_replay_timeout_s: int = Field(default=28800, ge=60, le=86400)   # 8h hard ceiling (base + extra)
     max_concurrent_boosted_global: int = Field(default=0, ge=0)         # 0 = unlimited
