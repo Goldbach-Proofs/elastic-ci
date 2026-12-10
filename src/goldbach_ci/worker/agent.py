@@ -623,7 +623,7 @@ class WorkerAgent:
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, sub_res.peak_mem_mb)
         metrics.olean_total_mb = round(sum(c.olean_bytes for c in sub_res.compiled.values()) / (1024 * 1024), 2)
         if not sub_res.ok:
-            verdict = Verdict.ERROR if sub_res.error_code == "cancelled" else Verdict.REJECTED
+            verdict = Verdict.ERROR if sub_res.error_code in ("cancelled", "sandbox_launch_failed") else Verdict.REJECTED
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
