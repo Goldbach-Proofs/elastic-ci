@@ -677,6 +677,8 @@ class WorkerAgent:
             module=lease.module,
             entry_file=src_root / entry_rel,
             statement_text=lease.frozen_statement,
+            statement_imports=lease.statement_imports,
+            goal_env_dir=self.goal_env_dir if self.goal_env_dir.is_dir() else None,
             work_dir=job_tmp,
             out_root=out_root,
             base_dir=self.base_dir,
