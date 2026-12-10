@@ -18,6 +18,7 @@ import {
   type JobDetail,
   type JobListResp,
   type JobSummary,
+  type MaintenanceStatus,
   type PublicStatus,
   type TimeoutBoostPolicy,
   type WorkerView,
@@ -90,7 +91,15 @@ const jobFilterBefore = ref(init.before);
 const jobSort = ref(init.sort);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
 const timeoutBoostPolicy = ref<TimeoutBoostPolicy | null>(null);
+const maintenanceStatus = ref<MaintenanceStatus | null>(null);
 const selectedJob = ref<JobDetail | null>(null);
+
+const totalJobsRunning = computed(() =>
+  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_running || 0), 0),
+);
+const totalJobsQueued = computed(() =>
+  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_queued || 0), 0),
+);
 
 const workerFilterOptions = computed(() => {
   const ids = new Set<string>();
@@ -194,12 +203,13 @@ async function refreshAll() {
       tiers.value = pubTiers;
       return;
     }
-    const [ov, ws, jl, ts, tbPol] = await Promise.all([
+    const [ov, ws, jl, ts, tbPol, maint] = await Promise.all([
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
       apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
       apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value).catch(() => null),
+      apiFetch<MaintenanceStatus>("/api/admin/v1/maintenance", adminToken.value).catch(() => null),
     ]);
     overview.value = ov;
     workers.value = ws;
@@ -209,6 +219,9 @@ async function refreshAll() {
     tiers.value = ts && typeof ts === "object" ? ts : {};
     if (tbPol) {
       timeoutBoostPolicy.value = tbPol;
+    }
+    if (maint) {
+      maintenanceStatus.value = maint;
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -439,6 +452,37 @@ onUnmounted(() => {
 
     <div v-if="errorMsg" class="error-banner">{{ errorMsg }}</div>
 
+    <div
+      v-if="pubStatus?.maintenance?.enabled"
+      class="card"
+      :style="{
+        marginBottom: '14px',
+        padding: '10px 14px',
+        borderColor: totalJobsRunning === 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(245, 158, 11, 0.6)',
+        background: totalJobsRunning === 0 ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+      }"
+    >
+      <div class="row-between" style="flex-wrap: wrap; gap: 8px; align-items: center">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px">
+          <span class="badge" :class="totalJobsRunning === 0 ? 'b-ok' : 'b-warn'">
+            {{ totalJobsRunning === 0 ? "维护已排空 · 可安全升级/重启" : "维护排空中 · 已冻结派单与扩缩容" }}
+          </span>
+          <span>
+            当前运行中 <strong class="mono">{{ totalJobsRunning }}</strong> · 排队暂存
+            <strong class="mono">{{ totalJobsQueued }}</strong>
+            <template v-if="pubStatus.maintenance.reject_new_jobs"> · <strong>已开启拒收新提交 (422)</strong></template>
+            <template v-else> · 新提交无损入队暂存</template>
+          </span>
+          <span v-if="pubStatus.maintenance.reason" style="color: var(--muted)">
+            （{{ pubStatus.maintenance.reason }}）
+          </span>
+        </div>
+        <button v-if="authed && tab !== 'policy'" class="btn secondary sm" @click="tab = 'policy'">
+          前往维护开关
+        </button>
+      </div>
+    </div>
+
     <StatusTab v-if="tab === 'status' && pubStatus" :pub-status="pubStatus" :now-ms="nowMs" />
 
     <WorkersTab
@@ -490,8 +534,15 @@ onUnmounted(() => {
       :authed="authed"
       :admin-token="adminToken"
       :policy="timeoutBoostPolicy"
+      :maintenance="maintenanceStatus"
       @open-login="openLoginModal"
       @policy-updated="(pol) => (timeoutBoostPolicy = pol)"
+      @maintenance-updated="
+        (m) => {
+          maintenanceStatus = m;
+          void refreshAll();
+        }
+      "
     />
 
     <TokensTab

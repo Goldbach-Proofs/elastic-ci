@@ -525,10 +525,30 @@ class HostHistoryPoint(BaseModel):
     slice_mem_used_mb: float = 0.0
 
 
+class MaintenanceState(BaseModel):
+    enabled: bool = False
+    reject_new_jobs: bool = False
+    reason: str = ""
+    updated_at: datetime | None = None
+
+
+class MaintenanceUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    reject_new_jobs: bool | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class MaintenanceStatusResponse(MaintenanceState):
+    jobs_running: int = 0
+    jobs_queued: int = 0
+    safe_to_reboot: bool = True
+
+
 class PublicStatusResponse(BaseModel):
     service_version: str
     current_main_sha: str | None = None
     target_base_snapshot_id: str | None = None
+    maintenance: MaintenanceState = Field(default_factory=MaintenanceState)
     tiers: list[PublicTierSummary]
     hosts: list[HostTelemetryView] = Field(default_factory=list)
     host_history: dict[str, list[HostHistoryPoint]] = Field(default_factory=dict)

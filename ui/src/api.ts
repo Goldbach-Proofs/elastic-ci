@@ -58,10 +58,24 @@ export interface HostHistoryPoint {
   slice_mem_used_mb: number;
 }
 
+export interface MaintenanceState {
+  enabled: boolean;
+  reject_new_jobs: boolean;
+  reason: string;
+  updated_at: string | null;
+}
+
+export interface MaintenanceStatus extends MaintenanceState {
+  jobs_running: number;
+  jobs_queued: number;
+  safe_to_reboot: boolean;
+}
+
 export interface PublicStatus {
   service_version: string;
   current_main_sha: string | null;
   target_base_snapshot_id: string | null;
+  maintenance?: MaintenanceState;
   tiers: TierSummary[];
   hosts: HostTelemetryView[];
   host_history: Record<string, HostHistoryPoint[]>;

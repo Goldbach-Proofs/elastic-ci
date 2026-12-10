@@ -1,19 +1,82 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { Layers, Lock, Sliders } from "lucide-vue-next";
-import { apiFetch, type TimeoutBoostPolicy } from "../api";
+import { Layers, Lock, Power, Sliders } from "lucide-vue-next";
+import { apiFetch, type MaintenanceStatus, type TimeoutBoostPolicy } from "../api";
 import { fmtDurationSec } from "../utils/format";
 
 const props = defineProps<{
   authed: boolean;
   adminToken: string;
   policy: TimeoutBoostPolicy | null;
+  maintenance: MaintenanceStatus | null;
 }>();
 
 const emit = defineEmits<{
   openLogin: [];
   policyUpdated: [pol: TimeoutBoostPolicy];
+  maintenanceUpdated: [maint: MaintenanceStatus];
 }>();
+
+const maintDirty = ref(false);
+const maintSaving = ref(false);
+const maintMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
+const maintForm = ref({
+  enabled: false,
+  reject_new_jobs: false,
+  reason: "",
+});
+
+function syncMaintFromServer(m: MaintenanceStatus) {
+  maintForm.value = {
+    enabled: m.enabled,
+    reject_new_jobs: m.reject_new_jobs,
+    reason: m.reason || "",
+  };
+  maintDirty.value = false;
+}
+
+watch(
+  () => props.maintenance,
+  (m) => {
+    if (m && !maintDirty.value) {
+      syncMaintFromServer(m);
+    }
+  },
+  { immediate: true },
+);
+
+async function saveMaintenance(override?: Partial<{ enabled: boolean; reject_new_jobs: boolean; reason: string }>) {
+  if (maintSaving.value) return;
+  maintSaving.value = true;
+  maintMsg.value = null;
+  try {
+    const enabled = override?.enabled ?? maintForm.value.enabled;
+    const rejectNew = enabled ? (override?.reject_new_jobs ?? maintForm.value.reject_new_jobs) : false;
+    const reason = (override?.reason ?? maintForm.value.reason).trim();
+    const updated = await apiFetch<MaintenanceStatus>("/api/admin/v1/maintenance", props.adminToken, {
+      method: "PATCH",
+      body: JSON.stringify({
+        enabled,
+        reject_new_jobs: rejectNew,
+        reason,
+      }),
+    });
+    syncMaintFromServer(updated);
+    emit("maintenanceUpdated", updated);
+    maintMsg.value = {
+      kind: "ok",
+      text: updated.enabled
+        ? updated.safe_to_reboot
+          ? "全局维护已开启，当前运行中任务为 0，可安全执行 apt upgrade / 重启。"
+          : `全局维护已开启：已冻结全部派单与自动扩缩容，等待 ${updated.jobs_running} 个在跑任务自然结束。`
+        : "维护模式已关闭，所有空闲 Worker 已立即唤醒恢复派单。",
+    };
+  } catch (err: unknown) {
+    maintMsg.value = { kind: "err", text: err instanceof Error ? err.message : String(err) };
+  } finally {
+    maintSaving.value = false;
+  }
+}
 
 const policyFormDirty = ref(false);
 const policySaving = ref(false);
@@ -179,6 +242,106 @@ async function resetTierTimeouts(tierName: string) {
 
 <template>
   <section v-if="authed">
+    <div
+      class="card"
+      style="margin-bottom: 16px"
+      :style="
+        maintenance?.enabled
+          ? {
+              borderColor: maintenance.safe_to_reboot ? 'rgba(16, 185, 129, 0.55)' : 'rgba(245, 158, 11, 0.6)',
+            }
+          : {}
+      "
+    >
+      <div class="row-between" style="margin-bottom: 12px; flex-wrap: wrap; gap: 10px">
+        <div>
+          <h3 style="margin: 0; display: inline-flex; align-items: center; gap: 6px">
+            <Power :size="15" />全局维护排空开关（Maintenance Mode · 重启持久化）
+          </h3>
+          <p class="sub" style="margin: 4px 0 0">
+            开启后全局冻结所有档位派单并自动暂停 Autoscaler，正在运行的作业自然跑完不中断；新提交默认留在队列无损暂存（适合
+            <span class="mono">apt upgrade</span> / 内核重启）。
+          </p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span
+            v-if="maintenance"
+            class="badge"
+            :class="!maintenance.enabled ? 'b-ok' : maintenance.safe_to_reboot ? 'b-ok' : 'b-warn'"
+            style="font-size: 13px; padding: 4px 10px"
+          >
+            <template v-if="!maintenance.enabled">正常运行（在跑 {{ maintenance.jobs_running }} / 排队 {{ maintenance.jobs_queued }}）</template>
+            <template v-else-if="maintenance.safe_to_reboot">已排空（在跑 0 / 暂存 {{ maintenance.jobs_queued }} · 可安全重启）</template>
+            <template v-else>排空中（在跑 {{ maintenance.jobs_running }} / 暂存 {{ maintenance.jobs_queued }}）</template>
+          </span>
+          <button
+            v-if="!maintenance?.enabled"
+            class="btn"
+            style="background: #d97706; border-color: #d97706"
+            :disabled="maintSaving"
+            @click="saveMaintenance({ enabled: true })"
+          >
+            {{ maintSaving ? "提交中..." : "一键开启维护排空" }}
+          </button>
+          <button
+            v-else
+            class="btn"
+            style="background: #059669; border-color: #059669"
+            :disabled="maintSaving"
+            @click="saveMaintenance({ enabled: false, reject_new_jobs: false })"
+          >
+            {{ maintSaving ? "提交中..." : "结束维护并恢复派单" }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="maintMsg"
+        :class="maintMsg.kind === 'err' ? 'error-banner' : 'badge b-ok'"
+        style="margin-bottom: 12px; display: block; padding: 8px 12px; font-size: 13px"
+      >
+        {{ maintMsg.text }}
+      </div>
+
+      <div class="form-row" style="gap: 14px; align-items: flex-end">
+        <div class="field">
+          <label>维护模式</label>
+          <select v-model="maintForm.enabled" class="input mono" @change="maintDirty = true">
+            <option :value="false">关闭（正常派单与自动扩缩容）</option>
+            <option :value="true">开启（全局冻结派单 · 暂停扩缩容）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>维护期间新提交策略</label>
+          <select
+            v-model="maintForm.reject_new_jobs"
+            class="input mono"
+            :disabled="!maintForm.enabled"
+            @change="maintDirty = true"
+          >
+            <option :value="false">无损排队暂存（推荐：apt 升级 / 重启）</option>
+            <option :value="true">拒收新提交（返回 422 由主站退回用户）</option>
+          </select>
+        </div>
+        <div class="field" style="flex: 2; min-width: 240px">
+          <label>维护说明（可选，拒收时透传给主站与用户）</label>
+          <input
+            v-model="maintForm.reason"
+            type="text"
+            maxlength="500"
+            class="input"
+            placeholder="例如：服务器 apt 安全更新与重启维护，预计 10 分钟"
+            @input="maintDirty = true"
+          />
+        </div>
+        <div class="field" style="flex: 0 0 auto">
+          <button class="btn secondary" :disabled="maintSaving" @click="saveMaintenance()">
+            {{ maintSaving ? "保存中..." : "保存维护配置" }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div class="grid-4" v-if="policy">
       <div class="card">
         <h3>超时延长总开关</h3>

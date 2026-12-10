@@ -222,6 +222,7 @@ class AnalyticsMixin:
             service_version=__version__,
             current_main_sha=main_sha,
             target_base_snapshot_id=target_snap,
+            maintenance=self.get_maintenance_state(),
             tiers=tiers,
             hosts=hosts,
             host_history=host_history,
