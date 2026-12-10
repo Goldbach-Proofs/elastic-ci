@@ -485,6 +485,7 @@ class LeckRunner:
         uses_grh: bool = False,
         cancel_event: asyncio.Event | None = None,
         timeout_s: float | None = None,
+        deadline_fn: Callable[[], float] | None = None,
         compile_peak_mem_mb: float = 0.0,
         compile_backoff_steps: int = 0,
         submission_module_count: int | None = None,
@@ -492,7 +493,10 @@ class LeckRunner:
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
-        deadline = t0 + effective_timeout
+        static_deadline = t0 + effective_timeout
+
+        def current_deadline() -> float:
+            return deadline_fn() if deadline_fn is not None else static_deadline
         expect_file = work_dir / "expected_statement.txt"
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
         expect_file.write_text(effective_stmt, encoding="utf-8")
@@ -575,7 +579,7 @@ class LeckRunner:
         frozen_goal_id: str | None = None
         needs_goal_id = any((not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports)
         if needs_goal_id:
-            goal_budget = max(1.0, min(deadline - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
+            goal_budget = max(1.0, min(current_deadline() - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
             log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
             goal_out = await self.check_statement(
                 statement_text=effective_stmt,
@@ -620,14 +624,15 @@ class LeckRunner:
         backoff_steps = 0
 
         for rung_idx, (eff_j, eff_t) in enumerate(ladder):
-            remaining_s = deadline - time.monotonic()
+            remaining_s = current_deadline() - time.monotonic()
             if remaining_s <= 0:
                 replay_ms = int((time.monotonic() - t0) * 1000)
-                log_fn(f"[LECK] TIMEOUT before {eff_j}j/{eff_t}t attempt (budget={effective_timeout:.0f}s)")
+                cur_budget = max(effective_timeout, current_deadline() - t0)
+                log_fn(f"[LECK] TIMEOUT before {eff_j}j/{eff_t}t attempt (budget={cur_budget:.0f}s)")
                 return LeckOutcome(
                     Verdict.REJECTED,
                     "replay_timeout",
-                    f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
+                    f"leck kernel replay timed out (budget={cur_budget:.0f}s)",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
                     backoff_steps=backoff_steps,
@@ -667,16 +672,18 @@ class LeckRunner:
                 f"[LECK] Running: leck match --prepared prepared.json --theorem {module} {goal_log} "
                 f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
             )
-            res = await self.sandbox.run(
-                cmd,
-                cwd=work_dir,
-                env=env,
-                limits=limits,
-                timeout_s=remaining_s,
-                readonly_paths=ro_paths,
-                readwrite_paths=[work_dir, leck_store_dir],
-                cancel_event=cancel_event,
-            )
+            run_kwargs: dict[str, object] = {
+                "cwd": work_dir,
+                "env": env,
+                "limits": limits,
+                "timeout_s": remaining_s,
+                "readonly_paths": ro_paths,
+                "readwrite_paths": [work_dir, leck_store_dir],
+                "cancel_event": cancel_event,
+            }
+            if deadline_fn is not None:
+                run_kwargs["deadline_fn"] = current_deadline
+            res = await self.sandbox.run(cmd, **run_kwargs)
             max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
             replay_ms = int((time.monotonic() - t0) * 1000)
 
@@ -691,11 +698,12 @@ class LeckRunner:
                     final_profile=(eff_j, eff_t),
                 )
             if res.timed_out:
-                log_fn(f"[LECK] TIMEOUT at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s (budget={effective_timeout:.0f}s)")
+                cur_budget = max(effective_timeout, current_deadline() - t0)
+                log_fn(f"[LECK] TIMEOUT at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s (budget={cur_budget:.0f}s)")
                 return LeckOutcome(
                     Verdict.REJECTED,
                     "replay_timeout",
-                    f"leck kernel replay timed out (budget={effective_timeout:.0f}s)",
+                    f"leck kernel replay timed out (budget={cur_budget:.0f}s)",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
                     backoff_steps=backoff_steps,

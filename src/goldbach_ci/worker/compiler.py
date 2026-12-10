@@ -181,12 +181,16 @@ class DagCompiler:
         skip_modules: set[str] | None = None,
         is_dependency_phase: bool = False,
         timeout_s: float | None = None,
+        deadline_fn: Callable[[], float] | None = None,
         compile_profile: str | None = None,
     ) -> DagCompileResult:
         t_start = time.monotonic()
         default_budget = limits.dep_compile_timeout_s if is_dependency_phase else limits.compile_timeout_s
         effective_budget = default_budget if timeout_s is None else max(1.0, float(timeout_s))
-        deadline = t_start + effective_budget
+        static_deadline = t_start + effective_budget
+
+        def current_deadline() -> float:
+            return deadline_fn() if deadline_fn is not None else static_deadline
         skipped = set(skip_modules or ())
         to_build = {m for m in dag if m not in skipped}
         if not to_build:
@@ -286,7 +290,7 @@ class DagCompiler:
                     except OSError:
                         break
                     cur = cur.parent
-                remaining = max(1.0, deadline - time.monotonic())
+                remaining = max(1.0, current_deadline() - time.monotonic())
                 cmd = [
                     self.lean_bin,
                     f"-j{_eff_t}",
@@ -307,18 +311,20 @@ class DagCompiler:
                         str(src_file),
                     ]
                 )
-                res = await self.sandbox.run(
-                    cmd,
-                    cwd=src_root,
-                    env=_step_env,
-                    limits=limits,
-                    timeout_s=remaining,
-                    readonly_paths=base_olean_dirs,
-                    readwrite_paths=[out_root, src_root],
-                    cancel_event=_step_cancel,
-                    cpus_override=_per_proc_cpus,
-                    memory_mb_override=_shared_mem_mb,
-                )
+                run_kwargs: dict[str, object] = {
+                    "cwd": src_root,
+                    "env": _step_env,
+                    "limits": limits,
+                    "timeout_s": remaining,
+                    "readonly_paths": base_olean_dirs,
+                    "readwrite_paths": [out_root, src_root],
+                    "cancel_event": _step_cancel,
+                    "cpus_override": _per_proc_cpus,
+                    "memory_mb_override": _shared_mem_mb,
+                }
+                if deadline_fn is not None:
+                    run_kwargs["deadline_fn"] = current_deadline
+                res = await self.sandbox.run(cmd, **run_kwargs)
                 if cancel_event is not None and cancel_event.is_set():
                     olean_file.unlink(missing_ok=True)
                     return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots

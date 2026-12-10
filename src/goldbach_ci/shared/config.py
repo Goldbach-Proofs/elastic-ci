@@ -64,6 +64,19 @@ class AlertsConfig(BaseModel):
     queue_backlog_threshold: int = 20
 
 
+class TimeoutBoostConfig(BaseModel):
+    """Policy & hard ceilings for per-job compile/replay timeout extensions (e.g. points redemption)."""
+
+    enabled: bool = True
+    points_per_hour: int = Field(default=100, ge=0)
+    step_seconds: int = Field(default=3600, ge=60)
+    require_step_multiple: bool = False
+    max_compile_timeout_s: int = Field(default=28800, ge=60, le=86400)  # 8h hard ceiling (base + extra)
+    max_replay_timeout_s: int = Field(default=28800, ge=60, le=86400)   # 8h hard ceiling (base + extra)
+    max_concurrent_boosted_global: int = Field(default=0, ge=0)         # 0 = unlimited
+    max_concurrent_boosted_per_submitter: int = Field(default=0, ge=0)  # 0 = unlimited
+
+
 class MasterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8780
@@ -119,6 +132,7 @@ class MasterConfig(BaseModel):
     cache: CacheConfig = Field(default_factory=CacheConfig)
     github_sync: GitHubSyncConfig = Field(default_factory=GitHubSyncConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
+    timeout_boost: TimeoutBoostConfig = Field(default_factory=TimeoutBoostConfig)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> MasterConfig:

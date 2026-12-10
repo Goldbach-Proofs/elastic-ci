@@ -36,6 +36,7 @@ from ..shared.protocol import (
     PublicTierSummary,
     ResourceLimits,
     StageLatencySummary,
+    TimeoutBoostAuditEntry,
     TrustLevel,
     Verdict,
     WorkerHeartbeatRequest,
@@ -51,6 +52,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind                        TEXT NOT NULL,
     tier                        TEXT NOT NULL,
     compile_profile             TEXT,
+    extra_compile_timeout_s     INTEGER NOT NULL DEFAULT 0,
+    extra_replay_timeout_s      INTEGER NOT NULL DEFAULT 0,
+    timeout_boost_reason        TEXT NOT NULL DEFAULT '',
     module                      TEXT NOT NULL,
     entry_file                  TEXT,
     frozen_statement            TEXT NOT NULL DEFAULT '',
@@ -204,6 +208,25 @@ CREATE TABLE IF NOT EXISTS kv_state (
     value             TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS job_timeout_boosts (
+    id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id                        TEXT NOT NULL,
+    actor                         TEXT NOT NULL DEFAULT '',
+    source                        TEXT NOT NULL DEFAULT 'admin',
+    delta_compile_timeout_s       INTEGER NOT NULL DEFAULT 0,
+    delta_replay_timeout_s        INTEGER NOT NULL DEFAULT 0,
+    total_extra_compile_timeout_s INTEGER NOT NULL DEFAULT 0,
+    total_extra_replay_timeout_s  INTEGER NOT NULL DEFAULT 0,
+    reason                        TEXT NOT NULL DEFAULT '',
+    idempotency_key               TEXT,
+    created_at                    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_timeout_boosts_job
+    ON job_timeout_boosts(job_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_job_timeout_boosts_idem
+    ON job_timeout_boosts(job_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
 """
 
 
@@ -274,6 +297,9 @@ class MasterStore:
             ("jobs", "phase_updated_at", "TEXT"),
             ("jobs", "compiled_at", "TEXT"),
             ("jobs", "compile_profile", "TEXT"),
+            ("jobs", "extra_compile_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
+            ("jobs", "extra_replay_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
+            ("jobs", "timeout_boost_reason", "TEXT NOT NULL DEFAULT ''"),
             ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
@@ -358,10 +384,16 @@ class MasterStore:
         max_attempts: int = 2,
         target_main_sha: str | None = None,
         compile_profile: str | None = None,
+        extra_compile_timeout_s: int = 0,
+        extra_replay_timeout_s: int = 0,
+        timeout_boost_reason: str = "",
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
         log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
+        extra_c = max(0, int(extra_compile_timeout_s))
+        extra_r = max(0, int(extra_replay_timeout_s))
+        boost_reason = (timeout_boost_reason or "").strip()[:256]
         with self._lock:
             existing = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if existing is not None:
@@ -369,7 +401,9 @@ class MasterStore:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, compile_profile, module, entry_file,
+                    job_id, task_id, kind, tier, compile_profile,
+                    extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
+                    module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
                     submission_dag_json, external_dag_json, external_sources_sha256_json,
                     submitter, submitter_github_id, submitted_at,
@@ -377,7 +411,9 @@ class MasterStore:
                     bundle_key, bundle_sha256, file_count, target_main_sha,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -392,6 +428,9 @@ class MasterStore:
                     kind.value,
                     tier,
                     compile_profile,
+                    extra_c,
+                    extra_r,
+                    boost_reason,
                     module,
                     entry_file,
                     frozen_statement,
@@ -419,9 +458,220 @@ class MasterStore:
                     now_iso,
                 ),
             )
+            if extra_c > 0 or extra_r > 0:
+                self._conn.execute(
+                    """
+                    INSERT INTO job_timeout_boosts (
+                        job_id, actor, source, delta_compile_timeout_s, delta_replay_timeout_s,
+                        total_extra_compile_timeout_s, total_extra_replay_timeout_s,
+                        reason, idempotency_key, created_at
+                    ) VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        job_id,
+                        submitter,
+                        extra_c,
+                        extra_r,
+                        extra_c,
+                        extra_r,
+                        boost_reason,
+                        now_iso,
+                    ),
+                )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             return dict(row), True
+
+    def count_active_boosted_jobs(self) -> tuple[int, int]:
+        """Return (running_boosted, queued_boosted) counts excluding official goldbach-assembly."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT status, COUNT(*) AS cnt FROM jobs
+                WHERE status IN ('running', 'queued')
+                  AND (extra_compile_timeout_s > 0 OR extra_replay_timeout_s > 0)
+                  AND submitter != 'goldbach-assembly'
+                GROUP BY status
+                """
+            ).fetchall()
+            counts = {str(r["status"]): int(r["cnt"]) for r in rows}
+            return counts.get("running", 0), counts.get("queued", 0)
+
+    def list_job_timeout_boosts(self, job_id: str) -> list[TimeoutBoostAuditEntry]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM job_timeout_boosts WHERE job_id = ? ORDER BY id ASC",
+                (job_id,),
+            ).fetchall()
+        out: list[TimeoutBoostAuditEntry] = []
+        for r in rows:
+            src = str(r["source"] or "admin")
+            if src not in ("submit", "web", "admin"):
+                src = "admin"
+            out.append(
+                TimeoutBoostAuditEntry(
+                    id=int(r["id"]),
+                    job_id=str(r["job_id"]),
+                    actor=str(r["actor"] or ""),
+                    source=src,  # type: ignore[arg-type]
+                    delta_compile_timeout_s=int(r["delta_compile_timeout_s"]),
+                    delta_replay_timeout_s=int(r["delta_replay_timeout_s"]),
+                    total_extra_compile_timeout_s=int(r["total_extra_compile_timeout_s"]),
+                    total_extra_replay_timeout_s=int(r["total_extra_replay_timeout_s"]),
+                    reason=str(r["reason"] or ""),
+                    idempotency_key=r["idempotency_key"],
+                    created_at=parse_dt(r["created_at"]) or utc_now(),
+                )
+            )
+        return out
+
+    def apply_job_timeout_boost(
+        self,
+        *,
+        job_id: str,
+        source: str,
+        actor: str,
+        add_compile_timeout_s: int = 0,
+        add_replay_timeout_s: int = 0,
+        extra_compile_timeout_s: int | None = None,
+        extra_replay_timeout_s: int | None = None,
+        reason: str = "",
+        idempotency_key: str | None = None,
+        max_extra_compile_s: int = 28800,
+        max_extra_replay_s: int = 28800,
+        require_step_multiple: bool = False,
+        step_seconds: int = 3600,
+    ) -> tuple[dict[str, Any] | None, bool, bool, str | None, str]:
+        """Atomically extend/update per-job compile & replay timeout boost.
+
+        Returns `(job_row, applied, idempotent_replay, error_code, error_message)`.
+        """
+        clean_idem = (idempotency_key or "").strip()[:128] or None
+        clean_reason = (reason or "").strip()[:256]
+        now_iso = utc_iso()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None, False, False, "job_not_found", f"unknown job {job_id}"
+
+            if clean_idem:
+                dup = self._conn.execute(
+                    "SELECT id FROM job_timeout_boosts WHERE job_id = ? AND idempotency_key = ?",
+                    (job_id, clean_idem),
+                ).fetchone()
+                if dup is not None:
+                    return dict(row), False, True, None, ""
+
+            status = JobStatus(row["status"])
+            if status in TERMINAL_JOB_STATUSES:
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "job_already_terminal",
+                    f"job {job_id} is already in terminal status {status.value}",
+                )
+
+            if row["kind"] not in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value):
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "timeout_boost_not_supported",
+                    f"timeout boost is only supported for verify_proof/refute jobs (got {row['kind']})",
+                )
+
+            old_c = int(row["extra_compile_timeout_s"] or 0)
+            old_r = int(row["extra_replay_timeout_s"] or 0)
+            new_c = extra_compile_timeout_s if extra_compile_timeout_s is not None else old_c + add_compile_timeout_s
+            new_r = extra_replay_timeout_s if extra_replay_timeout_s is not None else old_r + add_replay_timeout_s
+            if new_c < 0 or new_r < 0:
+                return dict(row), False, False, "invalid_timeout_boost", "timeout boost cannot be negative"
+
+            delta_c = new_c - old_c
+            delta_r = new_r - old_r
+            if status == JobStatus.RUNNING and (delta_c < 0 or delta_r < 0):
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "timeout_boost_cannot_shrink",
+                    "cannot shrink timeout boost on an already running job",
+                )
+
+            phase = str(row["phase"] or "")
+            if status == JobStatus.RUNNING and delta_c > 0 and phase in (JobPhase.COMPILED.value, JobPhase.REPLAYING.value):
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "compile_phase_already_passed",
+                    f"cannot add compile timeout while job is already in phase {phase}",
+                )
+
+            if require_step_multiple and step_seconds > 0:
+                if (new_c % step_seconds) != 0 or (new_r % step_seconds) != 0:
+                    return (
+                        dict(row),
+                        False,
+                        False,
+                        "timeout_boost_invalid_step",
+                        f"extra timeout must be a multiple of {step_seconds}s",
+                    )
+
+            if new_c > max_extra_compile_s:
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "timeout_boost_exceeds_limit",
+                    f"extra_compile_timeout_s={new_c}s exceeds tier maximum extra {max_extra_compile_s}s",
+                )
+            if new_r > max_extra_replay_s:
+                return (
+                    dict(row),
+                    False,
+                    False,
+                    "timeout_boost_exceeds_limit",
+                    f"extra_replay_timeout_s={new_r}s exceeds tier maximum extra {max_extra_replay_s}s",
+                )
+
+            if delta_c == 0 and delta_r == 0 and not clean_idem:
+                return dict(row), False, False, None, ""
+
+            merged_reason = clean_reason or str(row["timeout_boost_reason"] or "")
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET extra_compile_timeout_s = ?, extra_replay_timeout_s = ?, timeout_boost_reason = ?
+                WHERE job_id = ?
+                """,
+                (new_c, new_r, merged_reason, job_id),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO job_timeout_boosts (
+                    job_id, actor, source, delta_compile_timeout_s, delta_replay_timeout_s,
+                    total_extra_compile_timeout_s, total_extra_replay_timeout_s,
+                    reason, idempotency_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    actor[:128],
+                    source,
+                    delta_c,
+                    delta_r,
+                    new_c,
+                    new_r,
+                    clean_reason,
+                    clean_idem,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(updated), True, False, None, ""
 
     def get_job_row(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -452,10 +702,14 @@ class MasterStore:
         tier: str,
         base_snapshot_id: str | None,
         lease_timeout_s: int,
+        max_concurrent_boosted_global: int = 0,
+        max_concurrent_boosted_per_submitter: int = 0,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
         Priority: build_base_snapshot > official goldbach-assembly > ordinary proof jobs.
+        When boosted concurrency limits are configured, temporarily throttled boosted jobs
+        are skipped without head-of-line blocking normal jobs behind them.
         """
         now_ts = time.time()
         now_iso = utc_iso()
@@ -477,31 +731,72 @@ class MasterStore:
             target_snap = self.get_kv("target_base_snapshot_id")
             if target_snap and base_snapshot_id != target_snap:
                 # Only allow claiming build_base_snapshot until synced with target snapshot
-                row = self._conn.execute(
+                candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'build_base_snapshot' "
                     "ORDER BY created_at ASC LIMIT 1",
                     (tier,),
-                ).fetchone()
+                ).fetchall()
             elif not can_run_stmt:
                 # Mixed-version rolling upgrade safety: prevent pre-4.2.6 / pre-leck-0.4.0 workers
                 # from leasing check_statement jobs that require external dep compilation or `leck goal`.
-                row = self._conn.execute(
+                candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind != 'check_statement' "
                     "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, created_at ASC LIMIT 1",
+                    "ELSE 2 END, created_at ASC LIMIT 64",
                     (tier,),
-                ).fetchone()
+                ).fetchall()
             else:
-                row = self._conn.execute(
+                candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
                     "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, created_at ASC LIMIT 1",
+                    "ELSE 2 END, created_at ASC LIMIT 64",
                     (tier,),
-                ).fetchone()
+                ).fetchall()
+            if not candidates:
+                return None
+
+            def _submitter_key(r: sqlite3.Row) -> str:
+                if r["submitter_github_id"] is not None:
+                    return f"gh:{int(r['submitter_github_id'])}"
+                return f"sub:{str(r['submitter'] or '').strip().lower()}"
+
+            enforce_boost_quota = max_concurrent_boosted_global > 0 or max_concurrent_boosted_per_submitter > 0
+            running_boosted_global = 0
+            running_boosted_by_sub: dict[str, int] = {}
+            if enforce_boost_quota:
+                brows = self._conn.execute(
+                    """
+                    SELECT submitter, submitter_github_id FROM jobs
+                    WHERE status = 'running'
+                      AND (extra_compile_timeout_s > 0 OR extra_replay_timeout_s > 0)
+                      AND submitter != 'goldbach-assembly'
+                    """
+                ).fetchall()
+                running_boosted_global = len(brows)
+                for br in brows:
+                    k = _submitter_key(br)
+                    running_boosted_by_sub[k] = running_boosted_by_sub.get(k, 0) + 1
+
+            row = None
+            for cand in candidates:
+                is_user_boosted = (
+                    cand["kind"] != JobKind.BUILD_BASE_SNAPSHOT.value
+                    and str(cand["submitter"] or "") != "goldbach-assembly"
+                    and (int(cand["extra_compile_timeout_s"] or 0) > 0 or int(cand["extra_replay_timeout_s"] or 0) > 0)
+                )
+                if enforce_boost_quota and is_user_boosted:
+                    if max_concurrent_boosted_global > 0 and running_boosted_global >= max_concurrent_boosted_global:
+                        continue
+                    if max_concurrent_boosted_per_submitter > 0:
+                        sk = _submitter_key(cand)
+                        if running_boosted_by_sub.get(sk, 0) >= max_concurrent_boosted_per_submitter:
+                            continue
+                row = cand
+                break
             if row is None:
                 return None
 
@@ -1333,6 +1628,8 @@ class MasterStore:
             kind=JobKind(r["kind"]),
             tier=r["tier"],
             compile_profile=r["compile_profile"] if "compile_profile" in r.keys() else None,
+            extra_compile_timeout_s=int(r["extra_compile_timeout_s"] or 0) if "extra_compile_timeout_s" in r.keys() else 0,
+            extra_replay_timeout_s=int(r["extra_replay_timeout_s"] or 0) if "extra_replay_timeout_s" in r.keys() else 0,
             module=r["module"],
             submitter=r["submitter"],
             status=JobStatus(r["status"]),
@@ -1381,6 +1678,7 @@ class MasterStore:
             else None
         )
         manifest = ProofManifest.model_validate_json(r["manifest_json"]) if r["manifest_json"] else None
+        boost_history = self.list_job_timeout_boosts(job_id)
         return JobDetailResponse(
             **summary.model_dump(),
             entry_file=r["entry_file"],
@@ -1394,6 +1692,8 @@ class MasterStore:
             bundle_sha256=r["bundle_sha256"],
             diagnostic=r["diagnostic"],
             log_bytes=int(r["log_bytes"]),
+            timeout_boost_reason=str(r["timeout_boost_reason"] or "") if "timeout_boost_reason" in r.keys() else "",
+            timeout_boost_history=boost_history,
             manifest=manifest,
             metrics=metrics,
             archive_commit_sha=r["archive_commit_sha"],

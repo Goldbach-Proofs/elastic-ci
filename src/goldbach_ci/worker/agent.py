@@ -44,6 +44,7 @@ from ..shared.protocol import (
     JobResultRequest,
     JobResultResponse,
     ProofManifest,
+    ResourceLimits,
     UploadedItem,
     Verdict,
     WorkerHeartbeatRequest,
@@ -161,6 +162,8 @@ class WorkerAgent:
         self._stop = asyncio.Event()
         self._drain = False
         self._current_job: ActiveJobProgress | None = None
+        self._current_job_limits: ResourceLimits | None = None
+        self._current_job_log_fn: Any = None
         self._current_job_peak_mem_mb: float = 0.0
         self._current_cancel: asyncio.Event | None = None
         self._current_log_file: Path | None = None
@@ -343,6 +346,39 @@ class WorkerAgent:
             LOG.warning("Master cancelled active job %s", self._current_job.job_id)
             if self._current_cancel is not None:
                 self._current_cancel.set()
+        elif self._current_job and self._current_job.job_id in parsed.active_job_limits:
+            incoming = parsed.active_job_limits[self._current_job.job_id]
+            cur = self._current_job_limits
+            if cur is not None:
+                new_compile = max(cur.compile_timeout_s, incoming.compile_timeout_s)
+                new_replay = max(cur.replay_timeout_s, incoming.replay_timeout_s)
+                new_job = (
+                    max(cur.effective_job_timeout_s(), incoming.effective_job_timeout_s())
+                    if (cur.job_timeout_s > 0 or incoming.job_timeout_s > 0)
+                    else 0
+                )
+                if (
+                    new_compile > cur.compile_timeout_s
+                    or new_replay > cur.replay_timeout_s
+                    or new_job > cur.effective_job_timeout_s()
+                ):
+                    self._current_job_limits = cur.model_copy(
+                        update={
+                            "compile_timeout_s": new_compile,
+                            "replay_timeout_s": new_replay,
+                            "job_timeout_s": new_job,
+                        }
+                    )
+                    msg = (
+                        f"[BOOST] Live timeout boost applied by Master: "
+                        f"compile={new_compile}s replay={new_replay}s job={self._current_job_limits.effective_job_timeout_s()}s"
+                    )
+                    LOG.info("Job %s %s", self._current_job.job_id, msg)
+                    if self._current_job_log_fn is not None:
+                        try:
+                            self._current_job_log_fn(msg)
+                        except Exception:
+                            pass
         return parsed
 
     async def _heartbeat_loop(self) -> None:
@@ -399,6 +435,7 @@ class WorkerAgent:
         self._current_cancel = cancel_event
         self._current_job_peak_mem_mb = 0.0
         self._current_job = ActiveJobProgress(job_id=job_id, lease_token=lease.lease_token, stage="starting")
+        self._current_job_limits = lease.resource_limits
 
         job_tmp = Path(tempfile.mkdtemp(prefix=f"job-{job_id[:20]}-", dir=self.work_dir))
         try:
@@ -415,14 +452,19 @@ class WorkerAgent:
             with log_file.open("a", encoding="utf-8") as fh:
                 fh.write(line)
 
+        self._current_job_log_fn = log_line
+
         log_stop = asyncio.Event()
         log_flusher = asyncio.create_task(self._log_flush_loop(job_id, lease.lease_token, log_file, log_stop))
         t_all = time.monotonic()
 
         try:
             prof_part = f", compile_profile={lease.compile_profile}" if lease.compile_profile else ""
+            lim = lease.resource_limits
             log_line(
-                f"=== Goldbach CI v4 Job {job_id} (kind={lease.kind.value}, tier={lease.tier}, module={lease.module}{prof_part}) ==="
+                f"=== Goldbach CI v4 Job {job_id} (kind={lease.kind.value}, tier={lease.tier}, "
+                f"module={lease.module}{prof_part}, compile_timeout={lim.compile_timeout_s}s, "
+                f"replay_timeout={lim.replay_timeout_s}s, job_timeout={lim.effective_job_timeout_s()}s) ==="
             )
             if self.cfg.mock_executor:
                 result_req, local_artifact_paths = await self._run_mock_job(lease, job_tmp, log_line, cancel_event)
@@ -486,6 +528,8 @@ class WorkerAgent:
                 log_flusher.cancel()
                 await asyncio.gather(log_flusher, return_exceptions=True)
             self._current_job = None
+            self._current_job_limits = None
+            self._current_job_log_fn = None
             self._current_cancel = None
             self._current_log_file = None
             shutil.rmtree(job_tmp, ignore_errors=True)
@@ -502,10 +546,16 @@ class WorkerAgent:
         metrics = JobMetrics(file_count=len(lease.submission_dag))
         artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
         limits = lease.resource_limits
-        job_deadline = time.monotonic() + limits.effective_job_timeout_s()
+        t_job_start = time.monotonic()
+
+        def current_limits() -> ResourceLimits:
+            return self._current_job_limits or limits
+
+        def current_job_deadline() -> float:
+            return t_job_start + current_limits().effective_job_timeout_s()
 
         def stage_budget(stage_limit_s: int) -> float:
-            return max(0.0, min(float(stage_limit_s), job_deadline - time.monotonic()))
+            return max(0.0, min(float(stage_limit_s), current_job_deadline() - time.monotonic()))
 
         # 1. Download & unpack .tar.gz bundle + fetch remote cache/sources within cache_fetch_timeout_s
         fetch_budget = stage_budget(limits.cache_fetch_timeout_s)
@@ -592,16 +642,21 @@ class WorkerAgent:
             return dep_err, artifact_paths
         snap_id = self._base_snapshot_id or ""
 
-        # 4. Compile submission DAG modules in parallel (independent compile_timeout_s!)
+        # 4. Compile submission DAG modules in parallel (independent compile_timeout_s, live-extensible!)
         await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
-        compile_budget = stage_budget(limits.compile_timeout_s)
+        t_compile_start = time.monotonic()
+
+        def compile_deadline() -> float:
+            return min(t_compile_start + float(current_limits().compile_timeout_s), current_job_deadline())
+
+        compile_budget = max(0.0, compile_deadline() - time.monotonic())
         if compile_budget <= 0:
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
                     verdict=Verdict.ERROR,
                     error_code="job_timeout",
-                    diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling",
+                    diagnostic=f"overall job_timeout_s={current_limits().effective_job_timeout_s()}s exhausted before compiling",
                     metrics=metrics,
                     new_artifacts=new_artifacts,
                 ),
@@ -612,13 +667,14 @@ class WorkerAgent:
             src_root=src_root,
             out_root=out_root,
             base_olean_dirs=base_olean_dirs,
-            limits=limits,
+            limits=current_limits(),
             log_fn=log_line,
             progress_fn=lambda done, tot, mod: self._set_stage(
                 JobPhase.COMPILING.value, f"{done}/{tot} ({mod.rsplit('.', 1)[-1]})"
             ),
             cancel_event=cancel_event,
             timeout_s=compile_budget,
+            deadline_fn=compile_deadline,
             compile_profile=lease.compile_profile,
         )
         metrics.compile_ms = sub_res.total_ms
@@ -650,16 +706,21 @@ class WorkerAgent:
             metrics=metrics,
         )
 
-        # 5. Final kernel judgment via `leck match` CLI (independent replay_timeout_s!)
+        # 5. Final kernel judgment via `leck match` CLI (independent replay_timeout_s, live-extensible!)
         await self._report_phase(lease, JobPhase.REPLAYING, "leck kernel replay")
-        replay_budget = stage_budget(limits.replay_timeout_s)
+        t_replay_start = time.monotonic()
+
+        def replay_deadline() -> float:
+            return min(t_replay_start + float(current_limits().replay_timeout_s), current_job_deadline())
+
+        replay_budget = max(0.0, replay_deadline() - time.monotonic())
         if replay_budget <= 0:
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
                     verdict=Verdict.ERROR,
                     error_code="job_timeout",
-                    diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before replaying",
+                    diagnostic=f"overall job_timeout_s={current_limits().effective_job_timeout_s()}s exhausted before replaying",
                     metrics=metrics,
                     new_artifacts=new_artifacts,
                 ),
@@ -684,12 +745,13 @@ class WorkerAgent:
             base_dir=self.base_dir,
             leck_store_dir=self.cache.root / "leck",
             files_sha256=files_sha256,
-            limits=limits,
+            limits=current_limits(),
             log_fn=log_line,
             compiled_modules=all_compiled_modules,
             uses_grh=uses_grh,
             cancel_event=cancel_event,
             timeout_s=replay_budget,
+            deadline_fn=replay_deadline,
             compile_peak_mem_mb=sub_res.peak_mem_mb,
             compile_backoff_steps=sub_res.backoff_steps,
             submission_module_count=len(lease.submission_dag),

@@ -221,6 +221,9 @@ class JobSubmitMeta(BaseModel):
     kind: Literal["verify_proof", "check_statement", "refute"]
     tier: str = "standard"
     compile_profile: str | None = None
+    extra_compile_timeout_s: int = Field(default=0, ge=0)
+    extra_replay_timeout_s: int = Field(default=0, ge=0)
+    timeout_boost_reason: str = Field(default="", max_length=256)
     module: str
     entry_file: str | None = None
     frozen_statement: str
@@ -245,6 +248,11 @@ class JobSubmitResponse(BaseModel):
     bundle_sha256: str | None = None
     file_count: int = 0
     external_imports: list[str] = Field(default_factory=list)
+    extra_compile_timeout_s: int = 0
+    extra_replay_timeout_s: int = 0
+    effective_compile_timeout_s: int | None = None
+    effective_replay_timeout_s: int | None = None
+    effective_job_timeout_s: int | None = None
     guard_ms: int = 0
     queued_at: datetime
 
@@ -273,6 +281,8 @@ class WebJobEventPayload(BaseModel):
     verdict: Verdict | None = None
     error_code: str | None = None
     diagnostic: str = ""
+    extra_compile_timeout_s: int = 0
+    extra_replay_timeout_s: int = 0
     manifest: ProofManifest | None = None
     metrics: JobMetrics | None = None
     trust_level: TrustLevel = TrustLevel.TRUSTED
@@ -337,6 +347,7 @@ class WorkerHeartbeatResponse(BaseModel):
     server_time: datetime
     lease_extended_s: int = 60
     cancel_jobs: list[str] = Field(default_factory=list)
+    active_job_limits: dict[str, ResourceLimits] = Field(default_factory=dict)
     drain: bool = False
     target_base_snapshot: BaseSnapshotRef | None = None
     master_version: str = ""
@@ -604,6 +615,81 @@ class IssueTokenResponse(BaseModel):
     env_snippet: str
 
 
+class TimeoutBoostAuditEntry(BaseModel):
+    id: int
+    job_id: str
+    actor: str = ""
+    source: Literal["submit", "web", "admin"] = "admin"
+    delta_compile_timeout_s: int = 0
+    delta_replay_timeout_s: int = 0
+    total_extra_compile_timeout_s: int = 0
+    total_extra_replay_timeout_s: int = 0
+    reason: str = ""
+    idempotency_key: str | None = None
+    created_at: datetime
+
+
+class JobTimeoutBoostRequest(BaseModel):
+    add_compile_timeout_s: int = Field(default=0, ge=0)
+    add_replay_timeout_s: int = Field(default=0, ge=0)
+    extra_compile_timeout_s: int | None = Field(default=None, ge=0)
+    extra_replay_timeout_s: int | None = Field(default=None, ge=0)
+    reason: str = Field(default="", max_length=256)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class JobTimeoutBoostResponse(BaseModel):
+    job_id: str
+    status: JobStatus
+    phase: JobPhase = JobPhase.QUEUED
+    applied: bool = True
+    idempotent_replay: bool = False
+    extra_compile_timeout_s: int = 0
+    extra_replay_timeout_s: int = 0
+    effective_compile_timeout_s: int
+    effective_replay_timeout_s: int
+    effective_job_timeout_s: int
+    timeout_boost_reason: str = ""
+
+
+class TierTimeoutBoostView(BaseModel):
+    tier: str
+    base_compile_timeout_s: int
+    base_replay_timeout_s: int
+    base_job_timeout_s: int
+    max_compile_timeout_s: int
+    max_replay_timeout_s: int
+    max_extra_compile_timeout_s: int
+    max_extra_replay_timeout_s: int
+    max_extra_compile_hours: float
+    max_extra_replay_hours: float
+
+
+class TimeoutBoostPolicyResponse(BaseModel):
+    enabled: bool = True
+    points_per_hour: int = 100
+    step_seconds: int = 3600
+    require_step_multiple: bool = False
+    max_compile_timeout_s: int = 28800
+    max_replay_timeout_s: int = 28800
+    max_concurrent_boosted_global: int = 0
+    max_concurrent_boosted_per_submitter: int = 0
+    active_boosted_running: int = 0
+    active_boosted_queued: int = 0
+    tiers: dict[str, TierTimeoutBoostView] = Field(default_factory=dict)
+
+
+class TimeoutBoostPolicyUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    points_per_hour: int | None = Field(default=None, ge=0)
+    step_seconds: int | None = Field(default=None, ge=60)
+    require_step_multiple: bool | None = None
+    max_compile_timeout_s: int | None = Field(default=None, ge=60, le=86400)
+    max_replay_timeout_s: int | None = Field(default=None, ge=60, le=86400)
+    max_concurrent_boosted_global: int | None = Field(default=None, ge=0)
+    max_concurrent_boosted_per_submitter: int | None = Field(default=None, ge=0)
+
+
 class JobSummaryView(BaseModel):
     job_id: str
     task_id: str
@@ -611,6 +697,8 @@ class JobSummaryView(BaseModel):
     kind: JobKind
     tier: str
     compile_profile: str | None = None
+    extra_compile_timeout_s: int = 0
+    extra_replay_timeout_s: int = 0
     module: str
     submitter: str
     status: JobStatus
@@ -652,6 +740,11 @@ class JobDetailResponse(JobSummaryView):
     bundle_sha256: str | None = None
     diagnostic: str = ""
     log_bytes: int = 0
+    timeout_boost_reason: str = ""
+    effective_compile_timeout_s: int | None = None
+    effective_replay_timeout_s: int | None = None
+    effective_job_timeout_s: int | None = None
+    timeout_boost_history: list[TimeoutBoostAuditEntry] = Field(default_factory=list)
     manifest: ProofManifest | None = None
     metrics: JobMetrics | None = None
     archive_commit_sha: str | None = None

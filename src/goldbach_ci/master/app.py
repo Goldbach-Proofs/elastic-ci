@@ -55,8 +55,12 @@ from ..shared.protocol import (
     JobStatus,
     JobSubmitMeta,
     JobSubmitResponse,
+    JobTimeoutBoostRequest,
+    JobTimeoutBoostResponse,
     PublicStatusResponse,
     SourceGrant,
+    TimeoutBoostPolicyResponse,
+    TimeoutBoostPolicyUpdateRequest,
     TrustLevel,
     Verdict,
     WorkerDrainRequest,
@@ -188,12 +192,107 @@ def create_app(
         )
 
     async def _attach_detail_points(detail: JobDetailResponse) -> JobDetailResponse:
-        if not detail.task_id:
-            return detail
-        pts_map = await runtime.resolve_task_points([detail.task_id])
-        if detail.task_id in pts_map:
-            return detail.model_copy(update={"task_points": pts_map[detail.task_id]})
-        return detail
+        limits = runtime.effective_limits(
+            detail.tier,
+            None,
+            None,
+            submitter=detail.submitter,
+            extra_compile_timeout_s=detail.extra_compile_timeout_s,
+            extra_replay_timeout_s=detail.extra_replay_timeout_s,
+        )
+        upd: dict[str, Any] = {
+            "effective_compile_timeout_s": limits.compile_timeout_s,
+            "effective_replay_timeout_s": limits.replay_timeout_s,
+            "effective_job_timeout_s": limits.effective_job_timeout_s(),
+        }
+        if detail.task_id:
+            pts_map = await runtime.resolve_task_points([detail.task_id])
+            if detail.task_id in pts_map:
+                upd["task_points"] = pts_map[detail.task_id]
+        return detail.model_copy(update=upd)
+
+    def _apply_timeout_boost_common(
+        job_id: str,
+        req: JobTimeoutBoostRequest,
+        *,
+        source: str,
+        actor: str,
+    ) -> JobTimeoutBoostResponse:
+        if req.extra_compile_timeout_s is not None and req.add_compile_timeout_s > 0:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "invalid_timeout_boost",
+                    "message": "specify either add_compile_timeout_s or extra_compile_timeout_s, not both",
+                },
+            )
+        if req.extra_replay_timeout_s is not None and req.add_replay_timeout_s > 0:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "invalid_timeout_boost",
+                    "message": "specify either add_replay_timeout_s or extra_replay_timeout_s, not both",
+                },
+            )
+        pol = runtime.get_timeout_boost_config()
+        if source != "admin" and not pol.enabled:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "timeout_boost_disabled", "message": "timeout boost is currently disabled by CI policy"},
+            )
+        existing = master_store.get_job_row(job_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+
+        tier = str(existing["tier"])
+        max_ec, max_er = runtime.tier_timeout_boost_bounds(tier, pol)
+        row, applied, idem_replay, err_code, err_msg = master_store.apply_job_timeout_boost(
+            job_id=job_id,
+            source=source,
+            actor=actor,
+            add_compile_timeout_s=req.add_compile_timeout_s,
+            add_replay_timeout_s=req.add_replay_timeout_s,
+            extra_compile_timeout_s=req.extra_compile_timeout_s,
+            extra_replay_timeout_s=req.extra_replay_timeout_s,
+            reason=req.reason,
+            idempotency_key=req.idempotency_key,
+            max_extra_compile_s=max_ec,
+            max_extra_replay_s=max_er,
+            require_step_multiple=(pol.require_step_multiple and source != "admin"),
+            step_seconds=pol.step_seconds,
+        )
+        if err_code is not None or row is None:
+            status_code = 404 if err_code == "job_not_found" else 409 if err_code in (
+                "job_already_terminal",
+                "compile_phase_already_passed",
+            ) else 422
+            raise HTTPException(status_code=status_code, detail={"code": err_code, "message": err_msg})
+
+        limits = runtime.effective_limits(
+            row["tier"],
+            None,
+            None,
+            submitter=str(row.get("submitter") or ""),
+            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
+            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
+        )
+        return JobTimeoutBoostResponse(
+            job_id=row["job_id"],
+            status=JobStatus(row["status"]),
+            phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
+            applied=applied,
+            idempotent_replay=idem_replay,
+            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
+            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
+            effective_compile_timeout_s=limits.compile_timeout_s,
+            effective_replay_timeout_s=limits.replay_timeout_s,
+            effective_job_timeout_s=limits.effective_job_timeout_s(),
+            timeout_boost_reason=str(row.get("timeout_boost_reason") or ""),
+        )
+
+    @app.get("/api/public/v1/policy/timeout-boost", response_model=TimeoutBoostPolicyResponse)
+    async def public_timeout_boost_policy() -> TimeoutBoostPolicyResponse:
+        return runtime.build_timeout_boost_policy_response()
 
     @app.get("/api/public/v1/workers", response_model=list[WorkerView])
     async def public_workers() -> list[WorkerView]:
@@ -359,6 +458,16 @@ def create_app(
         # Idempotent check before unpacking
         existing = master_store.get_job_row(parsed.job_id)
         if existing is not None:
+            ex_ec = int(existing.get("extra_compile_timeout_s") or 0)
+            ex_er = int(existing.get("extra_replay_timeout_s") or 0)
+            ex_lim = runtime.effective_limits(
+                existing["tier"],
+                None,
+                None,
+                submitter=str(existing.get("submitter") or ""),
+                extra_compile_timeout_s=ex_ec,
+                extra_replay_timeout_s=ex_er,
+            )
             resp = JobSubmitResponse(
                 job_id=existing["job_id"],
                 status=JobStatus(existing["status"]),
@@ -367,6 +476,11 @@ def create_app(
                 bundle_sha256=existing["bundle_sha256"],
                 file_count=int(existing["file_count"]),
                 external_imports=sorted(json.loads(existing["external_dag_json"] or "{}").keys()),
+                extra_compile_timeout_s=ex_ec,
+                extra_replay_timeout_s=ex_er,
+                effective_compile_timeout_s=ex_lim.compile_timeout_s,
+                effective_replay_timeout_s=ex_lim.replay_timeout_s,
+                effective_job_timeout_s=ex_lim.effective_job_timeout_s(),
                 guard_ms=0,
                 queued_at=parse_dt(existing["created_at"]) or utc_now(),
             )
@@ -503,6 +617,16 @@ def create_app(
         elif (cfg.route_all_to_grh or uses_grh) and cfg.grh_tier in cfg.tiers:
             effective_tier = cfg.grh_tier
 
+        boost_err = runtime.validate_submit_timeout_boost(
+            kind=parsed.kind,
+            tier=effective_tier,
+            extra_compile_timeout_s=parsed.extra_compile_timeout_s,
+            extra_replay_timeout_s=parsed.extra_replay_timeout_s,
+        )
+        if boost_err is not None:
+            b_code, b_msg, b_details = boost_err
+            return _err(422, b_code, b_msg, b_details or None)
+
         if target_main_sha:
             await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
 
@@ -532,6 +656,9 @@ def create_app(
             file_count=file_count,
             max_attempts=cfg.max_attempts,
             compile_profile=norm_compile_profile,
+            extra_compile_timeout_s=parsed.extra_compile_timeout_s,
+            extra_replay_timeout_s=parsed.extra_replay_timeout_s,
+            timeout_boost_reason=parsed.timeout_boost_reason,
             target_main_sha=target_main_sha,
         )
         if created:
@@ -549,6 +676,16 @@ def create_app(
                     runtime.enqueue_job_event(srow, "cancelled")
             runtime.notify_tier(effective_tier)
 
+        eff_ec = int(row.get("extra_compile_timeout_s") or 0)
+        eff_er = int(row.get("extra_replay_timeout_s") or 0)
+        eff_lim = runtime.effective_limits(
+            row["tier"],
+            None,
+            None,
+            submitter=str(row.get("submitter") or ""),
+            extra_compile_timeout_s=eff_ec,
+            extra_replay_timeout_s=eff_er,
+        )
         resp = JobSubmitResponse(
             job_id=row["job_id"],
             status=JobStatus(row["status"]),
@@ -558,17 +695,48 @@ def create_app(
             bundle_sha256=row["bundle_sha256"],
             file_count=int(row["file_count"]),
             external_imports=sorted(external_dag.keys()),
+            extra_compile_timeout_s=eff_ec,
+            extra_replay_timeout_s=eff_er,
+            effective_compile_timeout_s=eff_lim.compile_timeout_s,
+            effective_replay_timeout_s=eff_lim.replay_timeout_s,
+            effective_job_timeout_s=eff_lim.effective_job_timeout_s(),
             guard_ms=guard_ms,
             queued_at=parse_dt(row["created_at"]) or utc_now(),
         )
         return JSONResponse(status_code=202 if created else 200, content=resp.model_dump(mode="json"))
+
+    @app.get("/ci/v4/policy/timeout-boost", dependencies=[Depends(require_web)], response_model=TimeoutBoostPolicyResponse)
+    async def web_timeout_boost_policy() -> TimeoutBoostPolicyResponse:
+        return runtime.build_timeout_boost_policy_response()
 
     @app.get("/ci/v4/jobs/{job_id}", dependencies=[Depends(require_web)], response_model=JobDetailResponse)
     async def web_get_job(job_id: str) -> JobDetailResponse:
         detail = master_store.get_job_detail(job_id)
         if detail is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
-        return detail
+        limits = runtime.effective_limits(
+            detail.tier,
+            None,
+            None,
+            submitter=detail.submitter,
+            extra_compile_timeout_s=detail.extra_compile_timeout_s,
+            extra_replay_timeout_s=detail.extra_replay_timeout_s,
+        )
+        return detail.model_copy(
+            update={
+                "effective_compile_timeout_s": limits.compile_timeout_s,
+                "effective_replay_timeout_s": limits.replay_timeout_s,
+                "effective_job_timeout_s": limits.effective_job_timeout_s(),
+            }
+        )
+
+    @app.post(
+        "/ci/v4/jobs/{job_id}/timeout-boost",
+        dependencies=[Depends(require_web)],
+        response_model=JobTimeoutBoostResponse,
+    )
+    async def web_timeout_boost_job(job_id: str, req: JobTimeoutBoostRequest) -> JobTimeoutBoostResponse:
+        return _apply_timeout_boost_common(job_id, req, source="web", actor="goldbach-web")
 
     @app.get("/ci/v4/jobs/{job_id}/log", dependencies=[Depends(require_web)], response_model=JobLogReadResponse)
     async def web_get_job_log(
@@ -596,6 +764,8 @@ def create_app(
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:
             runtime.enqueue_job_event(row, "cancelled")
+            if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+                runtime.notify_all_tiers()
         return JobCancelResponse(
             job_id=job_id,
             status=JobStatus(row["status"]),
@@ -611,6 +781,24 @@ def create_app(
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> WorkerHeartbeatResponse:
         cancel_jobs, drain = master_store.record_heartbeat(claims, req, lease_timeout_s=cfg.lease_timeout_s)
+        active_job_limits: dict[str, Any] = {}
+        for aj in req.active_jobs:
+            if aj.job_id in cancel_jobs:
+                continue
+            jrow = master_store.get_job_row(aj.job_id)
+            if jrow is None or jrow.get("lease_token") != aj.lease_token or jrow.get("worker_id") != claims.sub:
+                continue
+            ec = int(jrow.get("extra_compile_timeout_s") or 0)
+            er = int(jrow.get("extra_replay_timeout_s") or 0)
+            if ec > 0 or er > 0:
+                active_job_limits[aj.job_id] = runtime.effective_limits(
+                    claims.tier,
+                    req.worker_cpu_limit,
+                    req.worker_mem_limit_mb,
+                    submitter=str(jrow.get("submitter") or ""),
+                    extra_compile_timeout_s=ec,
+                    extra_replay_timeout_s=er,
+                )
         target_snap = master_store.get_target_base_snapshot()
         if target_snap is not None and req.base_snapshot_id != target_snap.snapshot_id:
             snap_key = f"snapshots/base/{target_snap.snapshot_id}.tar.zst"
@@ -627,6 +815,7 @@ def create_app(
             server_time=utc_now(),
             lease_extended_s=cfg.lease_timeout_s,
             cancel_jobs=cancel_jobs,
+            active_job_limits=active_job_limits,
             drain=drain,
             target_base_snapshot=target_snap,
             master_version=__version__,
@@ -662,6 +851,8 @@ def create_app(
             req.max_cpus,
             req.max_memory_mb,
             submitter=str(row.get("submitter") or ""),
+            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
+            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
         )
         lease_exp = datetime.fromtimestamp(float(row["lease_expires_at"]), tz=UTC)
         resp = WorkerLeaseResponse(
@@ -876,6 +1067,8 @@ def create_app(
             trust=claims.trust,
         )
         runtime.enqueue_job_event(row, "completed")
+        if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+            runtime.notify_all_tiers()
         # NOTE: Do NOT cancel competing submitters' queued/running jobs on ACCEPTED!
         # Goldbach Desk runs a 1-hour shared reward pool window after the first ACCEPTED proof;
         # other submitters who are already queued/compiling/replaying must finish and receive shared points.
@@ -1100,12 +1293,39 @@ def create_app(
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:
             runtime.enqueue_job_event(row, "cancelled")
+            if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+                runtime.notify_all_tiers()
         return JobCancelResponse(
             job_id=job_id,
             status=JobStatus(row["status"]),
             phase=JobPhase(row.get("phase") or JobPhase.CANCELLED.value),
             cancelled=cancelled,
         )
+
+    @app.post(
+        "/api/admin/v1/jobs/{job_id}/timeout-boost",
+        dependencies=[Depends(require_admin)],
+        response_model=JobTimeoutBoostResponse,
+    )
+    async def admin_timeout_boost_job(job_id: str, req: JobTimeoutBoostRequest) -> JobTimeoutBoostResponse:
+        return _apply_timeout_boost_common(job_id, req, source="admin", actor="admin")
+
+    @app.get(
+        "/api/admin/v1/policy/timeout-boost",
+        dependencies=[Depends(require_admin)],
+        response_model=TimeoutBoostPolicyResponse,
+    )
+    async def admin_get_timeout_boost_policy() -> TimeoutBoostPolicyResponse:
+        return runtime.build_timeout_boost_policy_response()
+
+    @app.patch(
+        "/api/admin/v1/policy/timeout-boost",
+        dependencies=[Depends(require_admin)],
+        response_model=TimeoutBoostPolicyResponse,
+    )
+    async def admin_update_timeout_boost_policy(req: TimeoutBoostPolicyUpdateRequest) -> TimeoutBoostPolicyResponse:
+        runtime.update_timeout_boost_config(req)
+        return runtime.build_timeout_boost_policy_response()
 
     @app.post("/api/admin/v1/base-snapshot/refresh", dependencies=[Depends(require_admin)])
     async def admin_refresh_base(req: BaseSnapshotRefreshRequest) -> dict[str, Any]:
