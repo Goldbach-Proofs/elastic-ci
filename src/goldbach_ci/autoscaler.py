@@ -159,6 +159,8 @@ class SignalSample:
     workers: list[ManagedWorkerState] = field(default_factory=list)
     provisioned_indices: list[int] = field(default_factory=list)
     maintenance_enabled: bool = False
+    all_tiers: dict[str, dict[str, int]] = field(default_factory=dict)
+    all_workers_telemetry: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -547,11 +549,21 @@ class AutoscalerWatchdog:
 
         jobs_queued = 0
         jobs_running = 0
+        all_tiers: dict[str, dict[str, int]] = {}
         for t in ov.get("tiers", []):
-            if t.get("tier") == self.cfg.tier:
-                jobs_queued = int(t.get("jobs_queued") or 0)
-                jobs_running = int(t.get("jobs_running") or 0)
-                break
+            t_name = str(t.get("tier") or "")
+            tq = int(t.get("jobs_queued") or 0)
+            tr = int(t.get("jobs_running") or 0)
+            if t_name:
+                all_tiers[t_name] = {
+                    "queued": tq,
+                    "running": tr,
+                    "online": int(t.get("workers_online") or 0),
+                    "busy": int(t.get("workers_busy") or 0),
+                }
+            if t_name == self.cfg.tier:
+                jobs_queued = tq
+                jobs_running = tr
 
         oldest_wait = 0.0
         if jobs_queued > 0:
@@ -572,10 +584,31 @@ class AutoscalerWatchdog:
         w_resp = await self._client.get("/api/admin/v1/workers", headers=self._admin_headers())
         w_resp.raise_for_status()
         workers: list[ManagedWorkerState] = []
+        all_workers_telemetry: list[dict[str, Any]] = []
         for w in w_resp.json():
-            if w.get("tier") != self.cfg.tier:
-                continue
             wid = str(w.get("worker_id") or "")
+            w_tier = str(w.get("tier") or "")
+            if wid:
+                all_workers_telemetry.append(
+                    {
+                        "id": wid,
+                        "tier": w_tier,
+                        "status": str(w.get("status") or "offline"),
+                        "drain": bool(w.get("drain_requested")),
+                        "cpu": round(float(w.get("worker_cpu_cores") or 0.0), 2),
+                        "ram_mb": round(float(w.get("worker_ram_mb") or 0.0), 1),
+                        "swap_mb": round(float(w.get("worker_swap_mb") or 0.0), 1),
+                        "mem_mb": round(float(w.get("worker_mem_mb") or 0.0), 1),
+                        "peak_mb": round(float(w.get("worker_peak_mem_mb") or 0.0), 1),
+                        "sandboxes": int(w.get("active_sandboxes") or 0),
+                        "job": w.get("active_job_id") or None,
+                        "task": w.get("active_job_task_id") or None,
+                        "stage": str(w.get("active_stage") or ""),
+                        "progress": str(w.get("active_progress") or ""),
+                    }
+                )
+            if w_tier != self.cfg.tier:
+                continue
             idx = _parse_worker_index(wid, self.cfg.worker_prefix)
             if idx is None:
                 continue
@@ -590,6 +623,7 @@ class AutoscalerWatchdog:
                 )
             )
         workers.sort(key=lambda w: w.index)
+        all_workers_telemetry.sort(key=lambda item: (item["tier"], item["id"]))
 
         slice_ram_gb, slice_swap_gb = _read_slice_mem_gb(self.cfg.sandbox_slice)
         zram_data_gb, zram_phys_gb, zram_ratio = _read_zram_gb()
@@ -614,6 +648,8 @@ class AutoscalerWatchdog:
             workers=workers,
             provisioned_indices=provisioned,
             maintenance_enabled=maintenance_enabled,
+            all_tiers=all_tiers,
+            all_workers_telemetry=all_workers_telemetry,
         )
 
     async def apply_decision(self, decision: ScalingDecision, sample: SignalSample) -> list[str]:
@@ -690,6 +726,9 @@ class AutoscalerWatchdog:
             "avg_zram_phys_gb": decision.avg_zram_phys_gb,
             "zram_ratio": sample.zram_ratio,
             "disk_swap_mb": sample.disk_swap_mb,
+            "maintenance": sample.maintenance_enabled,
+            "tiers": sample.all_tiers,
+            "workers": sample.all_workers_telemetry,
         }
         try:
             p = Path(self.cfg.jsonl_log_path)
