@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import signal
 import subprocess
 import time
 import uuid
@@ -35,6 +36,38 @@ FORWARDED_ENV_KEYS = (
 # 512 MiB stack ceiling (lazily demand-paged on Linux: untouched pages cost 0 RSS, supports Lean --tstack=400000)
 DEFAULT_STACK_LIMIT_BYTES = 512 * 1024 * 1024
 
+# Linux x86_64/arm64 canonical POSIX signal names (kept explicit so Windows test hosts match Linux workers)
+_POSIX_SIGNAL_NAMES: dict[int, str] = {
+    1: "SIGHUP",
+    2: "SIGINT",
+    3: "SIGQUIT",
+    4: "SIGILL",
+    5: "SIGTRAP",
+    6: "SIGABRT",
+    7: "SIGBUS",
+    8: "SIGFPE",
+    9: "SIGKILL",
+    11: "SIGSEGV",
+    13: "SIGPIPE",
+    14: "SIGALRM",
+    15: "SIGTERM",
+    24: "SIGXCPU",
+    25: "SIGXFSZ",
+}
+
+SIG_KILL = 9
+SIG_XFSZ = 25
+
+
+def signal_name(sig: int) -> str:
+    """Resolve a POSIX signal number to its canonical name (e.g. 25 -> 'SIGXFSZ')."""
+    if sig in _POSIX_SIGNAL_NAMES:
+        return _POSIX_SIGNAL_NAMES[sig]
+    try:
+        return signal.Signals(sig).name
+    except ValueError:
+        return f"SIG{sig}"
+
 
 @dataclass
 class ExecResult:
@@ -48,6 +81,44 @@ class ExecResult:
     timed_out: bool = False
     oom_killed: bool = False
     cancelled: bool = False
+    killed_signal: int | None = None
+    killed_signal_name: str = ""
+    systemd_result: str = ""
+    fsize_limit_mb: int = 0
+
+
+def format_exec_failure(res: ExecResult, tool: str = "process") -> str:
+    """Render a high-signal failure explanation when a sandboxed command dies from a signal or resource limit."""
+    sig = res.killed_signal
+    name = res.killed_signal_name or (signal_name(sig) if sig is not None else "")
+    if sig == SIG_XFSZ:
+        lim = res.fsize_limit_mb or 1024
+        return (
+            f"{tool} killed by SIGXFSZ (signal 25, exit {res.returncode}): "
+            f"output file exceeded sandbox LimitFSIZE={lim} MiB "
+            f"(e.g. single .olean > {lim} MiB); split the module or shrink proof terms"
+        )
+    if sig == 11:
+        stack_mb = DEFAULT_STACK_LIMIT_BYTES // (1024 * 1024)
+        return (
+            f"{tool} killed by SIGSEGV (signal 11, exit {res.returncode}; "
+            f"possible stack overflow exceeding LimitSTACK={stack_mb} MiB or native crash)"
+        )
+    if sig == 6:
+        return (
+            f"{tool} killed by SIGABRT (signal 6, exit {res.returncode}; "
+            "possible assertion failure or C++ std::bad_alloc)"
+        )
+    if sig == 7:
+        return f"{tool} killed by SIGBUS (signal 7, exit {res.returncode})"
+    if sig == 24:
+        return f"{tool} killed by SIGXCPU (signal 24, exit {res.returncode})"
+    if sig is not None:
+        detail = f", systemd result={res.systemd_result}" if res.systemd_result else ""
+        return f"{tool} killed by {name} (signal {sig}{detail}, exit {res.returncode})"
+    if res.systemd_result and res.systemd_result not in ("success", "exit-code"):
+        return f"{tool} exited {res.returncode} (systemd result={res.systemd_result})"
+    return f"{tool} exited {res.returncode}"
 
 
 def format_mem_peak(peak_mem_mb: float, peak_ram_mb: float = 0.0, peak_swap_mb: float = 0.0) -> str:
@@ -196,7 +267,6 @@ class SandboxRunner:
             f"--unit={unit}",
             "--pipe",
             "--wait",
-            "--collect",
             "--quiet",
             f"--working-directory={cwd}",
             "--property=CPUAccounting=yes",
@@ -380,12 +450,36 @@ class SandboxRunner:
 
         rc = proc.returncode if proc.returncode is not None else -1
         wall_s = round(time.monotonic() - t0, 3)
+
+        systemd_result = ""
+        killed_signal: int | None = None
+        killed_signal_name = ""
+        if unit and (rc != 0 or timed_out or cancelled):
+            systemd_result, killed_signal = await asyncio.to_thread(_inspect_and_cleanup_systemd_unit, unit)
+        elif not unit and rc != 0:
+            if rc < 0:
+                killed_signal = -rc
+            elif 128 < rc < 165:
+                killed_signal = rc - 128
+        if killed_signal is not None and killed_signal > 0:
+            killed_signal_name = signal_name(killed_signal)
+        else:
+            killed_signal = None
+
+        non_kill_signal = killed_signal is not None and killed_signal != SIG_KILL and systemd_result != "oom-kill"
         parent_oom = (
             parent_slice_cg is not None
             and rc != 0
+            and not non_kill_signal
             and _read_cgroup_oom_count(parent_slice_cg / "memory.events") > parent_oom_before
         )
-        oom = (oom_detected or parent_oom or rc in (137, -9)) and not timed_out and not cancelled
+        oom = (
+            oom_detected
+            or parent_oom
+            or systemd_result == "oom-kill"
+            or killed_signal == SIG_KILL
+            or rc in (137, -9)
+        ) and not timed_out and not cancelled
         return ExecResult(
             returncode=rc,
             stdout=out_b.decode("utf-8", errors="replace"),
@@ -397,6 +491,10 @@ class SandboxRunner:
             timed_out=timed_out,
             oom_killed=oom,
             cancelled=cancelled,
+            killed_signal=killed_signal,
+            killed_signal_name=killed_signal_name,
+            systemd_result=systemd_result,
+            fsize_limit_mb=int(limits.fsize_mb),
         )
 
 
@@ -446,6 +544,61 @@ def _read_cgroup_oom_count(path: Path) -> int:
 
 def _check_cgroup_oom(path: Path) -> bool:
     return _read_cgroup_oom_count(path) > 0
+
+
+def _parse_systemd_show_props(output: str) -> tuple[str, int | None]:
+    """Parse `systemctl show -p Result -p ExecMainCode -p ExecMainStatus` output.
+
+    Returns `(systemd_result, killed_signal)`. In Linux waitid/siginfo_t:
+    ExecMainCode == 2 (CLD_KILLED) or 3 (CLD_DUMPED) means ExecMainStatus is the POSIX signal number.
+    """
+    props: dict[str, str] = {}
+    for line in (output or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    result = props.get("Result", "")
+    killed_sig: int | None = None
+    try:
+        code = int(props.get("ExecMainCode", "0") or "0")
+        status = int(props.get("ExecMainStatus", "0") or "0")
+        if code in (2, 3) and status > 0:
+            killed_sig = status
+    except ValueError:
+        pass
+    return result, killed_sig
+
+
+def _inspect_and_cleanup_systemd_unit(unit: str) -> tuple[str, int | None]:
+    """Read final Result/signal from a failed transient systemd unit, then reset-failed to unload it."""
+    service = f"{unit}.service"
+    result = ""
+    killed_sig: int | None = None
+    try:
+        proc = subprocess.run(
+            ["systemctl", "show", service, "-p", "Result", "-p", "ExecMainCode", "-p", "ExecMainStatus"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            result, killed_sig = _parse_systemd_show_props(proc.stdout)
+    except Exception:
+        pass
+    finally:
+        try:
+            subprocess.run(
+                ["systemctl", "reset-failed", service],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    return result, killed_sig
 
 
 def _terminate(pid: int, unit: str | None) -> None:

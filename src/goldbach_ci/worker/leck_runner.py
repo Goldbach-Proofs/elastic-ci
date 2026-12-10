@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - Windows dev hosts
 from ..shared.hashing import sha256_file
 from ..shared.policy import is_base_import, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
-from .sandbox import SandboxRunner, format_mem_peak
+from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -738,12 +738,26 @@ class LeckRunner:
                 )
 
             if report is None:
-                diag = (res.stderr or res.stdout or f"leck exited {res.returncode}").strip()[-2000:]
-                log_fn(f"[LECK] FAIL ({eff_j}j/{eff_t}t) rc={res.returncode}: {diag}")
-                verdict = Verdict.REJECTED if res.returncode == 1 else Verdict.ERROR
+                raw_out = (res.stderr or res.stdout or "").strip()
+                sig_note = (
+                    format_exec_failure(res, "leck")
+                    if (
+                        res.killed_signal is not None
+                        or (res.systemd_result and res.systemd_result not in ("success", "exit-code"))
+                    )
+                    else ""
+                )
+                if sig_note and raw_out:
+                    diag = f"{sig_note}\n{raw_out}"[-2000:]
+                else:
+                    diag = (sig_note or raw_out or f"leck exited {res.returncode}")[-2000:]
+                sig_tag = f" sig={res.killed_signal_name}" if res.killed_signal_name else ""
+                log_fn(f"[LECK] FAIL ({eff_j}j/{eff_t}t) rc={res.returncode}{sig_tag}: {diag}")
+                verdict = Verdict.REJECTED if (res.returncode == 1 or res.killed_signal == SIG_XFSZ) else Verdict.ERROR
+                err_code = "fsize_limit_exceeded" if res.killed_signal == SIG_XFSZ else "leck_failed"
                 return LeckOutcome(
                     verdict,
-                    "leck_failed",
+                    err_code,
                     diag,
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
@@ -1156,11 +1170,25 @@ class LeckRunner:
 
         report = _parse_json_tail(res.stdout)
         if report is None:
-            diag = (res.stderr or res.stdout or f"leck goal exited {res.returncode}").strip()[-2000:]
-            log_fn(f"[STMT] ERROR (leck_failed) rc={res.returncode} wall={res.wall_s:.2f}s: {diag}")
+            raw_out = (res.stderr or res.stdout or "").strip()
+            sig_note = (
+                format_exec_failure(res, "leck goal")
+                if (
+                    res.killed_signal is not None
+                    or (res.systemd_result and res.systemd_result not in ("success", "exit-code"))
+                )
+                else ""
+            )
+            if sig_note and raw_out:
+                diag = f"{sig_note}\n{raw_out}"[-2000:]
+            else:
+                diag = (sig_note or raw_out or f"leck goal exited {res.returncode}")[-2000:]
+            sig_tag = f" sig={res.killed_signal_name}" if res.killed_signal_name else ""
+            err_code = "fsize_limit_exceeded" if res.killed_signal == SIG_XFSZ else "leck_failed"
+            log_fn(f"[STMT] ERROR ({err_code}) rc={res.returncode}{sig_tag} wall={res.wall_s:.2f}s: {diag}")
             return LeckOutcome(
                 Verdict.ERROR,
-                "leck_failed",
+                err_code,
                 diag,
                 replay_ms=elapsed_ms,
                 peak_mem_mb=res.peak_mem_mb,
