@@ -16,6 +16,8 @@ from goldbach_ci.worker.sandbox import ExecResult
 class FakeSandbox:
     """Controllable sandbox double that records (cmd, env, cpus, mem, active_count) and simulates OOM/errors."""
 
+    mode = "systemd"
+
     def __init__(self, handler: Any, *, sandbox_swap_mb: int = 0) -> None:
         self.handler = handler
         self.sandbox_swap_mb = sandbox_swap_mb
@@ -305,6 +307,42 @@ async def test_compile_error_fails_fast_without_oom_backoff(tmp_path: Path) -> N
     assert res.error_code == "compile_error"
     assert res.backoff_steps == 0
     assert len(sandbox.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returncode", "stderr", "expected_code"),
+    [
+        (226, "Failed at step NAMESPACE\nadditional details", "sandbox_launch_failed"),
+        (1, "error: type mismatch", "compile_error"),
+    ],
+)
+async def test_sandbox_launch_failure_vs_lean_error(
+    tmp_path: Path, returncode: int, stderr: str, expected_code: str
+) -> None:
+    dag = {"Conjectures.Test.Broken": []}
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=8.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        return ExecResult(returncode=returncode, stdout="", stderr=stderr, wall_s=0.01, peak_mem_mb=400.0)
+
+    compiler = DagCompiler(sandbox=FakeSandbox(handler), lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=lambda _: None,
+    )
+
+    assert res.ok is False
+    assert res.error_code == expected_code
+    if returncode == 226:
+        assert "exit 226" in res.diagnostic
+        assert "Failed at step NAMESPACE" in res.diagnostic
+        assert "additional details" not in res.diagnostic
 
 
 @pytest.mark.asyncio

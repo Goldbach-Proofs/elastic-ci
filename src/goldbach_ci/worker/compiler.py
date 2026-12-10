@@ -355,6 +355,21 @@ class DagCompiler:
                     )
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
+                    if self.sandbox.mode == "systemd" and (
+                        200 <= res.returncode <= 243 or "Failed to start transient service unit" in res.stderr
+                    ):
+                        stderr_line = res.stderr.strip().partition("\n")[0]
+                        log_fn(f"[FAIL] LAUNCH {mod}  exit={res.returncode}  {stderr_line}")
+                        return (
+                            mod,
+                            None,
+                            "sandbox_launch_failed",
+                            f"sandbox launch failed on {mod} (exit {res.returncode}): {stderr_line}",
+                            res.peak_mem_mb,
+                            res.peak_ram_mb,
+                            res.peak_swap_mb,
+                            dyn_slots,
+                        )
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
                     diag = _extract_lean_error_diag(combined, res.returncode, limit=2000)
                     log_fn(

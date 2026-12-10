@@ -670,7 +670,8 @@ class LeckRunner:
             if report is None:
                 diag = (res.stderr or res.stdout or f"leck exited {res.returncode}").strip()[-2000:]
                 log_fn(f"[LECK] FAIL ({eff_j}j/{eff_t}t) rc={res.returncode}: {diag}")
-                verdict = Verdict.REJECTED if res.returncode == 1 else Verdict.ERROR
+                launch_failed = "Failed to start transient service unit" in res.stderr
+                verdict = Verdict.REJECTED if res.returncode == 1 and not launch_failed else Verdict.ERROR
                 return LeckOutcome(
                     verdict,
                     "leck_failed",

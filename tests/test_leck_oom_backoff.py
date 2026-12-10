@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from goldbach_ci.shared.protocol import ResourceLimits, Verdict
 from goldbach_ci.worker.leck_runner import LeckRunner, build_leck_ladder
 from goldbach_ci.worker.sandbox import ExecResult
@@ -196,3 +198,38 @@ def test_leck_runner_rejects_oom_on_final_rung(tmp_path: Path) -> None:
     assert out.error_code == "oom_killed"
     assert out.backoff_steps == 0
     assert len(sb.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        ("Failed to start transient service unit: Unit gbci-job-1.service already exists.", Verdict.ERROR),
+        ("leck: replay failed", Verdict.REJECTED),
+    ],
+)
+def test_leck_runner_launch_failure_is_error(tmp_path: Path, stderr: str, expected: Verdict) -> None:
+    mods = ["Conjectures.Cuts.TaskSingle"]
+    work_dir, out_root, base_dir, store_dir, entry = _setup_fake_submission(tmp_path, mods)
+
+    async def handler(_rec: dict[str, Any]) -> ExecResult:
+        return ExecResult(returncode=1, stdout="", stderr=stderr, wall_s=0.1, peak_mem_mb=100.0)
+
+    runner = LeckRunner(sandbox=FakeLeckSandbox(handler), lean_bin="lean", leck_bin="leck", leck_worker_bin="leck-worker")  # type: ignore[arg-type]
+    out = asyncio.run(
+        runner.verify_submission(
+            kind="verify_proof",
+            module=mods[0],
+            entry_file=entry,
+            statement_text="True",
+            work_dir=work_dir,
+            out_root=out_root,
+            base_dir=base_dir,
+            leck_store_dir=store_dir,
+            files_sha256={"lean/Conjectures/Cuts/TaskSingle.lean": "b" * 64},
+            limits=ResourceLimits(cpus=16.0, memory_mb=65536, compile_timeout_s=600, replay_timeout_s=600),
+            log_fn=lambda _: None,
+            compiled_modules=mods,
+            submission_module_count=1,
+        )
+    )
+    assert out.verdict == expected
