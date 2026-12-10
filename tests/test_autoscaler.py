@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from goldbach_ci.autoscaler import (
     AutoscalerConfig,
     AutoscalerEngine,
@@ -181,3 +183,92 @@ def test_summarize_signal_log(tmp_path: Path) -> None:
     assert "Samples : 2" in report
     assert "scale_up=1" in report
     assert "grh-9" in report
+
+
+@pytest.mark.asyncio
+async def test_autoscaler_records_per_worker_and_all_tier_telemetry(tmp_path: Path) -> None:
+    import httpx2
+
+    from goldbach_ci.autoscaler import AutoscalerWatchdog
+
+    def _handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/admin/v1/overview":
+            return httpx2.Response(
+                200,
+                json={
+                    "maintenance": {"enabled": False, "reject_new_jobs": False},
+                    "tiers": [
+                        {"tier": "standard", "workers_online": 2, "workers_busy": 1, "jobs_queued": 12, "jobs_running": 1},
+                        {"tier": "grh", "workers_online": 6, "workers_busy": 2, "jobs_queued": 5, "jobs_running": 2},
+                        {"tier": "statement", "workers_online": 1, "workers_busy": 0, "jobs_queued": 3, "jobs_running": 0},
+                    ],
+                },
+            )
+        if request.url.path == "/api/admin/v1/workers":
+            return httpx2.Response(
+                200,
+                json=[
+                    {
+                        "worker_id": "std-1",
+                        "tier": "standard",
+                        "status": "online",
+                        "drain_requested": False,
+                        "worker_cpu_cores": 2.45,
+                        "worker_ram_mb": 4120.3,
+                        "worker_swap_mb": 256.0,
+                        "worker_mem_mb": 4376.3,
+                        "worker_peak_mem_mb": 5100.0,
+                        "active_sandboxes": 2,
+                        "active_job_id": "job_std_1",
+                        "active_job_task_id": "L-small",
+                        "active_stage": "compiling",
+                        "active_progress": "2/4",
+                    },
+                    {
+                        "worker_id": "grh-1",
+                        "tier": "grh",
+                        "status": "online",
+                        "drain_requested": False,
+                        "worker_cpu_cores": 7.8,
+                        "worker_ram_mb": 28400.0,
+                        "worker_swap_mb": 9100.5,
+                        "worker_mem_mb": 37500.5,
+                        "worker_peak_mem_mb": 41000.0,
+                        "active_sandboxes": 4,
+                        "active_job_id": "job_grh_1",
+                        "active_job_task_id": "L-big",
+                        "active_stage": "compiling",
+                        "active_progress": "50/128",
+                    },
+                ],
+            )
+        if request.url.path == "/api/admin/v1/jobs":
+            return httpx2.Response(200, json={"items": []})
+        return httpx2.Response(404)
+
+    jsonl = tmp_path / "autoscaler-signals.jsonl"
+    cfg = AutoscalerConfig(
+        dry_run=True,
+        jsonl_log_path=str(jsonl),
+        workers_env_dir=str(tmp_path),
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler), base_url="http://test") as client:
+        daemon = AutoscalerWatchdog(cfg, http_client=client)
+        await daemon.tick_once()
+
+    lines = jsonl.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["maintenance"] is False
+    assert rec["tiers"]["standard"] == {"queued": 12, "running": 1, "online": 2, "busy": 1}
+    assert rec["tiers"]["grh"] == {"queued": 5, "running": 2, "online": 6, "busy": 2}
+    assert rec["tiers"]["statement"] == {"queued": 3, "running": 0, "online": 1, "busy": 0}
+    wmap = {w["id"]: w for w in rec["workers"]}
+    assert set(wmap.keys()) == {"grh-1", "std-1"}
+    assert wmap["std-1"]["ram_mb"] == 4120.3
+    assert wmap["std-1"]["swap_mb"] == 256.0
+    assert wmap["std-1"]["cpu"] == 2.45
+    assert wmap["std-1"]["job"] == "job_std_1"
+    assert wmap["grh-1"]["mem_mb"] == 37500.5
+    assert wmap["grh-1"]["stage"] == "compiling"
+
