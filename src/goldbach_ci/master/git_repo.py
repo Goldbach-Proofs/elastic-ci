@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 
 from ..shared.config import GitHubSyncConfig
 from ..shared.hashing import sha256_bytes
@@ -75,7 +75,7 @@ class GitHubAppAuth:
                 "repositories": [self._repo_short_name()],
                 "permissions": {"contents": "write", "pull_requests": "write"},
             }
-            with httpx.Client(timeout=15.0) as client:
+            with httpx2.Client(timeout=15.0) as client:
                 resp = client.post(url, headers=headers, json=payload_full)
                 if resp.status_code == 422:
                     payload_min = {
@@ -102,7 +102,7 @@ class GitHubAppAuth:
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "goldbach-ci-v4",
             }
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx2.AsyncClient(timeout=15.0) as client:
                 inst_resp = await client.get(
                     f"https://api.github.com/app/installations/{self.installation_id}",
                     headers=headers,
@@ -478,7 +478,7 @@ class ProofRepoManager:
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx2.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(f"https://api.github.com/users/{clean}", headers=headers)
             if resp.status_code == 200:
                 uid = int(resp.json()["id"])
@@ -665,7 +665,7 @@ class ProofRepoManager:
                 f"| @{job.get('submitter', '-')} | `{job.get('model') or '-'}` | `{(job.get('harness') or '-')}{hv}` |"
             )
         title = f"ci(merge-train): merge {len(committed)} verified proof(s)"
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx2.AsyncClient(timeout=20.0) as client:
             create = await client.post(
                 f"https://api.github.com/repos/{self.cfg.repo}/pulls",
                 headers=headers,

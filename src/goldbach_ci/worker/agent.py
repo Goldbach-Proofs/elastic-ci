@@ -19,7 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 
 import goldbach_ci as _goldbach_ci_pkg
 
@@ -121,7 +121,7 @@ def _detect_leck_version(leck_bin: str) -> str:
 
 
 class WorkerAgent:
-    def __init__(self, cfg: WorkerConfig, *, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, cfg: WorkerConfig, *, http_client: httpx2.AsyncClient | None = None) -> None:
         self.cfg = cfg
         self.master_url = cfg.master_url.rstrip("/")
         self.work_dir = Path(cfg.work_dir).resolve()
@@ -153,10 +153,10 @@ class WorkerAgent:
             oom_ladder=cfg.leck_oom_backoff_ladder,
         )
         self._external_client = http_client is not None
-        self._client = http_client or httpx.AsyncClient(
+        self._client = http_client or httpx2.AsyncClient(
             base_url=self.master_url,
             headers={"Authorization": f"Bearer {cfg.worker_jwt}"},
-            timeout=httpx.Timeout(45.0, connect=10.0),
+            timeout=httpx2.Timeout(45.0, connect=10.0),
         )
         self._stop = asyncio.Event()
         self._drain = False
@@ -1498,16 +1498,16 @@ class WorkerAgent:
             return f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
         return None
 
-    def _make_external_http_client(self, *, timeout_s: float = 300.0) -> httpx.AsyncClient:
+    def _make_external_http_client(self, *, timeout_s: float = 300.0) -> httpx2.AsyncClient:
         conc = max(1, int(self.cfg.cache_fetch_concurrency))
-        limits = httpx.Limits(max_connections=max(12, conc * 2), max_keepalive_connections=max(8, conc))
-        return httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_s, connect=30.0),
+        limits = httpx2.Limits(max_connections=max(12, conc * 2), max_keepalive_connections=max(8, conc))
+        return httpx2.AsyncClient(
+            timeout=httpx2.Timeout(timeout_s, connect=30.0),
             limits=limits,
             http2=_HTTP2_AVAILABLE,
         )
 
-    async def _download_bytes(self, url: str, *, client: httpx.AsyncClient | None = None) -> bytes:
+    async def _download_bytes(self, url: str, *, client: httpx2.AsyncClient | None = None) -> bytes:
         rel = self._master_relative_storage_path(url)
         if rel is not None:
             resp = await self._client.get(rel)

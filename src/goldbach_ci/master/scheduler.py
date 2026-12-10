@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 from prometheus_client import Counter, Gauge, generate_latest
 
 from ..shared.config import MasterConfig
@@ -91,7 +91,7 @@ class MasterRuntime:
             try:
                 async def _load_pages() -> bool:
                     got_any_page = False
-                    async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                    async with httpx2.AsyncClient(timeout=4.0, follow_redirects=True) as client:
                         offset = 0
                         while offset < 2000:
                             r = await client.get(
@@ -175,7 +175,7 @@ class MasterRuntime:
 
         sem = asyncio.Semaphore(2)
 
-        async def _fetch_other(client: httpx.AsyncClient, tid: str) -> tuple[str, int | None, float]:
+        async def _fetch_other(client: httpx2.AsyncClient, tid: str) -> tuple[str, int | None, float]:
             prev_val = self._task_points_cache.get(tid, (None, 0.0))[0]
             async with sem:
                 q_tid = quote(tid, safe="")
@@ -193,7 +193,7 @@ class MasterRuntime:
                 return tid, prev_val, 30.0
 
         try:
-            async with httpx.AsyncClient(timeout=2.5, follow_redirects=True) as client:
+            async with httpx2.AsyncClient(timeout=2.5, follow_redirects=True) as client:
                 fetched = await asyncio.wait_for(
                     asyncio.gather(*(_fetch_other(client, tid) for tid in missing_other), return_exceptions=True),
                     timeout=4.0,
@@ -524,7 +524,7 @@ class MasterRuntime:
         delivered = 0
         if not due:
             return 0
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx2.AsyncClient(timeout=10.0) as client:
             for item in due:
                 raw_body = item["payload_json"].encode("utf-8")
                 ts = int(time.time())
@@ -671,7 +671,7 @@ class MasterRuntime:
         else:
             body = {"rule": rule, "text": text, "at": datetime.now(UTC).isoformat()}
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx2.AsyncClient(timeout=8.0) as client:
                 await client.post(self.cfg.alerts.webhook_url, json=body)
         except Exception as exc:
             LOG.warning("Failed to send alert %s: %s", rule, exc)

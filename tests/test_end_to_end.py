@@ -9,7 +9,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from goldbach_ci.master.app import create_app
@@ -86,9 +86,9 @@ def build_test_master(tmp_path: Path, *, remote_cache: bool = True):
 @pytest.mark.asyncio
 async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Path) -> None:
     cfg, store, storage, _repo, app = build_test_master(tmp_path, remote_cache=True)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         # 1. Admin issues a stateless JWT for std-1
         tok_resp = await client.post(
             "/api/admin/v1/tokens/issue",
@@ -237,11 +237,11 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) -> None:
     cfg, store, _storage, _repo, app = build_test_master(tmp_path, remote_cache=False)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     std_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-1", tier="standard").jwt
     grh_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="grh-1", tier="grh").jwt
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         # GRH auto-routing test: submitter asks for standard, but bundle imports Main -> auto-routed to grh!
         grh_stmt = "True"
         grh_arc = make_targz({
@@ -449,7 +449,7 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         }
     )
 
-    async def submit_job(client: httpx.AsyncClient, jid: str, user: str) -> httpx.Response:
+    async def submit_job(client: httpx2.AsyncClient, jid: str, user: str) -> httpx2.Response:
         meta = {
             "job_id": jid,
             "task_id": "L-race-task",
@@ -468,8 +468,8 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
             files={"bundle": ("RaceTask.tar.gz", arc, "application/gzip")},
         )
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. Alice submits job-a1 and Bob submits job-b1 on the same task; both start running.
         assert (await submit_job(client, "job-a1", "alice")).status_code == 202
         assert (await submit_job(client, "job-b1", "bob")).status_code == 202

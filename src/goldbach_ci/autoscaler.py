@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
+import httpx2
 from pydantic import BaseModel, Field
 
 from .worker.sysinfo import _slice_cgroup_dir
@@ -509,15 +509,15 @@ def _parse_worker_index(worker_id: str, prefix: str) -> int | None:
 
 
 class AutoscalerWatchdog:
-    def __init__(self, cfg: AutoscalerConfig, *, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, cfg: AutoscalerConfig, *, http_client: httpx2.AsyncClient | None = None) -> None:
         self.cfg = cfg
         self.engine = AutoscalerEngine(cfg)
         self._cpu = _CpuDeltaSampler()
         self._stop = asyncio.Event()
         self._external_client = http_client is not None
-        self._client = http_client or httpx.AsyncClient(
+        self._client = http_client or httpx2.AsyncClient(
             base_url=cfg.master_url.rstrip("/"),
-            timeout=httpx.Timeout(10.0),
+            timeout=httpx2.Timeout(10.0),
         )
         self._last_summary_ts: float = 0.0
 
