@@ -1,0 +1,394 @@
+"""Pathway 1: Web Control Plane <-> Master (/ci/v4/*) routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi.responses import JSONResponse
+
+from ..shared.hashing import sha256_bytes, sha256_text
+from ..shared.policy import (
+    MAX_BUNDLE_ARCHIVE_BYTES,
+    is_grh_import,
+    resolve_statement_imports,
+    validate_bundle,
+    validate_statement_text,
+)
+from ..shared.protocol import (
+    JobCancelRequest,
+    JobCancelResponse,
+    JobDetailResponse,
+    JobKind,
+    JobLogReadResponse,
+    JobPhase,
+    JobStatus,
+    JobSubmitMeta,
+    JobSubmitResponse,
+    JobTimeoutBoostRequest,
+    JobTimeoutBoostResponse,
+    TimeoutBoostPolicyResponse,
+    normalize_compile_profile,
+)
+from .db import parse_dt, utc_now
+from .routes_deps import MasterContext, _err
+from .scheduler import PROM_JOBS_SUBMITTED
+
+
+def build_web_router(ctx: MasterContext) -> APIRouter:
+    router = APIRouter()
+    cfg = ctx.cfg
+    master_store = ctx.store
+    master_storage = ctx.storage
+    master_repo = ctx.repo
+    runtime = ctx.runtime
+    require_web = ctx.require_web
+    _attach_worker_points = ctx.attach_worker_points
+    _attach_job_points = ctx.attach_job_points
+    _attach_detail_points = ctx.attach_detail_points
+    _apply_timeout_boost_common = ctx.apply_timeout_boost
+    _list_jobs_filtered = ctx.list_jobs_filtered
+
+    # ── Pathway 1: Web <-> Master (/ci/v4/*) ─────────────────────────
+
+    @router.post("/ci/v4/jobs", dependencies=[Depends(require_web)])
+    async def submit_job(
+        meta: str = Form(...),
+        bundle: UploadFile | None = File(default=None),
+    ) -> Response:
+        t0 = time.monotonic()
+        try:
+            parsed = JobSubmitMeta.model_validate_json(meta)
+        except Exception as exc:
+            return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
+
+        if parsed.tier not in cfg.tiers:
+            if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
+                return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
+        try:
+            norm_compile_profile = normalize_compile_profile(parsed.compile_profile)
+        except ValueError as exc:
+            return _err(422, "invalid_compile_profile", str(exc))
+
+        # Idempotent check before unpacking
+        existing = master_store.get_job_row(parsed.job_id)
+        if existing is not None:
+            ex_ec = int(existing.get("extra_compile_timeout_s") or 0)
+            ex_er = int(existing.get("extra_replay_timeout_s") or 0)
+            ex_lim = runtime.effective_limits(
+                existing["tier"],
+                None,
+                None,
+                submitter=str(existing.get("submitter") or ""),
+                extra_compile_timeout_s=ex_ec,
+                extra_replay_timeout_s=ex_er,
+            )
+            resp = JobSubmitResponse(
+                job_id=existing["job_id"],
+                status=JobStatus(existing["status"]),
+                phase=JobPhase(existing.get("phase") or JobPhase.QUEUED.value),
+                tier=existing["tier"],
+                bundle_sha256=existing["bundle_sha256"],
+                file_count=int(existing["file_count"]),
+                external_imports=sorted(json.loads(existing["external_dag_json"] or "{}").keys()),
+                extra_compile_timeout_s=ex_ec,
+                extra_replay_timeout_s=ex_er,
+                effective_compile_timeout_s=ex_lim.compile_timeout_s,
+                effective_replay_timeout_s=ex_lim.replay_timeout_s,
+                effective_job_timeout_s=ex_lim.effective_job_timeout_s(),
+                guard_ms=0,
+                queued_at=parse_dt(existing["created_at"]) or utc_now(),
+            )
+            return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+        # Verify statement integrity & static guardrails
+        if sha256_text(parsed.frozen_statement) != parsed.statement_sha256.lower():
+            return _err(422, "statement_sha256_mismatch", "frozen_statement SHA-256 does not match statement_sha256")
+        stmt_viols = validate_statement_text(parsed.frozen_statement)
+        if stmt_viols:
+            return _err(422, "static_guard_failed", "statement failed static guard", [v.to_dict() for v in stmt_viols])
+
+        bundle_key: str | None = None
+        bundle_sha: str | None = None
+        file_count = 0
+        submission_dag: dict[str, list[str]] = {}
+        external_dag: dict[str, list[str]] = {}
+        ext_hashes: dict[str, str] = {}
+        uses_grh = any(is_grh_import(imp) for imp in parsed.statement_imports)
+        has_community_deps = False
+        snap = master_repo.snapshot
+        target_main_sha = snap.main_sha
+
+        if parsed.kind == "check_statement":
+            stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+            if not stmt_res.ok:
+                if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
+                    return _err(
+                        503,
+                        "repo_unavailable",
+                        "proof repository snapshot is not yet ready; retry shortly",
+                        [v.to_dict() for v in stmt_res.violations],
+                    )
+                return _err(
+                    422,
+                    "static_guard_failed",
+                    f"statement_imports failed static guard ({len(stmt_res.violations)} violation(s))",
+                    [v.to_dict() for v in stmt_res.violations],
+                )
+            external_dag = stmt_res.external_dag
+            ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
+            uses_grh = stmt_res.uses_grh
+            has_community_deps = stmt_res.has_community_deps
+        elif parsed.kind in ("verify_proof", "refute"):
+            if bundle is None:
+                return _err(422, "missing_bundle", f"kind={parsed.kind} requires a .tar.gz bundle file")
+            raw_archive = await bundle.read(MAX_BUNDLE_ARCHIVE_BYTES + 1)
+            if len(raw_archive) > MAX_BUNDLE_ARCHIVE_BYTES:
+                return _err(413, "archive_too_large", f"bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
+            actual_sha = sha256_bytes(raw_archive)
+            if parsed.bundle_sha256 and actual_sha != parsed.bundle_sha256.lower():
+                return _err(422, "bundle_sha256_mismatch", f"expected {parsed.bundle_sha256}, got {actual_sha}")
+
+            guard = validate_bundle(
+                raw_archive,
+                expected_module=parsed.module,
+                expected_entry_file=parsed.entry_file,
+                main_community_graph=snap.community_graph,
+            )
+            if not guard.ok:
+                if snap.main_sha is None and all(v.code == "unknown_external_import" for v in guard.violations):
+                    return _err(
+                        503,
+                        "repo_unavailable",
+                        "proof repository snapshot is not yet ready; retry shortly",
+                        [v.to_dict() for v in guard.violations],
+                    )
+                return _err(
+                    422,
+                    "static_guard_failed",
+                    f"bundle failed static guard ({len(guard.violations)} violation(s))",
+                    [v.to_dict() for v in guard.violations],
+                )
+            bundle_sha = actual_sha
+            bundle_key = f"bundles/{parsed.job_id}/{actual_sha}.tar.gz"
+            await master_storage.put_bytes(bundle_key, raw_archive)
+            file_count = len(guard.files or {})
+            submission_dag = guard.submission_dag or {}
+            external_dag = dict(guard.external_dag or {})
+            uses_grh = uses_grh or guard.uses_grh
+            if parsed.statement_imports:
+                stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+                if not stmt_res.ok:
+                    if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
+                        return _err(
+                            503,
+                            "repo_unavailable",
+                            "proof repository snapshot is not yet ready; retry shortly",
+                            [v.to_dict() for v in stmt_res.violations],
+                        )
+                    return _err(
+                        422,
+                        "static_guard_failed",
+                        f"statement_imports failed static guard ({len(stmt_res.violations)} violation(s))",
+                        [v.to_dict() for v in stmt_res.violations],
+                    )
+                for mod_k, deps_v in stmt_res.external_dag.items():
+                    if mod_k not in external_dag:
+                        external_dag[mod_k] = list(deps_v)
+                    else:
+                        external_dag[mod_k] = list(dict.fromkeys([*external_dag[mod_k], *deps_v]))
+                uses_grh = uses_grh or stmt_res.uses_grh
+            ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
+            has_community_deps = bool(external_dag)
+
+        # Tier routing for check_statement (by actual transitive dependencies):
+        # - Direct or transitive GRH imports (Main/Statements/Lib.*/New.*) -> grh
+        # - Non-GRH community Conjectures.* imports -> grh when route_all_to_grh=True (avoid stranding
+        #   in an unmanned/removed standard queue), otherwise standard (needs full dep compile budget)
+        # - Pure base imports -> dedicated `statement` tier if configured & online; otherwise fall back
+        #   to grh (when route_all_to_grh=True) or standard
+        # For verify_proof/refute: when route_all_to_grh or uses_grh is True, route directly to grh_tier.
+        effective_tier = parsed.tier
+        if parsed.kind == "check_statement":
+            if uses_grh and cfg.grh_tier in cfg.tiers:
+                effective_tier = cfg.grh_tier
+            elif has_community_deps:
+                if cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
+                    effective_tier = cfg.grh_tier
+                elif "standard" in cfg.tiers:
+                    effective_tier = "standard"
+                elif cfg.grh_tier in cfg.tiers:
+                    effective_tier = cfg.grh_tier
+                else:
+                    effective_tier = parsed.tier
+            elif cfg.statement_tier in cfg.tiers and master_store.has_online_worker(cfg.statement_tier):
+                effective_tier = cfg.statement_tier
+            elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
+                effective_tier = cfg.grh_tier
+            elif parsed.tier == cfg.statement_tier and "standard" in cfg.tiers:
+                effective_tier = "standard"
+            else:
+                effective_tier = parsed.tier
+        elif (cfg.route_all_to_grh or uses_grh) and cfg.grh_tier in cfg.tiers:
+            effective_tier = cfg.grh_tier
+
+        boost_err = runtime.validate_submit_timeout_boost(
+            kind=parsed.kind,
+            tier=effective_tier,
+            extra_compile_timeout_s=parsed.extra_compile_timeout_s,
+            extra_replay_timeout_s=parsed.extra_replay_timeout_s,
+        )
+        if boost_err is not None:
+            b_code, b_msg, b_details = boost_err
+            return _err(422, b_code, b_msg, b_details or None)
+
+        if target_main_sha:
+            await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
+
+        guard_ms = int((time.monotonic() - t0) * 1000)
+        row, created = master_store.create_job(
+            job_id=parsed.job_id,
+            task_id=parsed.task_id,
+            kind=JobKind(parsed.kind),
+            tier=effective_tier,
+            module=parsed.module,
+            entry_file=parsed.entry_file,
+            frozen_statement=parsed.frozen_statement,
+            statement_sha256=parsed.statement_sha256.lower(),
+            statement_imports=parsed.statement_imports,
+            submission_dag=submission_dag,
+            external_dag=external_dag,
+            external_sources_sha256=ext_hashes,
+            submitter=parsed.submitter,
+            submitter_github_id=parsed.submitter_github_id,
+            submitted_at=parsed.submitted_at,
+            model=parsed.model,
+            harness=parsed.harness,
+            harness_version=parsed.harness_version,
+            callback_url=parsed.callback_url,
+            bundle_key=bundle_key,
+            bundle_sha256=bundle_sha,
+            file_count=file_count,
+            max_attempts=cfg.max_attempts,
+            compile_profile=norm_compile_profile,
+            extra_compile_timeout_s=parsed.extra_compile_timeout_s,
+            extra_replay_timeout_s=parsed.extra_replay_timeout_s,
+            timeout_boost_reason=parsed.timeout_boost_reason,
+            target_main_sha=target_main_sha,
+        )
+        if created:
+            PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
+            if parsed.kind in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value) and parsed.task_id:
+                superseded_rows = master_store.cancel_superseded_jobs_for_submitter(
+                    job_id=parsed.job_id,
+                    task_id=parsed.task_id,
+                    kind=JobKind(parsed.kind),
+                    submitter=parsed.submitter,
+                    submitter_github_id=parsed.submitter_github_id,
+                    reason=f"superseded_by_new_submission:{parsed.job_id}",
+                )
+                for srow in superseded_rows:
+                    runtime.enqueue_job_event(srow, "cancelled")
+            runtime.notify_tier(effective_tier)
+
+        eff_ec = int(row.get("extra_compile_timeout_s") or 0)
+        eff_er = int(row.get("extra_replay_timeout_s") or 0)
+        eff_lim = runtime.effective_limits(
+            row["tier"],
+            None,
+            None,
+            submitter=str(row.get("submitter") or ""),
+            extra_compile_timeout_s=eff_ec,
+            extra_replay_timeout_s=eff_er,
+        )
+        resp = JobSubmitResponse(
+            job_id=row["job_id"],
+            status=JobStatus(row["status"]),
+            phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
+            tier=row["tier"],
+            uses_grh=uses_grh,
+            bundle_sha256=row["bundle_sha256"],
+            file_count=int(row["file_count"]),
+            external_imports=sorted(external_dag.keys()),
+            extra_compile_timeout_s=eff_ec,
+            extra_replay_timeout_s=eff_er,
+            effective_compile_timeout_s=eff_lim.compile_timeout_s,
+            effective_replay_timeout_s=eff_lim.replay_timeout_s,
+            effective_job_timeout_s=eff_lim.effective_job_timeout_s(),
+            guard_ms=guard_ms,
+            queued_at=parse_dt(row["created_at"]) or utc_now(),
+        )
+        return JSONResponse(status_code=202 if created else 200, content=resp.model_dump(mode="json"))
+
+    @router.get("/ci/v4/policy/timeout-boost", dependencies=[Depends(require_web)], response_model=TimeoutBoostPolicyResponse)
+    async def web_timeout_boost_policy() -> TimeoutBoostPolicyResponse:
+        return runtime.build_timeout_boost_policy_response()
+
+    @router.get("/ci/v4/jobs/{job_id}", dependencies=[Depends(require_web)], response_model=JobDetailResponse)
+    async def web_get_job(job_id: str) -> JobDetailResponse:
+        detail = master_store.get_job_detail(job_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        limits = runtime.effective_limits(
+            detail.tier,
+            None,
+            None,
+            submitter=detail.submitter,
+            extra_compile_timeout_s=detail.extra_compile_timeout_s,
+            extra_replay_timeout_s=detail.extra_replay_timeout_s,
+        )
+        return detail.model_copy(
+            update={
+                "effective_compile_timeout_s": limits.compile_timeout_s,
+                "effective_replay_timeout_s": limits.replay_timeout_s,
+                "effective_job_timeout_s": limits.effective_job_timeout_s(),
+            }
+        )
+
+    @router.post(
+        "/ci/v4/jobs/{job_id}/timeout-boost",
+        dependencies=[Depends(require_web)],
+        response_model=JobTimeoutBoostResponse,
+    )
+    async def web_timeout_boost_job(job_id: str, req: JobTimeoutBoostRequest) -> JobTimeoutBoostResponse:
+        return _apply_timeout_boost_common(job_id, req, source="web", actor="goldbach-web")
+
+    @router.get("/ci/v4/jobs/{job_id}/log", dependencies=[Depends(require_web)], response_model=JobLogReadResponse)
+    async def web_get_job_log(
+        job_id: str,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=131_072, ge=1, le=524_288),
+    ) -> JobLogReadResponse:
+        res = master_store.read_job_log(job_id, offset=offset, limit=limit)
+        if res is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        content, next_offset, total_bytes, finished = res
+        return JobLogReadResponse(
+            job_id=job_id,
+            offset=offset,
+            next_offset=next_offset,
+            total_bytes=total_bytes,
+            content=content,
+            finished=finished,
+        )
+
+    @router.post("/ci/v4/jobs/{job_id}/cancel", dependencies=[Depends(require_web)], response_model=JobCancelResponse)
+    async def web_cancel_job(job_id: str, req: JobCancelRequest) -> JobCancelResponse:
+        row, cancelled = master_store.cancel_job(job_id, req.reason)
+        if row is None:
+            raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
+        if cancelled:
+            runtime.enqueue_job_event(row, "cancelled")
+            if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+                runtime.notify_all_tiers()
+        return JobCancelResponse(
+            job_id=job_id,
+            status=JobStatus(row["status"]),
+            phase=JobPhase(row.get("phase") or JobPhase.CANCELLED.value),
+            cancelled=cancelled,
+        )
+
+
+    return router

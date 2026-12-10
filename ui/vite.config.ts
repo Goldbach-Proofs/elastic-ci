@@ -9,6 +9,34 @@ export default defineConfig({
     outDir: resolve(import.meta.dirname, "../src/goldbach_ci/master/static"),
     emptyOutDir: true,
     sourcemap: false,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "vendor-zrender",
+              test: /node_modules[\\/]zrender/,
+              priority: 30,
+            },
+            {
+              name: "vendor-echarts",
+              test: /node_modules[\\/]echarts/,
+              priority: 25,
+            },
+            {
+              name: "vendor-vue",
+              test: /node_modules[\\/](?:vue|@vue)/,
+              priority: 20,
+            },
+            {
+              name: "vendor-icons",
+              test: /node_modules[\\/]lucide-vue-next/,
+              priority: 15,
+            },
+          ],
+        },
+      },
+    },
   },
   server: {
     port: 5173,
