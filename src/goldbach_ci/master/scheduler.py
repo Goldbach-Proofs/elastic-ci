@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -13,7 +14,7 @@ from typing import Any
 import httpx2
 from prometheus_client import Counter, Gauge, generate_latest
 
-from ..shared.config import MasterConfig
+from ..shared.config import MasterConfig, TimeoutBoostConfig
 from ..shared.hashing import sign_webhook_body
 from ..shared.protocol import (
     ArchiveStatus,
@@ -26,6 +27,9 @@ from ..shared.protocol import (
     PresignedGrant,
     ProofManifest,
     ResourceLimits,
+    TierTimeoutBoostView,
+    TimeoutBoostPolicyResponse,
+    TimeoutBoostPolicyUpdateRequest,
     TrustLevel,
     Verdict,
     WebArchivedPayload,
@@ -260,11 +264,14 @@ class MasterRuntime:
         while not self._stop.is_set():
             ev = self._event_for_tier(tier)
             ev.clear()
+            tb_policy = self.get_timeout_boost_config()
             row = self.store.lease_next_job(
                 worker_id=worker_id,
                 tier=tier,
                 base_snapshot_id=base_snapshot_id,
                 lease_timeout_s=self.cfg.lease_timeout_s,
+                max_concurrent_boosted_global=tb_policy.max_concurrent_boosted_global,
+                max_concurrent_boosted_per_submitter=tb_policy.max_concurrent_boosted_per_submitter,
             )
             if row is not None:
                 self.enqueue_job_event(row, "running")
@@ -280,6 +287,122 @@ class MasterRuntime:
                 return None
         return None
 
+    _TIMEOUT_BOOST_KV_KEY = "timeout_boost_policy_override"
+
+    def get_timeout_boost_config(self) -> TimeoutBoostConfig:
+        """Return effective TimeoutBoostConfig (TOML base merged with any persisted admin override)."""
+        base = self.cfg.timeout_boost.model_dump()
+        raw = self.store.get_kv(self._TIMEOUT_BOOST_KV_KEY)
+        if raw:
+            try:
+                override = json.loads(raw)
+                if isinstance(override, dict):
+                    base.update(override)
+            except Exception:
+                pass
+        return TimeoutBoostConfig.model_validate(base)
+
+    def update_timeout_boost_config(self, patch: TimeoutBoostPolicyUpdateRequest) -> TimeoutBoostConfig:
+        """Persist runtime admin policy updates into kv_state and wake waiting workers."""
+        cur = self.get_timeout_boost_config().model_dump()
+        updates = patch.model_dump(exclude_none=True)
+        cur.update(updates)
+        validated = TimeoutBoostConfig.model_validate(cur)
+        self.store.set_kv(self._TIMEOUT_BOOST_KV_KEY, validated.model_dump_json())
+        self.notify_all_tiers()
+        return validated
+
+    def tier_timeout_boost_bounds(self, tier: str, policy: TimeoutBoostConfig | None = None) -> tuple[int, int]:
+        """Return `(max_extra_compile_s, max_extra_replay_s)` allowed for `tier` under policy."""
+        pol = policy or self.get_timeout_boost_config()
+        base = self.cfg.tiers.get(tier) or next(iter(self.cfg.tiers.values()))
+        max_extra_c = max(0, pol.max_compile_timeout_s - base.compile_timeout_s)
+        max_extra_r = max(0, pol.max_replay_timeout_s - base.replay_timeout_s)
+        return max_extra_c, max_extra_r
+
+    def build_timeout_boost_policy_response(self) -> TimeoutBoostPolicyResponse:
+        pol = self.get_timeout_boost_config()
+        running_b, queued_b = self.store.count_active_boosted_jobs()
+        tiers_view: dict[str, TierTimeoutBoostView] = {}
+        for tname, lim in self.cfg.tiers.items():
+            max_ec = max(0, pol.max_compile_timeout_s - lim.compile_timeout_s)
+            max_er = max(0, pol.max_replay_timeout_s - lim.replay_timeout_s)
+            tiers_view[tname] = TierTimeoutBoostView(
+                tier=tname,
+                base_compile_timeout_s=lim.compile_timeout_s,
+                base_replay_timeout_s=lim.replay_timeout_s,
+                base_job_timeout_s=lim.effective_job_timeout_s(),
+                max_compile_timeout_s=max(lim.compile_timeout_s, pol.max_compile_timeout_s),
+                max_replay_timeout_s=max(lim.replay_timeout_s, pol.max_replay_timeout_s),
+                max_extra_compile_timeout_s=max_ec,
+                max_extra_replay_timeout_s=max_er,
+                max_extra_compile_hours=round(max_ec / 3600.0, 2),
+                max_extra_replay_hours=round(max_er / 3600.0, 2),
+            )
+        return TimeoutBoostPolicyResponse(
+            enabled=pol.enabled,
+            points_per_hour=pol.points_per_hour,
+            step_seconds=pol.step_seconds,
+            require_step_multiple=pol.require_step_multiple,
+            max_compile_timeout_s=pol.max_compile_timeout_s,
+            max_replay_timeout_s=pol.max_replay_timeout_s,
+            max_concurrent_boosted_global=pol.max_concurrent_boosted_global,
+            max_concurrent_boosted_per_submitter=pol.max_concurrent_boosted_per_submitter,
+            active_boosted_running=running_b,
+            active_boosted_queued=queued_b,
+            tiers=tiers_view,
+        )
+
+    def validate_submit_timeout_boost(
+        self,
+        *,
+        kind: str,
+        tier: str,
+        extra_compile_timeout_s: int,
+        extra_replay_timeout_s: int,
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        """Validate submit-time timeout boost. Returns `(code, message, details)` on error or `None`."""
+        if extra_compile_timeout_s <= 0 and extra_replay_timeout_s <= 0:
+            return None
+        pol = self.get_timeout_boost_config()
+        if not pol.enabled:
+            return ("timeout_boost_disabled", "timeout boost is currently disabled by CI policy", {})
+        if kind not in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value):
+            return (
+                "timeout_boost_not_supported",
+                f"timeout boost is only supported for verify_proof/refute jobs (got {kind})",
+                {"kind": kind},
+            )
+        if pol.require_step_multiple and pol.step_seconds > 0:
+            if (extra_compile_timeout_s % pol.step_seconds) != 0 or (extra_replay_timeout_s % pol.step_seconds) != 0:
+                return (
+                    "timeout_boost_invalid_step",
+                    f"extra timeout must be a multiple of {pol.step_seconds}s",
+                    {"step_seconds": pol.step_seconds},
+                )
+        max_ec, max_er = self.tier_timeout_boost_bounds(tier, pol)
+        if extra_compile_timeout_s > max_ec:
+            return (
+                "timeout_boost_exceeds_limit",
+                f"extra_compile_timeout_s={extra_compile_timeout_s}s exceeds tier {tier!r} maximum extra {max_ec}s",
+                {
+                    "tier": tier,
+                    "max_compile_timeout_s": pol.max_compile_timeout_s,
+                    "max_extra_compile_timeout_s": max_ec,
+                },
+            )
+        if extra_replay_timeout_s > max_er:
+            return (
+                "timeout_boost_exceeds_limit",
+                f"extra_replay_timeout_s={extra_replay_timeout_s}s exceeds tier {tier!r} maximum extra {max_er}s",
+                {
+                    "tier": tier,
+                    "max_replay_timeout_s": pol.max_replay_timeout_s,
+                    "max_extra_replay_timeout_s": max_er,
+                },
+            )
+        return None
+
     def effective_limits(
         self,
         tier: str,
@@ -287,22 +410,35 @@ class MasterRuntime:
         max_memory_mb: int | None,
         *,
         submitter: str = "",
+        extra_compile_timeout_s: int = 0,
+        extra_replay_timeout_s: int = 0,
     ) -> ResourceLimits:
         base = self.cfg.tiers.get(tier) or next(iter(self.cfg.tiers.values()))
+        pol = self.get_timeout_boost_config()
         cpus = min(base.cpus, max_cpus) if max_cpus is not None else base.cpus
         mem = min(base.memory_mb, max_memory_mb) if max_memory_mb is not None else base.memory_mb
-        replay_s = base.replay_timeout_s
-        job_s = base.job_timeout_s
+
+        extra_c = max(0, int(extra_compile_timeout_s or 0))
+        extra_r = max(0, int(extra_replay_timeout_s or 0))
+        compile_cap = max(base.compile_timeout_s, pol.max_compile_timeout_s)
+        replay_cap = max(base.replay_timeout_s, pol.max_replay_timeout_s)
+
+        compile_s = min(compile_cap, base.compile_timeout_s + extra_c)
+        replay_s = min(replay_cap, base.replay_timeout_s + extra_r)
         if submitter == "goldbach-assembly" and self.cfg.assembly_replay_timeout_s > replay_s:
-            extra_s = self.cfg.assembly_replay_timeout_s - replay_s
             replay_s = self.cfg.assembly_replay_timeout_s
-            job_s = max(base.effective_job_timeout_s(), job_s + extra_s) if job_s > 0 else 0
+
+        extra_total_s = max(0, compile_s - base.compile_timeout_s) + max(0, replay_s - base.replay_timeout_s)
+        job_s = base.job_timeout_s
+        if job_s > 0 and extra_total_s > 0:
+            job_s = max(base.effective_job_timeout_s() + extra_total_s, job_s + extra_total_s)
+
         return ResourceLimits(
             cpus=max(0.25, cpus),
             memory_mb=max(256, mem),
             cache_fetch_timeout_s=base.cache_fetch_timeout_s,
             dep_compile_timeout_s=base.dep_compile_timeout_s,
-            compile_timeout_s=base.compile_timeout_s,
+            compile_timeout_s=compile_s,
             replay_timeout_s=replay_s,
             statement_timeout_s=base.statement_timeout_s,
             job_timeout_s=job_s,
@@ -340,6 +476,8 @@ class MasterRuntime:
             verdict=Verdict(job_row["verdict"]) if job_row.get("verdict") else None,
             error_code=job_row.get("error_code"),
             diagnostic=job_row.get("diagnostic") or "",
+            extra_compile_timeout_s=int(job_row.get("extra_compile_timeout_s") or 0),
+            extra_replay_timeout_s=int(job_row.get("extra_replay_timeout_s") or 0),
             manifest=manifest,
             metrics=partial_metrics or (detail.metrics if detail else None),
             trust_level=TrustLevel.TRUSTED,

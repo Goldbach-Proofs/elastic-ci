@@ -10,6 +10,7 @@ import re
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -250,6 +251,7 @@ class SandboxRunner:
         cancel_event: asyncio.Event | None = None,
         cpus_override: float | None = None,
         memory_mb_override: int | None = None,
+        deadline_fn: Callable[[], float] | None = None,
     ) -> ExecResult:
         self.ensure_pool_limits(limits)
         full_cmd, unit = self.build_command(
@@ -358,7 +360,8 @@ class SandboxRunner:
                     cancelled = True
                     _terminate(proc.pid, unit)
                     return
-                if now_mono >= deadline:
+                cur_deadline = deadline_fn() if deadline_fn is not None else deadline
+                if now_mono >= cur_deadline:
                     timed_out = True
                     _terminate(proc.pid, unit)
                     return
