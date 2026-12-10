@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
+import psutil
 
 import goldbach_ci as _goldbach_ci_pkg
 
@@ -121,6 +123,94 @@ def _detect_leck_version(leck_bin: str) -> str:
         return ""
 
 
+_OWNER_META_FILE = ".owner.json"
+_ORPHAN_UNOWNED_MAX_AGE_S = 86400.0  # 24h (> max 16h boosted job) for legacy pre-4.2.15 dirs
+_ORPHAN_REAP_INTERVAL_S = 1800.0     # Re-sweep every 30 minutes
+
+
+def reap_orphan_work_dirs(
+    work_dir: Path,
+    *,
+    current_worker_id: str,
+    active_job_dir: Path | None = None,
+    unowned_max_age_s: float = _ORPHAN_UNOWNED_MAX_AGE_S,
+    now_ts: float | None = None,
+) -> list[str]:
+    """Safely remove stale/crashed `job-*` temp directories left behind in a shared `work_dir`.
+
+    Rules:
+    - Never touches `active_job_dir` or non-`job-*` entries (e.g. `prewarm-v4`).
+    - When `.owner.json` is present on the same hostname:
+      - Reaps if `worker_id == current_worker_id` and `pid != os.getpid()` (our own crashed run), OR
+      - Reaps if `pid` no longer exists according to `psutil.pid_exists(pid)`.
+      - Never touches directories owned by another live PID.
+    - When `.owner.json` is absent or from another hostname:
+      - Only reaps if directory mtime is older than `unowned_max_age_s` (default 24h).
+    """
+    if not work_dir.is_dir():
+        return []
+    now = time.time() if now_ts is None else now_ts
+    my_host = socket.gethostname()
+    my_pid = os.getpid()
+    active_resolved = active_job_dir.resolve() if active_job_dir is not None else None
+    removed: list[str] = []
+
+    try:
+        entries = list(work_dir.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry.is_dir() or not entry.name.startswith("job-"):
+            continue
+        try:
+            if active_resolved is not None and entry.resolve() == active_resolved:
+                continue
+        except OSError:
+            continue
+
+        should_remove = False
+        owner_file = entry / _OWNER_META_FILE
+        if owner_file.is_file():
+            try:
+                meta = json.loads(owner_file.read_text(encoding="utf-8"))
+                owner_host = str(meta.get("hostname") or "")
+                owner_wid = str(meta.get("worker_id") or "")
+                owner_pid = meta.get("pid")
+                created_at = float(meta.get("created_at") or 0.0)
+                if owner_host == my_host:
+                    if owner_wid and owner_wid == current_worker_id and owner_pid != my_pid:
+                        should_remove = True
+                    elif isinstance(owner_pid, int) and owner_pid > 0 and owner_pid != my_pid and not psutil.pid_exists(owner_pid):
+                        should_remove = True
+                elif created_at > 0 and (now - created_at) >= unowned_max_age_s:
+                    should_remove = True
+            except Exception:
+                # Corrupt/partial owner file: fall back to conservative age check
+                try:
+                    if (now - entry.stat().st_mtime) >= unowned_max_age_s:
+                        should_remove = True
+                except OSError:
+                    pass
+        else:
+            try:
+                if (now - entry.stat().st_mtime) >= unowned_max_age_s:
+                    should_remove = True
+            except OSError:
+                pass
+
+        if should_remove:
+            try:
+                shutil.rmtree(entry)
+                removed.append(entry.name)
+            except OSError as exc:
+                LOG.warning("Failed to reap orphan work dir %s: %s", entry, exc)
+
+    if removed:
+        LOG.info("Reaped %d orphan work dir(s) under %s: %s", len(removed), work_dir, ", ".join(removed[:8]))
+    return removed
+
+
 class WorkerAgent:
     def __init__(self, cfg: WorkerConfig, *, http_client: httpx2.AsyncClient | None = None) -> None:
         self.cfg = cfg
@@ -133,12 +223,13 @@ class WorkerAgent:
         self._leck_version = "mock" if cfg.mock_executor else _detect_leck_version(cfg.leck_bin)
 
         self.cache = SharedLocalCache(Path(cfg.cache_dir), max_gb=cfg.max_cache_gb)
+        self._worker_id = _worker_id_from_jwt(cfg.worker_jwt)
         self.sandbox = SandboxRunner(
             mode=cfg.sandbox,
             sandbox_user=cfg.sandbox_user,
             sandbox_slice=cfg.sandbox_slice,
             sandbox_swap_mb=cfg.sandbox_swap_mb,
-            worker_id=_worker_id_from_jwt(cfg.worker_jwt),
+            worker_id=self._worker_id,
         )
         self.compiler = DagCompiler(
             sandbox=self.sandbox,
@@ -162,9 +253,11 @@ class WorkerAgent:
         self._stop = asyncio.Event()
         self._drain = False
         self._current_job: ActiveJobProgress | None = None
+        self._current_job_dir: Path | None = None
         self._current_job_limits: ResourceLimits | None = None
         self._current_job_log_fn: Any = None
         self._current_job_peak_mem_mb: float = 0.0
+        self._last_orphan_reap_ts: float = 0.0
         self._current_cancel: asyncio.Event | None = None
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
@@ -236,6 +329,14 @@ class WorkerAgent:
                 loop.add_signal_handler(sig, self.request_graceful_stop)
             except (NotImplementedError, RuntimeError):
                 pass
+
+        await asyncio.to_thread(
+            reap_orphan_work_dirs,
+            self.work_dir,
+            current_worker_id=self._worker_id,
+            active_job_dir=self._current_job_dir,
+        )
+        self._last_orphan_reap_ts = time.monotonic()
 
         hb_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
         self._maybe_start_goal_env_warm()
@@ -389,6 +490,14 @@ class WorkerAgent:
         while True:
             try:
                 self._check_local_upgrade_drift()
+                if (time.monotonic() - self._last_orphan_reap_ts) >= _ORPHAN_REAP_INTERVAL_S:
+                    self._last_orphan_reap_ts = time.monotonic()
+                    await asyncio.to_thread(
+                        reap_orphan_work_dirs,
+                        self.work_dir,
+                        current_worker_id=self._worker_id,
+                        active_job_dir=self._current_job_dir,
+                    )
                 resp = await self.send_heartbeat_once()
                 if resp is None:
                     # Fatal auth rejection (401/403) already set self._stop.
@@ -438,8 +547,24 @@ class WorkerAgent:
         self._current_job_limits = lease.resource_limits
 
         job_tmp = Path(tempfile.mkdtemp(prefix=f"job-{job_id[:20]}-", dir=self.work_dir))
+        self._current_job_dir = job_tmp
         try:
             job_tmp.chmod(0o777)
+        except OSError:
+            pass
+        try:
+            (job_tmp / _OWNER_META_FILE).write_text(
+                json.dumps(
+                    {
+                        "worker_id": self._worker_id,
+                        "hostname": socket.gethostname(),
+                        "pid": os.getpid(),
+                        "job_id": job_id,
+                        "created_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
         except OSError:
             pass
         log_file = job_tmp / f"{job_id}.log"
@@ -528,6 +653,7 @@ class WorkerAgent:
                 log_flusher.cancel()
                 await asyncio.gather(log_flusher, return_exceptions=True)
             self._current_job = None
+            self._current_job_dir = None
             self._current_job_limits = None
             self._current_job_log_fn = None
             self._current_cancel = None

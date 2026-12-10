@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from goldbach_ci import __version__
-from goldbach_ci.master.db import MasterStore, _worker_supports_v426_statement, utc_now
+from goldbach_ci.master.db import MasterStore, _worker_supports_statement_goal, utc_now
 from goldbach_ci.master.git_repo import ProofRepoManager
 from goldbach_ci.shared.config import GitHubSyncConfig, WorkerConfig
 from goldbach_ci.shared.hashing import sha256_bytes
@@ -34,13 +34,13 @@ def _make_claims(worker_id: str, tier: str = "grh") -> WorkerJwtClaims:
 
 def test_mixed_version_statement_lease_gating(tmp_path: Path) -> None:
     """Pre-4.2.6 or pre-leck-0.4.0 workers must not lease check_statement jobs, but can still lease proofs."""
-    assert _worker_supports_v426_statement("4.2.5", "0.3.6") is False
-    assert _worker_supports_v426_statement("4.2.6", "0.3.6") is False
-    assert _worker_supports_v426_statement("4.2.5", "0.4.0") is False
-    assert _worker_supports_v426_statement("4.2.6", "0.4.0") is True
-    assert _worker_supports_v426_statement("4.2.7", "0.4.0") is True
-    assert _worker_supports_v426_statement("4.2.7", "mock") is True
-    assert _worker_supports_v426_statement("", "") is True
+    assert _worker_supports_statement_goal("4.2.5", "0.3.6") is False
+    assert _worker_supports_statement_goal("4.2.6", "0.3.6") is False
+    assert _worker_supports_statement_goal("4.2.5", "0.4.0") is False
+    assert _worker_supports_statement_goal("4.2.6", "0.4.0") is True
+    assert _worker_supports_statement_goal("4.2.7", "0.4.0") is True
+    assert _worker_supports_statement_goal("4.2.7", "mock") is True
+    assert _worker_supports_statement_goal("", "") is True
 
     store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
     try:

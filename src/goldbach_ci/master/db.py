@@ -244,8 +244,8 @@ def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
 
 
-def _worker_supports_v426_statement(worker_version: str | None, leck_version: str | None) -> bool:
-    """Gate `check_statement` jobs so pre-4.2.6 / pre-leck-0.4.0 workers never false-reject them."""
+def _worker_supports_statement_goal(worker_version: str | None, leck_version: str | None) -> bool:
+    """Gate `check_statement` jobs so older workers lacking `leck goal` (>= 0.4.0) never false-reject them."""
     wv = _parse_semver_tuple(worker_version)
     if wv is not None and wv < MIN_STATEMENT_WORKER_VERSION:
         return False
@@ -711,7 +711,7 @@ class MasterStore:
                 return None
 
             can_run_stmt = (
-                _worker_supports_v426_statement(wrow["worker_version"], wrow["leck_version"])
+                _worker_supports_statement_goal(wrow["worker_version"], wrow["leck_version"])
                 if wrow is not None
                 else True
             )

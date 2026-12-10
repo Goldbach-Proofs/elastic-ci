@@ -1,0 +1,16 @@
+[Unit]
+Description=Goldbach CI v4 Low-Priority Bottom-Up Topological Cache Prewarmer
+After=network-online.target goldbach-ci-master.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/goldbach-ci-v4/master.env
+ExecStart=/opt/goldbach-ci-v4/.venv/bin/python /opt/goldbach-ci-v4/tools/prewarm_cache.py --max-lanes 3 --threads 2
+Nice=15
+IOSchedulingClass=idle
+Restart=no
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

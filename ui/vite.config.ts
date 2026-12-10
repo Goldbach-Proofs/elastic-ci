@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [vue()],
   base: "./",
   build: {
-    outDir: resolve(__dirname, "../src/goldbach_ci/master/static"),
+    outDir: resolve(import.meta.dirname, "../src/goldbach_ci/master/static"),
     emptyOutDir: true,
     sourcemap: false,
   },
