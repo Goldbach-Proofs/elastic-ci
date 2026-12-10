@@ -59,6 +59,7 @@ from ..shared.protocol import (
     JobTimeoutBoostResponse,
     PublicStatusResponse,
     SourceGrant,
+    TierTimeoutUpdateRequest,
     TimeoutBoostPolicyResponse,
     TimeoutBoostPolicyUpdateRequest,
     TrustLevel,
@@ -258,8 +259,6 @@ def create_app(
             idempotency_key=req.idempotency_key,
             max_extra_compile_s=max_ec,
             max_extra_replay_s=max_er,
-            require_step_multiple=(pol.require_step_multiple and source != "admin"),
-            step_seconds=pol.step_seconds,
         )
         if err_code is not None or row is None:
             status_code = 404 if err_code == "job_not_found" else 409 if err_code in (
@@ -1334,7 +1333,33 @@ def create_app(
 
     @app.get("/api/admin/v1/tiers", dependencies=[Depends(require_admin)])
     async def admin_tiers() -> dict[str, Any]:
-        return {k: v.model_dump(mode="json") for k, v in cfg.tiers.items()}
+        return {k: v.model_dump(mode="json") for k, v in runtime.get_all_effective_tiers().items()}
+
+    @app.patch(
+        "/api/admin/v1/tiers/{tier}/timeouts",
+        dependencies=[Depends(require_admin)],
+        response_model=TimeoutBoostPolicyResponse,
+    )
+    async def admin_update_tier_timeouts(tier: str, req: TierTimeoutUpdateRequest) -> TimeoutBoostPolicyResponse:
+        if tier not in cfg.tiers:
+            raise HTTPException(
+                status_code=404, detail={"code": "tier_not_found", "message": f"unknown tier {tier!r}"}
+            )
+        runtime.update_tier_timeouts(tier, req)
+        return runtime.build_timeout_boost_policy_response()
+
+    @app.delete(
+        "/api/admin/v1/tiers/{tier}/timeouts",
+        dependencies=[Depends(require_admin)],
+        response_model=TimeoutBoostPolicyResponse,
+    )
+    async def admin_reset_tier_timeouts(tier: str) -> TimeoutBoostPolicyResponse:
+        if tier not in cfg.tiers:
+            raise HTTPException(
+                status_code=404, detail={"code": "tier_not_found", "message": f"unknown tier {tier!r}"}
+            )
+        runtime.reset_tier_timeouts(tier)
+        return runtime.build_timeout_boost_policy_response()
 
     # ── Vue 3 SPA Static Hosting + History Fallback ───────────────────
 

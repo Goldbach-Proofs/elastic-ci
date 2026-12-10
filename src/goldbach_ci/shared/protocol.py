@@ -654,9 +654,14 @@ class JobTimeoutBoostResponse(BaseModel):
 
 class TierTimeoutBoostView(BaseModel):
     tier: str
+    base_cache_fetch_timeout_s: int = 900
+    base_dep_compile_timeout_s: int = 3600
     base_compile_timeout_s: int
     base_replay_timeout_s: int
+    base_statement_timeout_s: int = 120
     base_job_timeout_s: int
+    raw_job_timeout_s: int = 0
+    has_override: bool = False
     max_compile_timeout_s: int
     max_replay_timeout_s: int
     max_extra_compile_timeout_s: int
@@ -665,11 +670,17 @@ class TierTimeoutBoostView(BaseModel):
     max_extra_replay_hours: float
 
 
+class TierTimeoutUpdateRequest(BaseModel):
+    cache_fetch_timeout_s: int | None = Field(default=None, ge=10, le=86400)
+    dep_compile_timeout_s: int | None = Field(default=None, ge=10, le=86400)
+    compile_timeout_s: int | None = Field(default=None, ge=10, le=86400)
+    replay_timeout_s: int | None = Field(default=None, ge=10, le=86400)
+    statement_timeout_s: int | None = Field(default=None, ge=10, le=86400)
+    job_timeout_s: int | None = Field(default=None, ge=0, le=172800)
+
+
 class TimeoutBoostPolicyResponse(BaseModel):
     enabled: bool = True
-    points_per_hour: int = 100
-    step_seconds: int = 3600
-    require_step_multiple: bool = False
     max_compile_timeout_s: int = 28800
     max_replay_timeout_s: int = 28800
     max_concurrent_boosted_global: int = 0
@@ -681,9 +692,6 @@ class TimeoutBoostPolicyResponse(BaseModel):
 
 class TimeoutBoostPolicyUpdateRequest(BaseModel):
     enabled: bool | None = None
-    points_per_hour: int | None = Field(default=None, ge=0)
-    step_seconds: int | None = Field(default=None, ge=60)
-    require_step_multiple: bool | None = None
     max_compile_timeout_s: int | None = Field(default=None, ge=60, le=86400)
     max_replay_timeout_s: int | None = Field(default=None, ge=60, le=86400)
     max_concurrent_boosted_global: int | None = Field(default=None, ge=0)

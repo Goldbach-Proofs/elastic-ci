@@ -171,9 +171,14 @@ export interface TimeoutBoostAuditEntry {
 
 export interface TierTimeoutBoostView {
   tier: string;
+  base_cache_fetch_timeout_s?: number;
+  base_dep_compile_timeout_s?: number;
   base_compile_timeout_s: number;
   base_replay_timeout_s: number;
+  base_statement_timeout_s?: number;
   base_job_timeout_s: number;
+  raw_job_timeout_s?: number;
+  has_override?: boolean;
   max_compile_timeout_s: number;
   max_replay_timeout_s: number;
   max_extra_compile_timeout_s: number;
@@ -184,9 +189,6 @@ export interface TierTimeoutBoostView {
 
 export interface TimeoutBoostPolicy {
   enabled: boolean;
-  points_per_hour: number;
-  step_seconds: number;
-  require_step_multiple: boolean;
   max_compile_timeout_s: number;
   max_replay_timeout_s: number;
   max_concurrent_boosted_global: number;

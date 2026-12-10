@@ -133,14 +133,23 @@ const policySaving = ref(false);
 const policyMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
 const policyForm = ref({
   enabled: true,
-  points_per_hour: 100,
-  step_seconds: 3600,
-  require_step_multiple: false,
   max_compile_hours: 8,
   max_replay_hours: 8,
   max_concurrent_boosted_global: 0,
   max_concurrent_boosted_per_submitter: 0,
 });
+
+interface TierTimeoutDraft {
+  compile_min: number;
+  replay_min: number;
+  dep_compile_min: number;
+  cache_fetch_min: number;
+  job_min: number;
+  dirty: boolean;
+}
+const tierTimeoutForms = ref<Record<string, TierTimeoutDraft>>({});
+const tierSaving = ref<Record<string, boolean>>({});
+const tierMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
 
 const jobBoostForm = ref({
   add_compile_hours: 0,
@@ -150,18 +159,33 @@ const jobBoostForm = ref({
 const jobBoostBusy = ref(false);
 const jobBoostMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
 
+function syncTierFormsFromServer(pol: TimeoutBoostPolicy, forceTier?: string) {
+  const next = { ...tierTimeoutForms.value };
+  for (const [name, tv] of Object.entries(pol.tiers || {})) {
+    const existing = next[name];
+    if (existing && existing.dirty && forceTier !== name) continue;
+    next[name] = {
+      compile_min: Math.round((tv.base_compile_timeout_s || 0) / 60),
+      replay_min: Math.round((tv.base_replay_timeout_s || 0) / 60),
+      dep_compile_min: Math.round((tv.base_dep_compile_timeout_s ?? 3600) / 60),
+      cache_fetch_min: Math.round((tv.base_cache_fetch_timeout_s ?? 900) / 60),
+      job_min: Math.round((tv.raw_job_timeout_s ?? tv.base_job_timeout_s ?? 0) / 60),
+      dirty: false,
+    };
+  }
+  tierTimeoutForms.value = next;
+}
+
 function syncPolicyFormFromServer(pol: TimeoutBoostPolicy) {
   policyForm.value = {
     enabled: pol.enabled,
-    points_per_hour: pol.points_per_hour,
-    step_seconds: pol.step_seconds,
-    require_step_multiple: pol.require_step_multiple,
     max_compile_hours: Math.round((pol.max_compile_timeout_s / 3600) * 100) / 100,
     max_replay_hours: Math.round((pol.max_replay_timeout_s / 3600) * 100) / 100,
     max_concurrent_boosted_global: pol.max_concurrent_boosted_global,
     max_concurrent_boosted_per_submitter: pol.max_concurrent_boosted_per_submitter,
   };
   policyFormDirty.value = false;
+  syncTierFormsFromServer(pol);
 }
 
 function fmtDurationSec(sec: number | null | undefined): string {
@@ -713,6 +737,8 @@ async function refreshAll() {
       timeoutBoostPolicy.value = tbPol;
       if (!policyFormDirty.value) {
         syncPolicyFormFromServer(tbPol);
+      } else {
+        syncTierFormsFromServer(tbPol);
       }
     }
   } catch (err: unknown) {
@@ -785,9 +811,6 @@ async function saveTimeoutBoostPolicy() {
   try {
     const payload = {
       enabled: policyForm.value.enabled,
-      points_per_hour: Math.max(0, Math.round(Number(policyForm.value.points_per_hour) || 0)),
-      step_seconds: Math.max(60, Math.round(Number(policyForm.value.step_seconds) || 3600)),
-      require_step_multiple: policyForm.value.require_step_multiple,
       max_compile_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(policyForm.value.max_compile_hours) || 8) * 3600))),
       max_replay_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(policyForm.value.max_replay_hours) || 8) * 3600))),
       max_concurrent_boosted_global: Math.max(0, Math.round(Number(policyForm.value.max_concurrent_boosted_global) || 0)),
@@ -815,8 +838,6 @@ function applyPolicyPreset(kind: "default_8_8" | "peak_guard" | "unlimited_conc"
   policyMsg.value = null;
   if (kind === "default_8_8") {
     policyForm.value.enabled = true;
-    policyForm.value.points_per_hour = 100;
-    policyForm.value.step_seconds = 3600;
     policyForm.value.max_compile_hours = 8;
     policyForm.value.max_replay_hours = 8;
   } else if (kind === "peak_guard") {
@@ -825,6 +846,57 @@ function applyPolicyPreset(kind: "default_8_8" | "peak_guard" | "unlimited_conc"
   } else if (kind === "unlimited_conc") {
     policyForm.value.max_concurrent_boosted_global = 0;
     policyForm.value.max_concurrent_boosted_per_submitter = 0;
+  }
+}
+
+async function saveTierTimeouts(tierName: string) {
+  const draft = tierTimeoutForms.value[tierName];
+  if (!draft || tierSaving.value[tierName]) return;
+  tierSaving.value = { ...tierSaving.value, [tierName]: true };
+  tierMsg.value = null;
+  try {
+    const payload = {
+      compile_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(draft.compile_min) || 1) * 60))),
+      replay_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(draft.replay_min) || 1) * 60))),
+      dep_compile_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(draft.dep_compile_min) || 1) * 60))),
+      cache_fetch_timeout_s: Math.max(10, Math.min(86400, Math.round((Number(draft.cache_fetch_min) || 1) * 60))),
+      job_timeout_s: Math.max(0, Math.min(172800, Math.round((Number(draft.job_min) || 0) * 60))),
+    };
+    const updated = await apiFetch<TimeoutBoostPolicy>(
+      `/api/admin/v1/tiers/${encodeURIComponent(tierName)}/timeouts`,
+      adminToken.value,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    );
+    timeoutBoostPolicy.value = updated;
+    syncTierFormsFromServer(updated, tierName);
+    tierMsg.value = {
+      kind: "ok",
+      text: `档位 ${tierName} 默认超时已更新并持久化（新派发任务立即生效，在跑任务不受影响）。`,
+    };
+  } catch (err: unknown) {
+    tierMsg.value = { kind: "err", text: err instanceof Error ? err.message : String(err) };
+  } finally {
+    tierSaving.value = { ...tierSaving.value, [tierName]: false };
+  }
+}
+
+async function resetTierTimeouts(tierName: string) {
+  if (tierSaving.value[tierName]) return;
+  tierSaving.value = { ...tierSaving.value, [tierName]: true };
+  tierMsg.value = null;
+  try {
+    const updated = await apiFetch<TimeoutBoostPolicy>(
+      `/api/admin/v1/tiers/${encodeURIComponent(tierName)}/timeouts`,
+      adminToken.value,
+      { method: "DELETE" },
+    );
+    timeoutBoostPolicy.value = updated;
+    syncTierFormsFromServer(updated, tierName);
+    tierMsg.value = { kind: "ok", text: `档位 ${tierName} 已恢复为 master.toml 默认超时配置。` };
+  } catch (err: unknown) {
+    tierMsg.value = { kind: "err", text: err instanceof Error ? err.message : String(err) };
+  } finally {
+    tierSaving.value = { ...tierSaving.value, [tierName]: false };
   }
 }
 
@@ -1774,16 +1846,7 @@ onUnmounted(() => {
               {{ timeoutBoostPolicy.enabled ? "已开启" : "已暂停" }}
             </span>
           </div>
-          <div class="sub">
-            步长校验：{{ timeoutBoostPolicy.require_step_multiple ? `严格按 ${fmtDurationSec(timeoutBoostPolicy.step_seconds)} 整数倍` : "允许任意秒数" }}
-          </div>
-        </div>
-        <div class="card">
-          <h3>参考兑换费率</h3>
-          <div class="kpi mono" style="font-size: 22px">
-            {{ timeoutBoostPolicy.points_per_hour }} <span style="font-size: 13px; color: var(--muted)">积分 / 小时</span>
-          </div>
-          <div class="sub">默认计费步长 {{ fmtDurationSec(timeoutBoostPolicy.step_seconds) }}</div>
+          <div class="sub">仅校验秒数与硬顶上限（计费与积分策略由主站控制）</div>
         </div>
         <div class="card">
           <h3>单单硬顶上限</h3>
@@ -1793,30 +1856,34 @@ onUnmounted(() => {
           <div class="sub">编译总上限 + 重放总上限（含基础预算）</div>
         </div>
         <div class="card">
-          <h3>加时并发配额</h3>
+          <h3>全站加时并发</h3>
           <div class="kpi mono" style="font-size: 22px">
             {{ timeoutBoostPolicy.active_boosted_running }}
             <span style="font-size: 14px; color: var(--muted)">
               / {{ timeoutBoostPolicy.max_concurrent_boosted_global > 0 ? timeoutBoostPolicy.max_concurrent_boosted_global : "不限" }}
             </span>
           </div>
-          <div class="sub">
-            排队中加时单 {{ timeoutBoostPolicy.active_boosted_queued }} · 单人并发上限
+          <div class="sub">当前运行中加时单 / 全站上限（排队中 {{ timeoutBoostPolicy.active_boosted_queued }}）</div>
+        </div>
+        <div class="card">
+          <h3>单用户加时并发</h3>
+          <div class="kpi mono" style="font-size: 22px">
             {{ timeoutBoostPolicy.max_concurrent_boosted_per_submitter > 0 ? timeoutBoostPolicy.max_concurrent_boosted_per_submitter : "不限" }}
           </div>
+          <div class="sub">超限时自动跳过受限单，不阻塞后续普通任务</div>
         </div>
       </div>
 
       <div class="card mt">
         <div class="row-between" style="margin-bottom: 12px; flex-wrap: wrap; gap: 8px">
           <div>
-            <h3 style="margin: 0"><Sliders :size="15" />超时延长控制面策略（热生效 · 持久化）</h3>
+            <h3 style="margin: 0"><Sliders :size="15" />超时延长控制面护栏（热生效 · 持久化）</h3>
             <p class="sub" style="margin: 4px 0 0">
-              修改后立即写入 Master <span class="mono">kv_state</span>，重启不丢失；配额超限时仅跳过受限加时单，不阻塞后续普通任务。
+              CI 仅接收 <span class="mono">extra_compile_timeout_s / extra_replay_timeout_s</span> 秒数并执行硬顶与并发护栏；修改立即写入 Master <span class="mono">kv_state</span>，无需重启。
             </p>
           </div>
           <div style="display: flex; gap: 6px; flex-wrap: wrap">
-            <button class="btn secondary sm" @click="applyPolicyPreset('default_8_8')">预设：100分/h · 8+8h</button>
+            <button class="btn secondary sm" @click="applyPolicyPreset('default_8_8')">预设：8h + 8h 硬顶</button>
             <button class="btn secondary sm" @click="applyPolicyPreset('peak_guard')">预设：高峰护栏 (全局≤3/单人≤1)</button>
             <button class="btn secondary sm" @click="applyPolicyPreset('unlimited_conc')">预设：不限并发</button>
           </div>
@@ -1834,44 +1901,10 @@ onUnmounted(() => {
           <div class="field">
             <label>总开关 (enabled)</label>
             <select v-model="policyForm.enabled" class="input mono" @change="policyFormDirty = true">
-              <option :value="true">开启（允许 Web / 提交时申请）</option>
+              <option :value="true">开启（允许上游/提交传入加时）</option>
               <option :value="false">暂停（仅允许管理员手动加时）</option>
             </select>
           </div>
-          <div class="field">
-            <label>兑换费率 (积分 / 小时)</label>
-            <input
-              v-model.number="policyForm.points_per_hour"
-              type="number"
-              min="0"
-              step="10"
-              class="input mono"
-              style="width: 130px"
-              @input="policyFormDirty = true"
-            />
-          </div>
-          <div class="field">
-            <label>计费步长 (秒)</label>
-            <input
-              v-model.number="policyForm.step_seconds"
-              type="number"
-              min="60"
-              step="600"
-              class="input mono"
-              style="width: 120px"
-              @input="policyFormDirty = true"
-            />
-          </div>
-          <div class="field">
-            <label>步长整倍校验</label>
-            <select v-model="policyForm.require_step_multiple" class="input mono" @change="policyFormDirty = true">
-              <option :value="false">宽松（任意非负秒数）</option>
-              <option :value="true">严格（必须为步长整数倍）</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="form-row" style="gap: 14px; align-items: flex-end; margin-top: 12px">
           <div class="field">
             <label>编译总上限 (小时, 1–24)</label>
             <input
@@ -1938,36 +1971,136 @@ onUnmounted(() => {
       </div>
 
       <div class="card mt" v-if="timeoutBoostPolicy">
-        <h3><Layers :size="15" />各档位基础预算与当前可延长额度</h3>
+        <div class="row-between" style="margin-bottom: 10px; flex-wrap: wrap; gap: 8px">
+          <div>
+            <h3 style="margin: 0"><Layers :size="15" />各档位默认超时配置（分钟 · 热生效）与延长硬顶</h3>
+            <p class="sub" style="margin: 4px 0 0">
+              直接调整各档位容器的默认编译/重放/冷依赖/拉缓存/整单超时（单位：分钟，整单填 <span class="mono">0</span> 表示按阶段自动求和），持久化到 Master <span class="mono">kv_state</span>，新派发任务立即生效。
+            </p>
+          </div>
+        </div>
+        <div
+          v-if="tierMsg"
+          :class="tierMsg.kind === 'err' ? 'error-banner' : 'badge b-ok'"
+          style="margin-bottom: 10px; display: block; padding: 8px 12px; font-size: 13px"
+        >
+          {{ tierMsg.text }}
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>档位 (Tier)</th>
-                <th>基础编译</th>
-                <th>基础重放</th>
-                <th>基础整单</th>
-                <th>编译上限 (可再加)</th>
-                <th>重放上限 (可再加)</th>
-                <th>满额参考积分</th>
+                <th>默认编译 (分)</th>
+                <th>默认重放 (分)</th>
+                <th>冷依赖 (分)</th>
+                <th>拉缓存 (分)</th>
+                <th>整单上限 (分)</th>
+                <th>延长硬顶 (编 / 放)</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(tv, name) in timeoutBoostPolicy.tiers" :key="name">
-                <td class="mono">{{ name }}</td>
-                <td class="mono">{{ fmtDurationSec(tv.base_compile_timeout_s) }}</td>
-                <td class="mono">{{ fmtDurationSec(tv.base_replay_timeout_s) }}</td>
-                <td class="mono">{{ fmtDurationSec(tv.base_job_timeout_s) }}</td>
                 <td class="mono">
-                  {{ fmtDurationSec(tv.max_compile_timeout_s) }}
-                  <span class="badge b-info" style="margin-left: 6px">+{{ tv.max_extra_compile_hours }}h</span>
+                  <div>{{ name }}</div>
+                  <span v-if="tv.has_override" class="badge b-warn" style="margin-top: 3px">已覆盖</span>
+                </td>
+                <td class="mono" v-if="tierTimeoutForms[name]">
+                  <input
+                    v-model.number="tierTimeoutForms[name].compile_min"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    class="input mono"
+                    style="width: 78px; padding: 4px 6px"
+                    @input="tierTimeoutForms[name].dirty = true"
+                  />
+                  <div class="sub" style="margin-top: 2px">{{ fmtDurationSec((tierTimeoutForms[name].compile_min || 0) * 60) }}</div>
+                </td>
+                <td class="mono" v-if="tierTimeoutForms[name]">
+                  <input
+                    v-model.number="tierTimeoutForms[name].replay_min"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    class="input mono"
+                    style="width: 78px; padding: 4px 6px"
+                    @input="tierTimeoutForms[name].dirty = true"
+                  />
+                  <div class="sub" style="margin-top: 2px">{{ fmtDurationSec((tierTimeoutForms[name].replay_min || 0) * 60) }}</div>
+                </td>
+                <td class="mono" v-if="tierTimeoutForms[name]">
+                  <input
+                    v-model.number="tierTimeoutForms[name].dep_compile_min"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    class="input mono"
+                    style="width: 72px; padding: 4px 6px"
+                    @input="tierTimeoutForms[name].dirty = true"
+                  />
+                  <div class="sub" style="margin-top: 2px">{{ fmtDurationSec((tierTimeoutForms[name].dep_compile_min || 0) * 60) }}</div>
+                </td>
+                <td class="mono" v-if="tierTimeoutForms[name]">
+                  <input
+                    v-model.number="tierTimeoutForms[name].cache_fetch_min"
+                    type="number"
+                    min="1"
+                    max="1440"
+                    class="input mono"
+                    style="width: 68px; padding: 4px 6px"
+                    @input="tierTimeoutForms[name].dirty = true"
+                  />
+                  <div class="sub" style="margin-top: 2px">{{ fmtDurationSec((tierTimeoutForms[name].cache_fetch_min || 0) * 60) }}</div>
+                </td>
+                <td class="mono" v-if="tierTimeoutForms[name]">
+                  <input
+                    v-model.number="tierTimeoutForms[name].job_min"
+                    type="number"
+                    min="0"
+                    max="2880"
+                    class="input mono"
+                    style="width: 78px; padding: 4px 6px"
+                    @input="tierTimeoutForms[name].dirty = true"
+                  />
+                  <div class="sub" style="margin-top: 2px">
+                    {{ tierTimeoutForms[name].job_min > 0 ? fmtDurationSec(tierTimeoutForms[name].job_min * 60) : `自动 (${fmtDurationSec(tv.base_job_timeout_s)})` }}
+                  </div>
                 </td>
                 <td class="mono">
-                  {{ fmtDurationSec(tv.max_replay_timeout_s) }}
-                  <span class="badge b-info" style="margin-left: 6px">+{{ tv.max_extra_replay_hours }}h</span>
+                  <template v-if="name === 'statement'">
+                    <span class="sub">仅校验题面（不支持加时）</span>
+                  </template>
+                  <template v-else>
+                    <div>
+                      编 {{ fmtDurationSec(tv.max_compile_timeout_s) }}
+                      <span class="badge b-info" style="margin-left: 4px">+{{ tv.max_extra_compile_hours }}h</span>
+                    </div>
+                    <div style="margin-top: 4px">
+                      放 {{ fmtDurationSec(tv.max_replay_timeout_s) }}
+                      <span class="badge b-info" style="margin-left: 4px">+{{ tv.max_extra_replay_hours }}h</span>
+                    </div>
+                  </template>
                 </td>
-                <td class="mono">
-                  {{ Math.round((tv.max_extra_compile_hours + tv.max_extra_replay_hours) * timeoutBoostPolicy.points_per_hour) }} 分
+                <td>
+                  <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                    <button
+                      class="btn sm"
+                      :disabled="tierSaving[name] || !tierTimeoutForms[name]?.dirty"
+                      @click="saveTierTimeouts(String(name))"
+                    >
+                      {{ tierSaving[name] ? "保存中..." : "保存" }}
+                    </button>
+                    <button
+                      v-if="tv.has_override"
+                      class="btn secondary sm"
+                      :disabled="tierSaving[name]"
+                      @click="resetTierTimeouts(String(name))"
+                    >
+                      恢复默认
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
