@@ -1,6 +1,6 @@
 # Goldbach CI v4 — 对外 API 与 Webhook 接口规范（Web 集成指南）
 
-> **适用版本**：`goldbach-ci >= 4.2.8`（`main` 分支）  
+> **适用版本**：`goldbach-ci >= 4.2.15`（`main` 分支）  
 > **目标读者**：`goldbach-web` 后端 / 前端改造开发者、CLI / 第三方监控接入方  
 > **权威代码来源**：`src/goldbach_ci/shared/protocol.py`、`src/goldbach_ci/master/app.py`、`src/goldbach_ci/shared/policy.py`
 
@@ -85,11 +85,14 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 | `kind` | enum | 是 | `"verify_proof"` \| `"check_statement"` \| `"refute"` |
 | `tier` | string | 否 | 目标资源档位，默认 `"standard"`，可选 `"grh"` / `"statement"`（必须存在于 Master `[tiers.*]`） |
 | `compile_profile` | string \| null | 否 | 可选并发档位上限：`auto` / `8j2t` / `8j1t` / `4j2t` / `4j1t` / `2j2t` / `2j1t` / `1j1t` |
+| `extra_compile_timeout_s` | int (`>=0`) | 否 | 可选编译超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_compile_timeout_s` 硬顶约束） |
+| `extra_replay_timeout_s` | int (`>=0`) | 否 | 可选内核重放超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_replay_timeout_s` 硬顶约束） |
+| `timeout_boost_reason` | string | 否 | 可选审计备注（最大 256 字符，如 `points_redemption:200pts`） |
 | `module` | string | 是 | 入口 Lean 模块名（如 `Conjectures.Cuts.TaskDemo`） |
 | `entry_file` | string \| null | 否 | 入口文件相对路径（如 `lean/Conjectures/Cuts/TaskDemo.lean`），缺省按 `module` 推导 |
 | `frozen_statement` | string | 是 | 平台冻结的目标命题文本（`refute` 类型仍传原命题，Worker 自动包装 `¬ (...)`） |
 | `statement_sha256` | string (64 hex) | 是 | `frozen_statement` UTF-8 字节的 SHA-256（防传输篡改） |
-| `statement_imports` | string[] | 否 | 仅 `check_statement` 使用的前置 `import` 列表 |
+| `statement_imports` | string[] | 否 | 题面依赖的前置 `import` 列表（`check_statement`、`verify_proof`、`refute` 均支持；若含非基线已验证模块，Worker 会先经 `leck goal` 冻结 `goal_id` 再核对） |
 | `bundle_sha256` | string \| null | 否 | `.tar.gz` 原始字节 SHA-256，提供时 Master 强校验 |
 | `submitter` | string | 是 | 提交者 GitHub 用户名（用于 Merge Train `Co-authored-by` 归属） |
 | `submitter_github_id` | int \| null | 否 | 提交者 GitHub 数字 UID（推荐传入，避免 Master 再查 GitHub API 获取 noreply 邮箱） |
@@ -249,13 +252,25 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 ---
 
+### 3.4b 超时延长策略查询与动态加时（极简秒数控制面）
+
+CI 仅负责执行资源硬顶与并发护栏（不感知积分/计费逻辑），对外提供以下接口：
+
+- **`GET /ci/v4/policy/timeout-boost`**（Web 鉴权）与 **`GET /api/public/v1/policy/timeout-boost`**（公开只读）：返回 `enabled`、`max_compile_timeout_s`（默认 `28800`）、`max_replay_timeout_s`（默认 `28800`）、并发配额及各档位基础预算与剩余可加秒数。
+- **`POST /ci/v4/jobs/{job_id}/timeout-boost`**（Web 鉴权，管理员侧同构接口为 `POST /api/admin/v1/jobs/{job_id}/timeout-boost`）：支持对**排队中或运行中**的 `verify_proof` / `refute` 作业追加编译/重放秒数（运行中任务经 Worker 心跳热续命，无需重启）：
+  - 请求体：`{"add_compile_timeout_s": 0, "add_replay_timeout_s": 3600, "reason": "...", "idempotency_key": "redeem-123"}`（亦可用 `extra_*_timeout_s` 绝对覆盖；`idempotency_key` 保证幂等不重复叠加）。
+  - 护栏：终态返回 `409 job_already_terminal`；已进入 `compiled` / `replaying` 再追加编译时长返回 `409 compile_phase_already_passed`；超硬顶或缩减运行中预算返回 `422`。
+- **`PATCH / DELETE /api/admin/v1/tiers/{tier}/timeouts`**（Admin 鉴权）：热修改或恢复各档位默认超时（持久化在 `kv_state`），对新派发作业立即生效。
+
+---
+
 ### 3.5 公开集群状态：`GET /api/public/v1/status`
 
 无需鉴权，适合首页/研究台展示实时队列深度与在线节点数：
 
 ```json
 {
-  "service_version": "2.0.0a1",
+  "service_version": "4.2.15",
   "current_main_sha": "a1b2c3d4...",
   "target_base_snapshot_id": "snap-20261207...",
   "tiers": [

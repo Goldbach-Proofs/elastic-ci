@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`v4.2.8`)
+# Goldbach Elastic CI v4 (`v4.2.15`)
 
 > **专为大规模 Lean 4（`v4.36.0`）数学形式化证明打造的分布式弹性核验集群**  
 > 支撑 [Goldbach-Proofs](https://www.goldbach.tech) 协作证明平台 · 零 Jenkins · 零 Docker · 零 `native_decide` 独立内核重放
@@ -71,7 +71,7 @@ uv sync --extra dev
 # 2. 静态代码检查
 uv run ruff check src/ tests/
 
-# 3. 运行全量单元测试与异步端到端集成测试（56 项）
+# 3. 运行全量单元测试与异步端到端集成测试（69 项）
 uv run pytest -q
 ```
 
