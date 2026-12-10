@@ -113,6 +113,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         bundle_key: str | None = None
         bundle_sha: str | None = None
         file_count = 0
+        total_source_bytes = 0
         submission_dag: dict[str, list[str]] = {}
         external_dag: dict[str, list[str]] = {}
         ext_hashes: dict[str, str] = {}
@@ -175,6 +176,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             bundle_key = f"bundles/{parsed.job_id}/{actual_sha}.tar.gz"
             await master_storage.put_bytes(bundle_key, raw_archive)
             file_count = len(guard.files or {})
+            total_source_bytes = sum(len(raw) for raw in (guard.files or {}).values())
             submission_dag = guard.submission_dag or {}
             external_dag = dict(guard.external_dag or {})
             uses_grh = uses_grh or guard.uses_grh
@@ -203,19 +205,29 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             has_community_deps = bool(external_dag)
 
-        # Tier routing for check_statement (by actual transitive dependencies):
-        # - Direct or transitive GRH imports (Main/Statements/Lib.*/New.*) -> grh
-        # - Non-GRH community Conjectures.* imports -> grh when route_all_to_grh=True (avoid stranding
-        #   in an unmanned/removed standard queue), otherwise standard (needs full dep compile budget)
-        # - Pure base imports -> dedicated `statement` tier if configured & online; otherwise fall back
-        #   to grh (when route_all_to_grh=True) or standard
-        # For verify_proof/refute: when route_all_to_grh or uses_grh is True, route directly to grh_tier.
+        # Tier routing:
+        # 1. check_statement (by actual transitive dependencies):
+        #    - Direct or transitive GRH imports (Main/Statements/Lib.*/New.*) -> grh
+        #    - Non-GRH community Conjectures.* imports -> standard fast-lane if enabled & within
+        #      max_external_deps & online, else grh (when route_all_to_grh) or standard
+        #    - Pure base imports -> dedicated `statement` tier if configured & online; otherwise
+        #      fall back to standard fast-lane (if online) -> grh (when route_all_to_grh) -> standard
+        # 2. verify_proof / refute:
+        #    - If `standard_fast_lane` is enabled and the submission fits all lightweight criteria
+        #      (non-GRH, <=max_files, <=max_source_bytes, <=max_external_deps, non-excluded submitter,
+        #      no explicit compile_profile/timeout_boost unless allowed) AND at least one non-draining
+        #      worker is online for `standard_fast_lane.tier`, route directly to the fast-lane tier.
+        #    - Otherwise, when route_all_to_grh or uses_grh is True, route to grh_tier.
+        fl = cfg.standard_fast_lane
+        fl_available = fl.enabled and fl.tier in cfg.tiers and master_store.has_online_worker(fl.tier)
         effective_tier = parsed.tier
         if parsed.kind == "check_statement":
             if uses_grh and cfg.grh_tier in cfg.tiers:
                 effective_tier = cfg.grh_tier
             elif has_community_deps:
-                if cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
+                if fl_available and len(external_dag) <= fl.max_external_deps:
+                    effective_tier = fl.tier
+                elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
                     effective_tier = cfg.grh_tier
                 elif "standard" in cfg.tiers:
                     effective_tier = "standard"
@@ -225,12 +237,29 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                     effective_tier = parsed.tier
             elif cfg.statement_tier in cfg.tiers and master_store.has_online_worker(cfg.statement_tier):
                 effective_tier = cfg.statement_tier
+            elif fl_available:
+                effective_tier = fl.tier
             elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
                 effective_tier = cfg.grh_tier
             elif parsed.tier == cfg.statement_tier and "standard" in cfg.tiers:
                 effective_tier = "standard"
             else:
                 effective_tier = parsed.tier
+        elif (
+            parsed.kind in ("verify_proof", "refute")
+            and fl_available
+            and not uses_grh
+            and file_count <= fl.max_files
+            and total_source_bytes <= fl.max_source_bytes
+            and len(external_dag) <= fl.max_external_deps
+            and parsed.submitter not in fl.exclude_submitters
+            and (fl.allow_compile_profile or norm_compile_profile is None)
+            and (
+                fl.allow_timeout_boost
+                or (parsed.extra_compile_timeout_s == 0 and parsed.extra_replay_timeout_s == 0)
+            )
+        ):
+            effective_tier = fl.tier
         elif (cfg.route_all_to_grh or uses_grh) and cfg.grh_tier in cfg.tiers:
             effective_tier = cfg.grh_tier
 

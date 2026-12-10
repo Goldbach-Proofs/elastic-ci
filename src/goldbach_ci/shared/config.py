@@ -74,6 +74,25 @@ class TimeoutBoostConfig(BaseModel):
     max_concurrent_boosted_per_submitter: int = Field(default=0, ge=0)  # 0 = unlimited
 
 
+class StandardFastLaneConfig(BaseModel):
+    """Master-side fast-lane routing for lightweight non-GRH jobs onto dedicated `standard` workers.
+
+    When enabled, small submissions that fit all bounds AND have at least one online non-draining
+    worker in `tier` (`standard`) are routed directly to `tier` even when `route_all_to_grh = true`
+    is used as the fallback for everything else. If no `standard` worker is online, jobs fall back
+    automatically to `grh` so nothing is ever stranded.
+    """
+
+    enabled: bool = False
+    tier: str = "standard"
+    max_files: int = Field(default=8, ge=1)
+    max_source_bytes: int = Field(default=512 * 1024, ge=1024)
+    max_external_deps: int = Field(default=16, ge=0)
+    exclude_submitters: list[str] = Field(default_factory=lambda: ["goldbach-assembly"])
+    allow_compile_profile: bool = False
+    allow_timeout_boost: bool = False
+
+
 class MasterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8780
@@ -130,6 +149,7 @@ class MasterConfig(BaseModel):
     github_sync: GitHubSyncConfig = Field(default_factory=GitHubSyncConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     timeout_boost: TimeoutBoostConfig = Field(default_factory=TimeoutBoostConfig)
+    standard_fast_lane: StandardFastLaneConfig = Field(default_factory=StandardFastLaneConfig)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> MasterConfig:
