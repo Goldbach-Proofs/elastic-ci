@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..shared.policy import relpath_from_module
 from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compile_profile
-from .sandbox import SandboxRunner, format_mem_peak
+from .sandbox import SIG_XFSZ, ExecResult, SandboxRunner, format_exec_failure, format_mem_peak
 
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
 # Defaults to 2t (matching Lean 4.36.0's practical per-file thread scaling without 4t transient heap bloat),
@@ -96,10 +96,28 @@ class DagCompileResult:
     final_profile: tuple[int, int] = (1, 1)
 
 
-def _extract_lean_error_diag(combined: str, returncode: int, limit: int = 2000) -> str:
+def _extract_lean_error_diag(
+    combined: str,
+    returncode: int,
+    limit: int = 2000,
+    *,
+    res: ExecResult | None = None,
+) -> str:
     """Extract high-signal error lines from Lean compiler output so trailing warnings cannot drown errors."""
+    sig_prefix = ""
+    if res is not None and (
+        res.killed_signal is not None
+        or (res.systemd_result and res.systemd_result not in ("success", "exit-code"))
+    ):
+        sig_prefix = format_exec_failure(res, "lean")
     if not combined:
-        return f"lean exited {returncode}"
+        return sig_prefix or f"lean exited {returncode}"
+    if sig_prefix:
+        budget = max(0, limit - len(sig_prefix) - 1)
+        if budget <= 0:
+            return sig_prefix[:limit]
+        tail = _extract_lean_error_diag(combined, returncode, limit=budget)
+        return f"{sig_prefix}\n{tail}"
     if len(combined) <= limit:
         return combined
     lines = combined.splitlines()
@@ -362,13 +380,17 @@ class DagCompiler:
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
-                    diag = _extract_lean_error_diag(combined, res.returncode, limit=2000)
+                    diag = _extract_lean_error_diag(combined, res.returncode, limit=2000, res=res)
+                    sig_tag = f"  sig={res.killed_signal_name}" if res.killed_signal_name else ""
                     log_fn(
                         f"[FAIL] ERR  {mod}  wall={res.wall_s:.2f}s  "
                         f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)}  "
-                        f"exit={res.returncode}\n{diag}"
+                        f"exit={res.returncode}{sig_tag}\n{diag}"
                     )
-                    err_code = "dep_compile_error" if is_dependency_phase else "compile_error"
+                    if res.killed_signal == SIG_XFSZ:
+                        err_code = "dep_fsize_limit_exceeded" if is_dependency_phase else "fsize_limit_exceeded"
+                    else:
+                        err_code = "dep_compile_error" if is_dependency_phase else "compile_error"
                     return (
                         mod,
                         None,
