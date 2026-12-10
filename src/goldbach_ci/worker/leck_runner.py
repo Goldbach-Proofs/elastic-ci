@@ -437,6 +437,7 @@ class LeckOutcome:
     peak_mem_mb: float = 0.0
     backoff_steps: int = 0
     final_profile: tuple[int, int] = (1, 1)
+    goal_id: str | None = None
 
 
 class LeckRunner:
@@ -471,6 +472,8 @@ class LeckRunner:
         module: str,
         entry_file: Path,
         statement_text: str,
+        statement_imports: list[str] | None = None,
+        goal_env_dir: Path | None = None,
         work_dir: Path,
         out_root: Path,
         base_dir: Path,
@@ -493,6 +496,7 @@ class LeckRunner:
         expect_file = work_dir / "expected_statement.txt"
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
         expect_file.write_text(effective_stmt, encoding="utf-8")
+        goal_imports = [imp.strip() for imp in (statement_imports or []) if imp.strip()]
 
         base_dirs = discover_base_olean_dirs(base_dir)
         lean_path_parts = [str(out_root), *(str(d) for d in base_dirs)]
@@ -533,6 +537,8 @@ class LeckRunner:
                 }
             )
 
+        if not uses_grh and goal_imports:
+            uses_grh = any(is_grh_import(imp) for imp in goal_imports)
         if not uses_grh and entry_file.is_file():
             try:
                 uses_grh = any(is_grh_import(imp) for imp in parse_imports_fast(entry_file.read_text(encoding="utf-8")))
@@ -565,6 +571,40 @@ class LeckRunner:
         prepared_file.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
         _ensure_leck_store_dirs(leck_store_dir)
 
+        max_peak_mem_mb = 0.0
+        frozen_goal_id: str | None = None
+        needs_goal_id = any((not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports)
+        if needs_goal_id:
+            goal_budget = max(1.0, min(deadline - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
+            log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
+            goal_out = await self.check_statement(
+                statement_text=effective_stmt,
+                statement_imports=goal_imports,
+                work_dir=work_dir,
+                base_dir=base_dir,
+                limits=limits,
+                log_fn=log_fn,
+                out_root=out_root,
+                leck_store_dir=leck_store_dir,
+                goal_env_dir=goal_env_dir,
+                uses_grh=uses_grh,
+                cancel_event=cancel_event,
+                timeout_s=goal_budget,
+                stage_fn=stage_fn,
+            )
+            max_peak_mem_mb = max(max_peak_mem_mb, goal_out.peak_mem_mb)
+            if goal_out.verdict != Verdict.ACCEPTED or not goal_out.goal_id:
+                err_code = "goal_error" if goal_out.error_code == "statement_type_error" else (goal_out.error_code or "goal_error")
+                diag = goal_out.diagnostic or "failed to freeze expected goal with statement_imports"
+                return LeckOutcome(
+                    goal_out.verdict if goal_out.verdict != Verdict.ACCEPTED else Verdict.ERROR,
+                    err_code,
+                    diag,
+                    replay_ms=int((time.monotonic() - t0) * 1000),
+                    peak_mem_mb=max_peak_mem_mb,
+                )
+            frozen_goal_id = goal_out.goal_id
+
         effective_mod_count = (
             submission_module_count if submission_module_count is not None else max(1, len(prepared_modules))
         )
@@ -577,7 +617,6 @@ class LeckRunner:
             compile_backoff_steps=compile_backoff_steps,
         )
 
-        max_peak_mem_mb = 0.0
         backoff_steps = 0
 
         for rung_idx, (eff_j, eff_t) in enumerate(ladder):
@@ -606,6 +645,7 @@ class LeckRunner:
             if stage_fn is not None:
                 stage_fn(stage_label)
 
+            goal_args = ["--goal-id", frozen_goal_id] if frozen_goal_id else ["--expect", str(expect_file)]
             cmd = [
                 self.leck_bin,
                 "match",
@@ -613,8 +653,7 @@ class LeckRunner:
                 str(prepared_file),
                 "--theorem",
                 module,
-                "--expect",
-                str(expect_file),
+                *goal_args,
                 "--artifact-dir",
                 str(leck_store_dir),
                 "--fresh",
@@ -623,8 +662,9 @@ class LeckRunner:
                 "--json",
             ]
 
+            goal_log = f"--goal-id {frozen_goal_id[:16]}" if frozen_goal_id else "--expect expected_statement.txt"
             log_fn(
-                f"[LECK] Running: leck match --prepared prepared.json --theorem {module} "
+                f"[LECK] Running: leck match --prepared prepared.json --theorem {module} {goal_log} "
                 f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
             )
             res = await self.sandbox.run(
@@ -1136,7 +1176,12 @@ class LeckRunner:
                 f"goal_id={goal_id[:16]} object={obj_sha[:16]} "
                 f"cache_hit={cache_hit} snap_hit={snap_hit}{fb_part}"
             )
-            return LeckOutcome(Verdict.ACCEPTED, replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb)
+            return LeckOutcome(
+                Verdict.ACCEPTED,
+                replay_ms=elapsed_ms,
+                peak_mem_mb=res.peak_mem_mb,
+                goal_id=goal_id or None,
+            )
 
         if outcome == "rejected":
             diag = str(

@@ -80,6 +80,7 @@ class MasterConfig(BaseModel):
     grh_tier: str = "grh"
     statement_tier: str = "statement"
     route_all_to_grh: bool = False
+    assembly_replay_timeout_s: int = 21600  # 6h replay budget for official @goldbach-assembly jobs (0 = tier default)
 
     # Secrets (injected via EnvironmentFile / env vars, never CLI args)
     # Minimal setup only needs CI_WEB_TOKEN (issued by Web) + optional CI_ADMIN_TOKEN;

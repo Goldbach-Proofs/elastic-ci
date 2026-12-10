@@ -280,19 +280,32 @@ class MasterRuntime:
                 return None
         return None
 
-    def effective_limits(self, tier: str, max_cpus: float | None, max_memory_mb: int | None) -> ResourceLimits:
+    def effective_limits(
+        self,
+        tier: str,
+        max_cpus: float | None,
+        max_memory_mb: int | None,
+        *,
+        submitter: str = "",
+    ) -> ResourceLimits:
         base = self.cfg.tiers.get(tier) or next(iter(self.cfg.tiers.values()))
         cpus = min(base.cpus, max_cpus) if max_cpus is not None else base.cpus
         mem = min(base.memory_mb, max_memory_mb) if max_memory_mb is not None else base.memory_mb
+        replay_s = base.replay_timeout_s
+        job_s = base.job_timeout_s
+        if submitter == "goldbach-assembly" and self.cfg.assembly_replay_timeout_s > replay_s:
+            extra_s = self.cfg.assembly_replay_timeout_s - replay_s
+            replay_s = self.cfg.assembly_replay_timeout_s
+            job_s = max(base.effective_job_timeout_s(), job_s + extra_s) if job_s > 0 else 0
         return ResourceLimits(
             cpus=max(0.25, cpus),
             memory_mb=max(256, mem),
             cache_fetch_timeout_s=base.cache_fetch_timeout_s,
             dep_compile_timeout_s=base.dep_compile_timeout_s,
             compile_timeout_s=base.compile_timeout_s,
-            replay_timeout_s=base.replay_timeout_s,
+            replay_timeout_s=replay_s,
             statement_timeout_s=base.statement_timeout_s,
-            job_timeout_s=base.job_timeout_s,
+            job_timeout_s=job_s,
             fsize_mb=base.fsize_mb,
         )
 

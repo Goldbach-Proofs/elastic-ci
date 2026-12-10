@@ -445,9 +445,31 @@ def create_app(
             await master_storage.put_bytes(bundle_key, raw_archive)
             file_count = len(guard.files or {})
             submission_dag = guard.submission_dag or {}
-            external_dag = guard.external_dag or {}
-            ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
+            external_dag = dict(guard.external_dag or {})
             uses_grh = uses_grh or guard.uses_grh
+            if parsed.statement_imports:
+                stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+                if not stmt_res.ok:
+                    if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
+                        return _err(
+                            503,
+                            "repo_unavailable",
+                            "proof repository snapshot is not yet ready; retry shortly",
+                            [v.to_dict() for v in stmt_res.violations],
+                        )
+                    return _err(
+                        422,
+                        "static_guard_failed",
+                        f"statement_imports failed static guard ({len(stmt_res.violations)} violation(s))",
+                        [v.to_dict() for v in stmt_res.violations],
+                    )
+                for mod_k, deps_v in stmt_res.external_dag.items():
+                    if mod_k not in external_dag:
+                        external_dag[mod_k] = list(deps_v)
+                    else:
+                        external_dag[mod_k] = list(dict.fromkeys([*external_dag[mod_k], *deps_v]))
+                uses_grh = uses_grh or stmt_res.uses_grh
+            ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             has_community_deps = bool(external_dag)
 
         # Tier routing for check_statement (by actual transitive dependencies):
@@ -635,7 +657,12 @@ def create_app(
             )
             bundle_url = grant.url
 
-        limits = runtime.effective_limits(claims.tier, req.max_cpus, req.max_memory_mb)
+        limits = runtime.effective_limits(
+            claims.tier,
+            req.max_cpus,
+            req.max_memory_mb,
+            submitter=str(row.get("submitter") or ""),
+        )
         lease_exp = datetime.fromtimestamp(float(row["lease_expires_at"]), tz=UTC)
         resp = WorkerLeaseResponse(
             job_id=row["job_id"],

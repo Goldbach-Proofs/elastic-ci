@@ -940,3 +940,144 @@ async def test_dashboard_live_worker_stage_progress_and_leck_version(tmp_path: P
         final_view = (await client.get("/api/public/v1/jobs/st-live-ui")).json()
         assert final_view["status"] == "accepted"
         assert final_view["metrics"]["dep_rebuilt_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_proof_merges_statement_imports_and_uses_goal_id(tmp_path: Path) -> None:
+    """Issue #80: verify_proof with verified statement_imports merges them into external_dag and passes --goal-id."""
+    import io
+    import tarfile
+
+    from goldbach_ci.worker.sandbox import ExecResult
+
+    cfg = _make_master_cfg(tmp_path)
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot(
+        "e" * 40,
+        {
+            "Conjectures.Goldbach.SpecBase": b"import Mathlib\ndef specHelper : Prop := True\n",
+            "Conjectures.Goldbach.SpecCtx": (
+                b"import Mathlib\nimport Conjectures.Goldbach.SpecBase\ndef specProp : Prop := specHelper\n"
+            ),
+        },
+    )
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    grh_tok = issue_worker_jwt(
+        secret=cfg.jwt_secret,
+        worker_id="grh-issue80",
+        tier="grh",
+        trust=TrustLevel.TRUSTED,
+        days=30,
+        master_url=cfg.public_url,
+    ).jwt
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        src = b"import Mathlib\nimport Conjectures.Goldbach.SpecCtx\ntheorem Conjectures.Goldbach.Ans : specProp := trivial\n"
+        ti = tarfile.TarInfo("lean/Conjectures/Goldbach/Ans.lean")
+        ti.size = len(src)
+        tf.addfile(ti, io.BytesIO(src))
+    archive_bytes = buf.getvalue()
+
+    stmt_text = "specProp"
+    meta = {
+        "job_id": "job-issue80-verify",
+        "task_id": "L-goldbach-issue80",
+        "kind": "verify_proof",
+        "tier": "grh",
+        "module": "Conjectures.Goldbach.Ans",
+        "entry_file": "lean/Conjectures/Goldbach/Ans.lean",
+        "frozen_statement": stmt_text,
+        "statement_sha256": sha256_text(stmt_text),
+        "statement_imports": ["Conjectures.Goldbach.SpecCtx"],
+        "submitter": "goldbach-assembly",
+        "submitted_at": "2026-12-10T08:00:00Z",
+    }
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        r = await client.post(
+            "/ci/v4/jobs",
+            data={"meta": json.dumps(meta)},
+            files={"bundle": ("bundle.tar.gz", archive_bytes, "application/gzip")},
+            headers=web_hdr,
+        )
+        assert r.status_code == 202, r.text
+
+        lease_r = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0",
+            json={"base_snapshot_id": "snap-1"},
+            headers={"Authorization": f"Bearer {grh_tok}"},
+        )
+        assert lease_r.status_code == 200
+        lease = lease_r.json()
+        assert lease["statement_imports"] == ["Conjectures.Goldbach.SpecCtx"]
+        assert "Conjectures.Goldbach.SpecCtx" in lease["external_dag"]
+        assert "Conjectures.Goldbach.SpecBase" in lease["external_dag"]
+        # Official @goldbach-assembly gets extended 6h (21600s) replay budget
+        assert lease["resource_limits"]["replay_timeout_s"] == 21600
+        assert lease["resource_limits"]["job_timeout_s"] > cfg.tiers["grh"].job_timeout_s
+
+    # Now verify LeckRunner.verify_submission freezes goal via `leck goal` and invokes `leck match --goal-id`
+    seen_cmds: list[list[str]] = []
+
+    class _FakeSandbox:
+        async def run(self, cmd: list[str], **_kwargs: Any) -> ExecResult:
+            seen_cmds.append(list(cmd))
+            if len(cmd) >= 2 and cmd[1] == "goal":
+                payload = {
+                    "outcome": "verified",
+                    "code": "ok",
+                    "goal_id": "f" * 64,
+                    "object": "a" * 64,
+                }
+            else:
+                payload = {
+                    "outcome": "verified",
+                    "module_outcome": "verified",
+                    "code": "ok",
+                    "matches_goal": True,
+                    "axioms": ["propext", "Classical.choice", "Quot.sound"],
+                }
+            return ExecResult(returncode=0, stdout=json.dumps(payload), stderr="", wall_s=0.1, peak_mem_mb=64.0)
+
+    runner = LeckRunner(
+        sandbox=_FakeSandbox(),  # type: ignore[arg-type]
+        lean_bin="lean",
+        leck_bin="leck",
+        leck_worker_bin="leck-worker",
+    )
+    out_root = tmp_path / "out"
+    entry = tmp_path / "Ans.lean"
+    entry.write_text("import Conjectures.Goldbach.SpecCtx\n", encoding="utf-8")
+    for rel in ("Conjectures/Goldbach/SpecCtx.olean", "Conjectures/Goldbach/Ans.olean"):
+        p = out_root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"FAKE-OLEAN")
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = await runner.verify_submission(
+        kind="verify_proof",
+        module="Conjectures.Goldbach.Ans",
+        entry_file=entry,
+        statement_text=stmt_text,
+        statement_imports=["Conjectures.Goldbach.SpecCtx"],
+        work_dir=work_dir,
+        out_root=out_root,
+        base_dir=tmp_path / "base",
+        leck_store_dir=tmp_path / "store",
+        files_sha256={"lean/Conjectures/Goldbach/Ans.lean": "1" * 64},
+        limits=ResourceLimits(cpus=4.0, memory_mb=8192, compile_timeout_s=300, replay_timeout_s=300),
+        log_fn=lambda _m: None,
+        compiled_modules=["Conjectures.Goldbach.SpecCtx", "Conjectures.Goldbach.Ans"],
+    )
+    assert out.verdict == Verdict.ACCEPTED
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][1] == "goal"
+    assert "--search-path" in seen_cmds[0]
+    assert seen_cmds[1][1] == "match"
+    assert "--goal-id" in seen_cmds[1]
+    assert "f" * 64 in seen_cmds[1]
+    assert "--expect" not in seen_cmds[1]
+
