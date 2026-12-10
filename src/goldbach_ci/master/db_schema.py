@@ -1,0 +1,325 @@
+"""SQLite WAL state store for Goldbach CI Master (5 + 1 clean tables)."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+from collections import deque
+from datetime import UTC, datetime
+from pathlib import Path
+
+from ..shared.protocol import (
+    BaseSnapshotRef,
+    HostHistoryPoint,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id                      TEXT PRIMARY KEY,
+    task_id                     TEXT NOT NULL,
+    kind                        TEXT NOT NULL,
+    tier                        TEXT NOT NULL,
+    compile_profile             TEXT,
+    extra_compile_timeout_s     INTEGER NOT NULL DEFAULT 0,
+    extra_replay_timeout_s      INTEGER NOT NULL DEFAULT 0,
+    timeout_boost_reason        TEXT NOT NULL DEFAULT '',
+    module                      TEXT NOT NULL,
+    entry_file                  TEXT,
+    frozen_statement            TEXT NOT NULL DEFAULT '',
+    statement_sha256            TEXT NOT NULL DEFAULT '',
+    statement_imports_json      TEXT NOT NULL DEFAULT '[]',
+    submission_dag_json         TEXT NOT NULL DEFAULT '{}',
+    external_dag_json           TEXT NOT NULL DEFAULT '{}',
+    external_sources_sha256_json TEXT NOT NULL DEFAULT '{}',
+    submitter                   TEXT NOT NULL DEFAULT '',
+    submitter_github_id         INTEGER,
+    submitted_at                TEXT NOT NULL,
+    model                       TEXT NOT NULL DEFAULT '',
+    harness                     TEXT NOT NULL DEFAULT '',
+    harness_version             TEXT NOT NULL DEFAULT '',
+    callback_url                TEXT,
+
+    bundle_key                  TEXT,
+    bundle_sha256               TEXT,
+    file_count                  INTEGER NOT NULL DEFAULT 0,
+    target_main_sha             TEXT,
+
+    status                      TEXT NOT NULL,
+    phase                       TEXT NOT NULL DEFAULT 'queued',
+    phase_detail                TEXT NOT NULL DEFAULT '',
+    phase_updated_at            TEXT,
+    compiled_at                 TEXT,
+    attempt                     INTEGER NOT NULL DEFAULT 0,
+    max_attempts                INTEGER NOT NULL DEFAULT 2,
+    worker_id                   TEXT,
+    lease_token                 TEXT,
+    lease_expires_at            REAL,
+
+    verdict                     TEXT,
+    error_code                  TEXT,
+    diagnostic                  TEXT NOT NULL DEFAULT '',
+    log_path                    TEXT,
+    log_bytes                   INTEGER NOT NULL DEFAULT 0,
+    manifest_json               TEXT,
+
+    archive_status              TEXT NOT NULL DEFAULT 'none',
+    archive_pr_url              TEXT,
+    archive_commit_sha          TEXT,
+    archive_error               TEXT,
+
+    created_at                  TEXT NOT NULL,
+    started_at                  TEXT,
+    finished_at                 TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue   ON jobs(status, tier, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease   ON jobs(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_archive ON jobs(archive_status, finished_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_task    ON jobs(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS job_metrics (
+    job_id            TEXT NOT NULL,
+    attempt           INTEGER NOT NULL,
+    worker_id         TEXT NOT NULL,
+    tier              TEXT NOT NULL,
+    verdict           TEXT NOT NULL,
+    queue_wait_ms     INTEGER NOT NULL DEFAULT 0,
+    guard_ms          INTEGER NOT NULL DEFAULT 0,
+    cache_fetch_ms    INTEGER NOT NULL DEFAULT 0,
+    dep_compile_ms    INTEGER NOT NULL DEFAULT 0,
+    compile_ms        INTEGER NOT NULL DEFAULT 0,
+    leck_replay_ms    INTEGER NOT NULL DEFAULT 0,
+    total_ms          INTEGER NOT NULL DEFAULT 0,
+    file_count        INTEGER NOT NULL DEFAULT 0,
+    olean_total_mb    REAL NOT NULL DEFAULT 0.0,
+    peak_mem_mb       REAL NOT NULL DEFAULT 0.0,
+    cache_hits        INTEGER NOT NULL DEFAULT 0,
+    cache_misses      INTEGER NOT NULL DEFAULT 0,
+    dep_rebuilt_count INTEGER NOT NULL DEFAULT 0,
+    recorded_at       TEXT NOT NULL,
+    PRIMARY KEY (job_id, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_recorded ON job_metrics(recorded_at);
+
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id           TEXT PRIMARY KEY,
+    hostname            TEXT NOT NULL DEFAULT '',
+    trust               TEXT NOT NULL,
+    tier                TEXT NOT NULL,
+    jti                 TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL,
+    drain_requested     INTEGER NOT NULL DEFAULT 0,
+    lean_version        TEXT NOT NULL DEFAULT '',
+    leck_version        TEXT NOT NULL DEFAULT '',
+    worker_version      TEXT NOT NULL DEFAULT '',
+    zram_used_mb        REAL NOT NULL DEFAULT 0.0,
+    zram_total_mb       REAL NOT NULL DEFAULT 0.0,
+    zram_phys_mb        REAL NOT NULL DEFAULT 0.0,
+    zram_compr_ratio    REAL,
+    slice_mem_used_mb   REAL NOT NULL DEFAULT 0.0,
+    slice_mem_max_mb    REAL NOT NULL DEFAULT 0.0,
+    base_snapshot_id    TEXT,
+    cpu_cores           INTEGER NOT NULL DEFAULT 0,
+    cpu_pct             REAL NOT NULL DEFAULT 0.0,
+    mem_used_mb         INTEGER NOT NULL DEFAULT 0,
+    mem_total_mb        INTEGER NOT NULL DEFAULT 0,
+    disk_free_gb        REAL NOT NULL DEFAULT 0.0,
+    worker_cpu_cores    REAL NOT NULL DEFAULT 0.0,
+    worker_mem_mb       REAL NOT NULL DEFAULT 0.0,
+    worker_ram_mb       REAL NOT NULL DEFAULT 0.0,
+    worker_swap_mb      REAL NOT NULL DEFAULT 0.0,
+    worker_peak_mem_mb  REAL NOT NULL DEFAULT 0.0,
+    active_sandboxes    INTEGER NOT NULL DEFAULT 0,
+    worker_cpu_limit    REAL,
+    worker_mem_limit_mb INTEGER,
+    worker_swap_limit_mb INTEGER NOT NULL DEFAULT 0,
+    active_job_id       TEXT,
+    active_stage        TEXT NOT NULL DEFAULT '',
+    active_progress     TEXT NOT NULL DEFAULT '',
+    jobs_completed      INTEGER NOT NULL DEFAULT 0,
+    jobs_failed         INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_at   REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cache_objects (
+    cache_key         TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    module            TEXT NOT NULL,
+    base_snapshot_id  TEXT NOT NULL DEFAULT '',
+    storage_key       TEXT NOT NULL,
+    size_bytes        INTEGER NOT NULL,
+    sha256            TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'available',
+    hit_count         INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL,
+    last_hit_at       TEXT,
+    PRIMARY KEY (cache_key, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_cache_base ON cache_objects(base_snapshot_id, status);
+
+CREATE TABLE IF NOT EXISTS web_outbox (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id          TEXT NOT NULL UNIQUE,
+    job_id            TEXT NOT NULL,
+    event_type        TEXT NOT NULL,
+    target_url        TEXT NOT NULL,
+    payload_json      TEXT NOT NULL,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    next_retry_at     REAL NOT NULL,
+    delivered_at      TEXT,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON web_outbox(delivered_at, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key               TEXT PRIMARY KEY,
+    value             TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_timeout_boosts (
+    id                            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id                        TEXT NOT NULL,
+    actor                         TEXT NOT NULL DEFAULT '',
+    source                        TEXT NOT NULL DEFAULT 'admin',
+    delta_compile_timeout_s       INTEGER NOT NULL DEFAULT 0,
+    delta_replay_timeout_s        INTEGER NOT NULL DEFAULT 0,
+    total_extra_compile_timeout_s INTEGER NOT NULL DEFAULT 0,
+    total_extra_replay_timeout_s  INTEGER NOT NULL DEFAULT 0,
+    reason                        TEXT NOT NULL DEFAULT '',
+    idempotency_key               TEXT,
+    created_at                    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_timeout_boosts_job
+    ON job_timeout_boosts(job_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_job_timeout_boosts_idem
+    ON job_timeout_boosts(job_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+"""
+
+
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+MIN_STATEMENT_WORKER_VERSION = (4, 2, 6)
+MIN_STATEMENT_LECK_VERSION = (0, 4, 0)
+
+
+def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    m = _SEMVER_RE.match(raw)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def _worker_supports_statement_goal(worker_version: str | None, leck_version: str | None) -> bool:
+    """Gate `check_statement` jobs so older workers lacking `leck goal` (>= 0.4.0) never false-reject them."""
+    wv = _parse_semver_tuple(worker_version)
+    if wv is not None and wv < MIN_STATEMENT_WORKER_VERSION:
+        return False
+    lv = _parse_semver_tuple(leck_version)
+    if lv is not None and lv < MIN_STATEMENT_LECK_VERSION:
+        return False
+    return True
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def utc_iso(dt: datetime | None = None) -> str:
+    return (dt or utc_now()).astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def parse_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+class MasterStoreBase:
+    def __init__(self, db_path: Path, logs_dir: Path) -> None:
+        self.db_path = db_path
+        self.logs_dir = logs_dir
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        (self.logs_dir / "jobs").mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._host_history: dict[str, deque[HostHistoryPoint]] = {}
+        self._host_history_last_ts: dict[str, float] = {}
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._ensure_columns()
+            self._conn.commit()
+
+    def _ensure_columns(self) -> None:
+        """Idempotent additive migrations for existing SQLite databases."""
+        migrations = [
+            ("jobs", "phase", "TEXT NOT NULL DEFAULT 'queued'"),
+            ("jobs", "phase_detail", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "phase_updated_at", "TEXT"),
+            ("jobs", "compiled_at", "TEXT"),
+            ("jobs", "compile_profile", "TEXT"),
+            ("jobs", "extra_compile_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
+            ("jobs", "extra_replay_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
+            ("jobs", "timeout_boost_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
+            ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_ram_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_swap_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "worker_peak_mem_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "active_sandboxes", "INTEGER NOT NULL DEFAULT 0"),
+            ("workers", "worker_cpu_limit", "REAL"),
+            ("workers", "worker_mem_limit_mb", "INTEGER"),
+            ("workers", "worker_swap_limit_mb", "INTEGER NOT NULL DEFAULT 0"),
+            ("workers", "worker_version", "TEXT NOT NULL DEFAULT ''"),
+            ("workers", "zram_used_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_total_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_phys_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "zram_compr_ratio", "REAL"),
+            ("workers", "slice_mem_used_mb", "REAL NOT NULL DEFAULT 0.0"),
+            ("workers", "slice_mem_max_mb", "REAL NOT NULL DEFAULT 0.0"),
+        ]
+        for table, col, ddl in migrations:
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ── kv_state ──────────────────────────────────────────────────────
+
+    def get_kv(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv_state(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, value, utc_iso()),
+            )
+            self._conn.commit()
+
+    def get_target_base_snapshot(self) -> BaseSnapshotRef | None:
+        raw = self.get_kv("target_base_snapshot_json")
+        if not raw:
+            return None
+        return BaseSnapshotRef.model_validate_json(raw)
+
+    def set_target_base_snapshot(self, ref: BaseSnapshotRef) -> None:
+        self.set_kv("target_base_snapshot_id", ref.snapshot_id)
+        self.set_kv("target_base_snapshot_json", ref.model_dump_json())
+
