@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-import httpx
+import httpx2
 
 from ..shared.config import MasterConfig
 from ..shared.hashing import sha256_file, sign_local_storage_url, verify_local_storage_sig
@@ -196,7 +196,7 @@ class LocalStorage(StorageBackend):
 
 
 class OssStorage(StorageBackend):
-    """Lightweight stdlib+httpx Alibaba Cloud OSS client (supports both public & internal endpoints)."""
+    """Lightweight stdlib+httpx2 Alibaba Cloud OSS client (supports both public & internal endpoints)."""
 
     def __init__(
         self,
@@ -255,7 +255,7 @@ class OssStorage(StorageBackend):
         md5_b64 = base64.b64encode(hashlib.md5(data).digest()).decode("ascii")
         headers = self._sign_header("PUT", fk, content_md5=md5_b64, content_type="application/octet-stream")
         url = f"{self.scheme}://{self.host}/{quote(fk, safe='/')}"
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx2.AsyncClient(timeout=30.0) as client:
             resp = await client.put(url, content=data, headers=headers)
             if resp.status_code not in (200, 201):
                 raise StorageError(f"OSS PUT {fk} failed: {resp.status_code} {resp.text[:200]}")
@@ -264,7 +264,7 @@ class OssStorage(StorageBackend):
         fk = self._full_key(key)
         headers = self._sign_header("GET", fk)
         url = f"{self.scheme}://{self.host}/{quote(fk, safe='/')}"
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx2.AsyncClient(timeout=30.0) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code == 404:
                 raise FileNotFoundError(key)
@@ -276,7 +276,7 @@ class OssStorage(StorageBackend):
         fk = self._full_key(key)
         headers = self._sign_header("HEAD", fk)
         url = f"{self.scheme}://{self.host}/{quote(fk, safe='/')}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx2.AsyncClient(timeout=10.0) as client:
             resp = await client.head(url, headers=headers)
             if resp.status_code == 404:
                 return False, 0
@@ -288,7 +288,7 @@ class OssStorage(StorageBackend):
         fk = self._full_key(key)
         headers = self._sign_header("DELETE", fk)
         url = f"{self.scheme}://{self.host}/{quote(fk, safe='/')}"
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx2.AsyncClient(timeout=15.0) as client:
             await client.delete(url, headers=headers)
 
     def presign_get(
@@ -352,7 +352,7 @@ class OssStorage(StorageBackend):
         headers = self._sign_header("HEAD", "")
         url = f"{self.scheme}://{self.host}/"
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx2.AsyncClient(timeout=8.0) as client:
                 resp = await client.head(url, headers=headers)
             if resp.status_code == 200:
                 return True, f"OSS bucket reachable ({self.host})"

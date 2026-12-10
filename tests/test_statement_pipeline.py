@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from goldbach_ci.master.app import create_app
@@ -124,7 +124,7 @@ async def test_check_statement_enqueue_422_vs_503_and_tier_routing(tmp_path: Pat
     app = create_app(cfg, repo=repo, start_loops=False)
     web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         # 1. Repo snapshot unavailable -> community import returns HTTP 503 (transient), NOT 422
         r_503 = await client.post(
             "/ci/v4/jobs",
@@ -230,7 +230,7 @@ async def test_route_all_to_grh_routes_community_statement_to_grh_and_keeps_pure
     app = create_app(cfg, repo=repo, start_loops=False)
     web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         stmt_tok = issue_worker_jwt(
             secret=cfg.jwt_secret,
             worker_id="stmt-1",
@@ -291,7 +291,7 @@ async def test_prepare_official_deps_batches_cache_get_over_128_modules(tmp_path
         master_url=cfg.public_url,
     ).jwt
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         r = await client.post(
             "/ci/v4/jobs",
             data={"meta": json.dumps(_stmt_meta("st-batch-140", imports=["Mathlib", f"Conjectures.Batch.M{n_mods - 1}"]))},
@@ -303,7 +303,7 @@ async def test_prepare_official_deps_batches_cache_get_over_128_modules(tmp_path
         cache_get_sizes: list[int] = []
         orig_post = client.post
 
-        async def _spy_post(url: str, *args: Any, **kwargs: Any) -> httpx.Response:
+        async def _spy_post(url: str, *args: Any, **kwargs: Any) -> httpx2.Response:
             if "/cache-get" in str(url) and isinstance(kwargs.get("json"), dict):
                 cache_get_sizes.append(len(kwargs["json"].get("items", [])))
             return await orig_post(url, *args, **kwargs)
@@ -399,7 +399,7 @@ async def test_commit_sha_pinning_survives_shallow_fetch_and_prunes(tmp_path: Pa
         master_url=cfg.public_url,
     ).jwt
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         # Enqueue statement job at sha_v1 -> pins refs/goldbach-ci/pins/<sha_v1>
         r_enq = await client.post(
             "/ci/v4/jobs",
@@ -473,7 +473,7 @@ async def test_missing_pinned_revision_returns_source_revision_unavailable(tmp_p
         master_url=cfg.public_url,
     ).jwt
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         r = await client.post(
             "/ci/v4/jobs",
             data={"meta": json.dumps(_stmt_meta("st-lost-pin", imports=["Mathlib", "Conjectures.TwinPrimes.Sieve"]))},
@@ -573,7 +573,7 @@ async def test_statement_dep_backfill_even_on_rejection_and_reuse_on_second_work
         assert (out_root / "Conjectures" / "TwinPrimes" / "Sieve.olean").is_file()
         return LeckOutcome(Verdict.ACCEPTED, replay_ms=20, peak_mem_mb=180.0)
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         # Round 1: cold worker compiles 2 official deps, then statement is REJECTED.
         # Rebuilt official deps MUST still backfill Master remote cache!
         r1 = await client.post(
@@ -864,7 +864,7 @@ async def test_dashboard_live_worker_stage_progress_and_leck_version(tmp_path: P
     gate = asyncio.Event()
     entered_compile = asyncio.Event()
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         r = await client.post(
             "/ci/v4/jobs",
             data={"meta": json.dumps(_stmt_meta("st-live-ui", imports=["Mathlib", "Conjectures.TwinPrimes.Sieve"]))},

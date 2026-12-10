@@ -32,7 +32,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-import httpx
+import httpx2
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -268,7 +268,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
             "callback_url": state["callback_base_url"],
         }
         tok = "WRONG-INVALID-TOKEN-FOR-AUTH-TEST" if req.use_bad_token else state["ingest_token"]
-        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=20.0, trust_env=False) as client:
             resp = await client.post(
                 f"{state['master_url']}/ci/v2/jobs",
                 headers={"Authorization": f"Bearer {tok}"},
@@ -293,7 +293,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
 
     @app.get("/api/job/{job_id}")
     async def proxy_job(job_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.get(
                 f"{state['master_url']}/ci/v2/jobs/{job_id}",
                 headers={"Authorization": f"Bearer {state['ingest_token']}"},
@@ -302,7 +302,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
 
     @app.get("/api/job/{job_id}/log")
     async def proxy_log(job_id: str, offset: int = 0) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.get(
                 f"{state['master_url']}/ci/v2/jobs/{job_id}/log",
                 params={"offset": offset},
@@ -312,7 +312,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
 
     @app.post("/api/job/{job_id}/cancel")
     async def proxy_cancel(job_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.post(
                 f"{state['master_url']}/ci/v2/jobs/{job_id}/cancel",
                 headers={"Authorization": f"Bearer {state['ingest_token']}"},
@@ -323,7 +323,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
     @app.post("/api/test-bad-webhook")
     async def test_bad_webhook() -> dict[str, Any]:
         """Self-test: send a forged signature to /web/ci-v2/events and confirm 401 rejection."""
-        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+        async with httpx2.AsyncClient(timeout=10.0, trust_env=False) as client:
             r = await client.post(
                 f"{state['callback_base_url']}/events",
                 content=b'{"event_id":"forged-test"}',

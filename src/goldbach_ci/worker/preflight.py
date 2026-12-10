@@ -9,7 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
+import httpx2
 import jwt
 
 from ..shared.config import WorkerConfig
@@ -115,7 +115,7 @@ async def run_worker_preflight(cfg: WorkerConfig, *, check_master: bool = True) 
     # 5. Optional Master reachability & JWT acceptance probe
     if check_master and cfg.master_url.startswith(("http://", "https://")) and cfg.worker_jwt:
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            async with httpx2.AsyncClient(timeout=6.0) as client:
                 r = await client.get(f"{cfg.master_url.rstrip('/')}/healthz")
             if r.status_code == 200:
                 items.append(CheckItem("master_healthz", True, f"reachable ({cfg.master_url})", fatal=False))

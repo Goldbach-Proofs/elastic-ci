@@ -8,7 +8,7 @@ import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from goldbach_ci import __version__
@@ -45,14 +45,14 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
     repo.set_static_snapshot("abc12345", {})
     app = create_app(cfg, repo=repo, start_loops=False)
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.9 & public status includes high-signal analytics
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Version aligned to 4.2.10 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.9"
-        assert __version__ == "4.2.9"
+        assert body["service_version"] == "4.2.10"
+        assert __version__ == "4.2.10"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -187,8 +187,8 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         master_url=cfg.public_url,
     ).jwt
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         # Both workers live on the same physical host "goldbach-main-ci"
         r1 = await client.post(
             "/api/worker/v1/heartbeat",
@@ -336,7 +336,7 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
             "submitted_at": datetime.now(UTC).isoformat(),
         }
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         # 1. No online statement worker yet -> falls back to standard / grh
         r_fb_std = await client.post("/ci/v4/jobs", data={"meta": json.dumps(_meta("st-fb-1"))}, headers=web_hdr)
         assert r_fb_std.status_code == 202
@@ -441,7 +441,7 @@ async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldba
 
     import goldbach_ci.master.scheduler as sched_mod
 
-    monkeypatch.setattr(sched_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(sched_mod.httpx2, "AsyncClient", _FakeAsyncClient)
 
     pts = await rt.resolve_task_points(
         ["L-goldbach-cut-live", "L-goldbach-small", "L-goldbach-cut-retired", "L-erdos-42"]
@@ -497,7 +497,7 @@ async def test_public_jobs_sort_by_points_and_time_filter(tmp_path) -> None:
     }
     app.state.runtime._task_points_bulk_expires = 1e18
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         for jid, tid in [
             ("job_low", "L-goldbach-cut-low"),
             ("job_none", "L-goldbach-cut-none"),
@@ -579,7 +579,7 @@ async def test_route_all_to_grh_preserves_statement_tier(tmp_path: Path) -> None
     web_hdr = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
     stmt = "1 + 1 = 2"
 
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         # 1. verify_proof with legacy tier="standard" routes to `grh`
         mod = "Conjectures.Goldbach.AllGrhTest"
         entry = "lean/Conjectures/Goldbach/AllGrhTest.lean"
