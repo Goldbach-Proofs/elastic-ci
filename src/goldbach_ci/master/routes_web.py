@@ -103,6 +103,12 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             )
             return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
 
+        # Optional maintenance ingress rejection: HTTP 422 triggers immediate user-visible rejection in goldbach-web
+        maint = master_store.get_maintenance_state()
+        if maint.enabled and maint.reject_new_jobs:
+            msg = maint.reason.strip() or "CI is currently under scheduled maintenance; please retry shortly."
+            return _err(422, "maintenance_mode", msg)
+
         # Verify statement integrity & static guardrails
         if sha256_text(parsed.frozen_statement) != parsed.statement_sha256.lower():
             return _err(422, "statement_sha256_mismatch", "frozen_statement SHA-256 does not match statement_sha256")

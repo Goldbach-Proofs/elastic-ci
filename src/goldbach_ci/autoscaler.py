@@ -158,6 +158,7 @@ class SignalSample:
     oldest_queue_wait_s: float
     workers: list[ManagedWorkerState] = field(default_factory=list)
     provisioned_indices: list[int] = field(default_factory=list)
+    maintenance_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,13 @@ class AutoscalerEngine:
             )
 
         now = sample.ts
+
+        # ── 0. Maintenance freeze (no scale-up or scale-down during global drain) ──
+        if sample.maintenance_enabled:
+            self._scale_up_streak = 0
+            self._pressure_streak = 0
+            self._idle_since_ts = None
+            return _make("noop", [], "maintenance_mode_active")
 
         # ── 1. Pressure scale-down (highest priority; never drops below min_workers) ──
         pressure_reasons: list[str] = []
@@ -534,6 +542,8 @@ class AutoscalerWatchdog:
         ov_resp = await self._client.get("/api/admin/v1/overview", headers=self._admin_headers())
         ov_resp.raise_for_status()
         ov = ov_resp.json()
+        maint_info = ov.get("maintenance") or {}
+        maintenance_enabled = bool(maint_info.get("enabled")) if isinstance(maint_info, dict) else False
 
         jobs_queued = 0
         jobs_running = 0
@@ -603,6 +613,7 @@ class AutoscalerWatchdog:
             oldest_queue_wait_s=oldest_wait,
             workers=workers,
             provisioned_indices=provisioned,
+            maintenance_enabled=maintenance_enabled,
         )
 
     async def apply_decision(self, decision: ScalingDecision, sample: SignalSample) -> list[str]:

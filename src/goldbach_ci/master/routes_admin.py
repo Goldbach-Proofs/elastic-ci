@@ -20,6 +20,8 @@ from ..shared.protocol import (
     JobStatus,
     JobTimeoutBoostRequest,
     JobTimeoutBoostResponse,
+    MaintenanceStatusResponse,
+    MaintenanceUpdateRequest,
     TierTimeoutUpdateRequest,
     TimeoutBoostPolicyResponse,
     TimeoutBoostPolicyUpdateRequest,
@@ -235,5 +237,33 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
         runtime.reset_tier_timeouts(tier)
         return runtime.build_timeout_boost_policy_response()
 
+    @router.get(
+        "/api/admin/v1/maintenance",
+        dependencies=[Depends(require_admin)],
+        response_model=MaintenanceStatusResponse,
+    )
+    async def admin_get_maintenance() -> MaintenanceStatusResponse:
+        return master_store.build_maintenance_status()
+
+    @router.patch(
+        "/api/admin/v1/maintenance",
+        dependencies=[Depends(require_admin)],
+        response_model=MaintenanceStatusResponse,
+    )
+    @router.put(
+        "/api/admin/v1/maintenance",
+        dependencies=[Depends(require_admin)],
+        response_model=MaintenanceStatusResponse,
+    )
+    async def admin_update_maintenance(req: MaintenanceUpdateRequest) -> MaintenanceStatusResponse:
+        was_enabled = master_store.is_maintenance_enabled()
+        updated = master_store.set_maintenance_state(
+            enabled=req.enabled,
+            reject_new_jobs=req.reject_new_jobs,
+            reason=req.reason,
+        )
+        if was_enabled and not updated.enabled:
+            runtime.notify_all_tiers()
+        return master_store.build_maintenance_status()
 
     return router

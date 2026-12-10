@@ -374,6 +374,10 @@ class JobsMixin:
         now_ts = time.time()
         now_iso = utc_iso()
         with self._lock:
+            # Global maintenance mode freezes all new job leases cluster-wide
+            if self.is_maintenance_enabled():
+                return None
+
             # Check worker drain state & version capability first
             wrow = self._conn.execute(
                 "SELECT drain_requested, worker_version, leck_version FROM workers WHERE worker_id = ?",

@@ -12,6 +12,8 @@ from pathlib import Path
 from ..shared.protocol import (
     BaseSnapshotRef,
     HostHistoryPoint,
+    MaintenanceState,
+    MaintenanceStatusResponse,
 )
 
 SCHEMA_SQL = """
@@ -322,4 +324,68 @@ class MasterStoreBase:
     def set_target_base_snapshot(self, ref: BaseSnapshotRef) -> None:
         self.set_kv("target_base_snapshot_id", ref.snapshot_id)
         self.set_kv("target_base_snapshot_json", ref.model_dump_json())
+
+    # ── Global maintenance / drain switch ─────────────────────────────
+
+    _MAINTENANCE_KV_KEY = "maintenance_mode"
+
+    def get_maintenance_state(self) -> MaintenanceState:
+        raw = self.get_kv(self._MAINTENANCE_KV_KEY)
+        if not raw:
+            return MaintenanceState()
+        try:
+            return MaintenanceState.model_validate_json(raw)
+        except Exception:
+            return MaintenanceState()
+
+    def is_maintenance_enabled(self) -> bool:
+        return self.get_maintenance_state().enabled
+
+    def set_maintenance_state(
+        self,
+        *,
+        enabled: bool | None = None,
+        reject_new_jobs: bool | None = None,
+        reason: str | None = None,
+    ) -> MaintenanceState:
+        with self._lock:
+            cur = self.get_maintenance_state()
+            next_enabled = cur.enabled if enabled is None else bool(enabled)
+            if reject_new_jobs is not None:
+                next_reject = bool(reject_new_jobs) and next_enabled
+            else:
+                next_reject = cur.reject_new_jobs if next_enabled else False
+            next_reason = cur.reason if reason is None else reason.strip()
+            updated = MaintenanceState(
+                enabled=next_enabled,
+                reject_new_jobs=next_reject,
+                reason=next_reason,
+                updated_at=utc_now(),
+            )
+            self.set_kv(self._MAINTENANCE_KV_KEY, updated.model_dump_json())
+            return updated
+
+    def count_active_jobs(self) -> tuple[int, int]:
+        """Return `(jobs_running, jobs_queued)` across all tiers."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM jobs WHERE status IN ('running', 'queued') GROUP BY status"
+            ).fetchall()
+            counts = {str(r["status"]): int(r["cnt"]) for r in rows}
+            return counts.get("running", 0), counts.get("queued", 0)
+
+    def build_maintenance_status(self) -> MaintenanceStatusResponse:
+        with self._lock:
+            st = self.get_maintenance_state()
+            running, queued = self.count_active_jobs()
+            return MaintenanceStatusResponse(
+                enabled=st.enabled,
+                reject_new_jobs=st.reject_new_jobs,
+                reason=st.reason,
+                updated_at=st.updated_at,
+                jobs_running=running,
+                jobs_queued=queued,
+                safe_to_reboot=(running == 0),
+            )
+
 
