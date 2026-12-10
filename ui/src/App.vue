@@ -24,8 +24,10 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Sliders,
   Trash2,
   X,
+  Zap,
 } from "lucide-vue-next";
 import EChart from "./components/EChart.vue";
 import {
@@ -36,15 +38,17 @@ import {
   type JobDetail,
   type JobListResp,
   type JobSummary,
+  type JobTimeoutBoostResp,
   type PublicStatus,
+  type TimeoutBoostPolicy,
   type WorkerView,
 } from "./api";
 
 dayjs.extend(relativeTime);
 dayjs.locale("zh-cn");
 
-type Tab = "status" | "workers" | "jobs" | "tokens";
-const VALID_TABS: Tab[] = ["status", "workers", "jobs", "tokens"];
+type Tab = "status" | "workers" | "jobs" | "policy" | "tokens";
+const VALID_TABS: Tab[] = ["status", "workers", "jobs", "policy", "tokens"];
 
 function parseInitialParams() {
   const qs = new URLSearchParams(window.location.search);
@@ -122,6 +126,66 @@ const logBoxEl = ref<HTMLDivElement | null>(null);
 
 const issueForm = ref({ worker_id: "std-1", tier: "standard", trust: "trusted", days: 365 });
 const issuedToken = ref<IssueTokenResp | null>(null);
+
+const timeoutBoostPolicy = ref<TimeoutBoostPolicy | null>(null);
+const policyFormDirty = ref(false);
+const policySaving = ref(false);
+const policyMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
+const policyForm = ref({
+  enabled: true,
+  points_per_hour: 100,
+  step_seconds: 3600,
+  require_step_multiple: false,
+  max_compile_hours: 8,
+  max_replay_hours: 8,
+  max_concurrent_boosted_global: 0,
+  max_concurrent_boosted_per_submitter: 0,
+});
+
+const jobBoostForm = ref({
+  add_compile_hours: 0,
+  add_replay_hours: 1,
+  reason: "admin manual boost",
+});
+const jobBoostBusy = ref(false);
+const jobBoostMsg = ref<{ kind: "ok" | "err"; text: string } | null>(null);
+
+function syncPolicyFormFromServer(pol: TimeoutBoostPolicy) {
+  policyForm.value = {
+    enabled: pol.enabled,
+    points_per_hour: pol.points_per_hour,
+    step_seconds: pol.step_seconds,
+    require_step_multiple: pol.require_step_multiple,
+    max_compile_hours: Math.round((pol.max_compile_timeout_s / 3600) * 100) / 100,
+    max_replay_hours: Math.round((pol.max_replay_timeout_s / 3600) * 100) / 100,
+    max_concurrent_boosted_global: pol.max_concurrent_boosted_global,
+    max_concurrent_boosted_per_submitter: pol.max_concurrent_boosted_per_submitter,
+  };
+  policyFormDirty.value = false;
+}
+
+function fmtDurationSec(sec: number | null | undefined): string {
+  if (sec == null || !Number.isFinite(sec)) return "-";
+  if (sec === 0) return "0s";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0 && m === 0 && s === 0) return `${h}h`;
+  if (h > 0 && s === 0) return `${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0 && s === 0) return `${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function fmtBoostBadge(extraCompile?: number, extraReplay?: number): string {
+  const c = extraCompile || 0;
+  const r = extraReplay || 0;
+  const parts: string[] = [];
+  if (c > 0) parts.push(`+${fmtDurationSec(c)}编`);
+  if (r > 0) parts.push(`+${fmtDurationSec(r)}放`);
+  return parts.join(" / ");
+}
 
 let pollTimer: number | null = null;
 let logTimer: number | null = null;
@@ -525,23 +589,30 @@ const parsedLogLines = computed<ParsedLogLine[]>(() => {
     const low = line.toLowerCase();
     let cls = "";
     let isErrOrWarn = false;
-    if (line.includes("[OOM-BACKOFF]") || low.includes("oom")) {
+    const isInfoPrefix =
+      line.startsWith("[LECK] Freezing expected goal") ||
+      line.startsWith("[LECK] Running:") ||
+      line.startsWith("[STMT] Running:") ||
+      line.startsWith("[PHASE]") ||
+      line.startsWith("[BOOST]");
+    if (line.includes("[OOM-BACKOFF]") || (!isInfoPrefix && low.includes("oom"))) {
       cls = "log-oom";
       isErrOrWarn = true;
     } else if (
       line.includes("[FAIL]") ||
-      low.includes("error:") ||
-      low.includes("exception") ||
-      low.includes("aborting") ||
-      low.includes("terminating") ||
-      low.includes("failed")
+      (!isInfoPrefix &&
+        (low.includes("error:") ||
+          /\b(?:traceback|worker_exception|unhandled exception|exception:)\b/i.test(line) ||
+          low.includes("aborting") ||
+          low.includes("terminating") ||
+          low.includes("failed")))
     ) {
       cls = "log-err";
       isErrOrWarn = true;
     } else if (low.includes("warning:") || line.includes("[WARN]")) {
       cls = "log-warn";
       isErrOrWarn = true;
-    } else if (line.includes("[PASS]") || line.includes("[OK]") || line.includes("ACCEPTED")) {
+    } else if (line.includes("[PASS]") || line.includes("[OK]") || line.includes("ACCEPTED") || line.startsWith("[BOOST]")) {
       cls = "log-ok";
     } else if (line.startsWith("===")) {
       cls = "log-meta";
@@ -625,11 +696,12 @@ async function refreshAll() {
       tiers.value = pubTiers;
       return;
     }
-    const [ov, ws, jl, ts] = await Promise.all([
+    const [ov, ws, jl, ts, tbPol] = await Promise.all([
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
       apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
+      apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value).catch(() => null),
     ]);
     overview.value = ov;
     workers.value = ws;
@@ -637,14 +709,21 @@ async function refreshAll() {
     jobsTotal.value = jl.total;
     jobTotalPages.value = jl.total_pages;
     tiers.value = ts && typeof ts === "object" ? ts : {};
+    if (tbPol) {
+      timeoutBoostPolicy.value = tbPol;
+      if (!policyFormDirty.value) {
+        syncPolicyFormFromServer(tbPol);
+      }
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
       adminToken.value = "";
       sessionStorage.removeItem("gb_ci_admin_token");
       overview.value = null;
+      timeoutBoostPolicy.value = null;
       selectedJob.value = null;
-      if (tab.value === "tokens") tab.value = "status";
+      if (tab.value === "tokens" || tab.value === "policy") tab.value = "status";
       errorMsg.value = "管理员令牌无效或已过期，已切回公开只读看板。";
     } else {
       errorMsg.value = msg;
@@ -691,11 +770,101 @@ function logoutAdmin() {
   adminToken.value = "";
   sessionStorage.removeItem("gb_ci_admin_token");
   overview.value = null;
+  timeoutBoostPolicy.value = null;
   selectedJob.value = null;
-  if (tab.value === "tokens") {
+  if (tab.value === "tokens" || tab.value === "policy") {
     tab.value = "status";
   }
   void refreshAll();
+}
+
+async function saveTimeoutBoostPolicy() {
+  if (policySaving.value) return;
+  policySaving.value = true;
+  policyMsg.value = null;
+  try {
+    const payload = {
+      enabled: policyForm.value.enabled,
+      points_per_hour: Math.max(0, Math.round(Number(policyForm.value.points_per_hour) || 0)),
+      step_seconds: Math.max(60, Math.round(Number(policyForm.value.step_seconds) || 3600)),
+      require_step_multiple: policyForm.value.require_step_multiple,
+      max_compile_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(policyForm.value.max_compile_hours) || 8) * 3600))),
+      max_replay_timeout_s: Math.max(60, Math.min(86400, Math.round((Number(policyForm.value.max_replay_hours) || 8) * 3600))),
+      max_concurrent_boosted_global: Math.max(0, Math.round(Number(policyForm.value.max_concurrent_boosted_global) || 0)),
+      max_concurrent_boosted_per_submitter: Math.max(
+        0,
+        Math.round(Number(policyForm.value.max_concurrent_boosted_per_submitter) || 0),
+      ),
+    };
+    const updated = await apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    timeoutBoostPolicy.value = updated;
+    syncPolicyFormFromServer(updated);
+    policyMsg.value = { kind: "ok", text: "策略已持久化到 Master kv_state 并立即生效（无需重启）。" };
+  } catch (err: unknown) {
+    policyMsg.value = { kind: "err", text: err instanceof Error ? err.message : String(err) };
+  } finally {
+    policySaving.value = false;
+  }
+}
+
+function applyPolicyPreset(kind: "default_8_8" | "peak_guard" | "unlimited_conc") {
+  policyFormDirty.value = true;
+  policyMsg.value = null;
+  if (kind === "default_8_8") {
+    policyForm.value.enabled = true;
+    policyForm.value.points_per_hour = 100;
+    policyForm.value.step_seconds = 3600;
+    policyForm.value.max_compile_hours = 8;
+    policyForm.value.max_replay_hours = 8;
+  } else if (kind === "peak_guard") {
+    policyForm.value.max_concurrent_boosted_global = 3;
+    policyForm.value.max_concurrent_boosted_per_submitter = 1;
+  } else if (kind === "unlimited_conc") {
+    policyForm.value.max_concurrent_boosted_global = 0;
+    policyForm.value.max_concurrent_boosted_per_submitter = 0;
+  }
+}
+
+async function applyJobBoost(jobId: string, addCompileS: number, addReplayS: number, customReason?: string) {
+  if (jobBoostBusy.value) return;
+  if (addCompileS <= 0 && addReplayS <= 0) {
+    jobBoostMsg.value = { kind: "err", text: "请至少增加编译或重放其中一项时长。" };
+    return;
+  }
+  jobBoostBusy.value = true;
+  jobBoostMsg.value = null;
+  try {
+    const res = await apiFetch<JobTimeoutBoostResp>(
+      `/api/admin/v1/jobs/${encodeURIComponent(jobId)}/timeout-boost`,
+      adminToken.value,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          add_compile_timeout_s: addCompileS,
+          add_replay_timeout_s: addReplayS,
+          reason: (customReason ?? jobBoostForm.value.reason).trim() || "admin manual boost",
+        }),
+      },
+    );
+    jobBoostMsg.value = {
+      kind: "ok",
+      text: `已生效：编译上限 ${fmtDurationSec(res.effective_compile_timeout_s)} · 重放上限 ${fmtDurationSec(res.effective_replay_timeout_s)} · 整单 ${fmtDurationSec(res.effective_job_timeout_s)}（运行中任务将在下次心跳热生效）`,
+    };
+    await refreshAll();
+    if (selectedJob.value?.job_id === jobId) {
+      selectedJob.value = await apiFetch<JobDetail>(
+        `/api/admin/v1/jobs/${encodeURIComponent(jobId)}`,
+        adminToken.value,
+      );
+    }
+  } catch (err: unknown) {
+    jobBoostMsg.value = { kind: "err", text: err instanceof Error ? err.message : String(err) };
+  } finally {
+    jobBoostBusy.value = false;
+  }
 }
 
 const confirmDeleteWorkerId = ref<string | null>(null);
@@ -752,6 +921,7 @@ async function openJob(jobId: string) {
     logFinished.value = false;
     logSearch.value = "";
     logErrorsOnly.value = false;
+    jobBoostMsg.value = null;
     await fetchLogChunk();
   } catch (err: unknown) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -918,6 +1088,9 @@ onUnmounted(() => {
         </button>
         <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
           <ListChecks :size="15" />{{ authed ? "作业与日志" : "作业队列" }}
+        </button>
+        <button v-if="authed" class="tab" :class="{ active: tab === 'policy' }" @click="tab = 'policy'">
+          <Sliders :size="15" />策略配置
         </button>
         <button v-if="authed" class="tab" :class="{ active: tab === 'tokens' }" @click="tab = 'tokens'">
           <KeyRound :size="15" />JWT 签发
@@ -1538,7 +1711,16 @@ onUnmounted(() => {
                 </td>
                 <td class="mono">
                   <div class="ellipsis">{{ j.worker_id || "-" }}</div>
-                  <div style="margin-top: 2px"><span class="badge b-muted">{{ j.tier }}</span></div>
+                  <div style="margin-top: 2px; display: flex; gap: 4px; flex-wrap: wrap">
+                    <span class="badge b-muted">{{ j.tier }}</span>
+                    <span
+                      v-if="(j.extra_compile_timeout_s || 0) > 0 || (j.extra_replay_timeout_s || 0) > 0"
+                      class="badge b-info"
+                      :title="`超时延长：编译 +${j.extra_compile_timeout_s || 0}s / 重放 +${j.extra_replay_timeout_s || 0}s`"
+                    >
+                      <Zap :size="10" style="vertical-align: -1px" /> {{ fmtBoostBadge(j.extra_compile_timeout_s, j.extra_replay_timeout_s) }}
+                    </span>
+                  </div>
                 </td>
                 <td>
                   <a v-if="j.archive_pr_url" :href="j.archive_pr_url" target="_blank" class="badge b-ok" @click.stop>
@@ -1580,6 +1762,224 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Admin: Timeout Boost Policy Control Plane -->
+    <section v-else-if="tab === 'policy' && authed">
+      <div class="grid-4" v-if="timeoutBoostPolicy">
+        <div class="card">
+          <h3>超时延长总开关</h3>
+          <div class="kpi" style="font-size: 20px">
+            <span class="badge" :class="timeoutBoostPolicy.enabled ? 'b-ok' : 'b-err'" style="font-size: 14px; padding: 4px 10px">
+              {{ timeoutBoostPolicy.enabled ? "已开启" : "已暂停" }}
+            </span>
+          </div>
+          <div class="sub">
+            步长校验：{{ timeoutBoostPolicy.require_step_multiple ? `严格按 ${fmtDurationSec(timeoutBoostPolicy.step_seconds)} 整数倍` : "允许任意秒数" }}
+          </div>
+        </div>
+        <div class="card">
+          <h3>参考兑换费率</h3>
+          <div class="kpi mono" style="font-size: 22px">
+            {{ timeoutBoostPolicy.points_per_hour }} <span style="font-size: 13px; color: var(--muted)">积分 / 小时</span>
+          </div>
+          <div class="sub">默认计费步长 {{ fmtDurationSec(timeoutBoostPolicy.step_seconds) }}</div>
+        </div>
+        <div class="card">
+          <h3>单单硬顶上限</h3>
+          <div class="kpi mono" style="font-size: 22px">
+            {{ fmtDurationSec(timeoutBoostPolicy.max_compile_timeout_s) }} + {{ fmtDurationSec(timeoutBoostPolicy.max_replay_timeout_s) }}
+          </div>
+          <div class="sub">编译总上限 + 重放总上限（含基础预算）</div>
+        </div>
+        <div class="card">
+          <h3>加时并发配额</h3>
+          <div class="kpi mono" style="font-size: 22px">
+            {{ timeoutBoostPolicy.active_boosted_running }}
+            <span style="font-size: 14px; color: var(--muted)">
+              / {{ timeoutBoostPolicy.max_concurrent_boosted_global > 0 ? timeoutBoostPolicy.max_concurrent_boosted_global : "不限" }}
+            </span>
+          </div>
+          <div class="sub">
+            排队中加时单 {{ timeoutBoostPolicy.active_boosted_queued }} · 单人并发上限
+            {{ timeoutBoostPolicy.max_concurrent_boosted_per_submitter > 0 ? timeoutBoostPolicy.max_concurrent_boosted_per_submitter : "不限" }}
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt">
+        <div class="row-between" style="margin-bottom: 12px; flex-wrap: wrap; gap: 8px">
+          <div>
+            <h3 style="margin: 0"><Sliders :size="15" />超时延长控制面策略（热生效 · 持久化）</h3>
+            <p class="sub" style="margin: 4px 0 0">
+              修改后立即写入 Master <span class="mono">kv_state</span>，重启不丢失；配额超限时仅跳过受限加时单，不阻塞后续普通任务。
+            </p>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button class="btn secondary sm" @click="applyPolicyPreset('default_8_8')">预设：100分/h · 8+8h</button>
+            <button class="btn secondary sm" @click="applyPolicyPreset('peak_guard')">预设：高峰护栏 (全局≤3/单人≤1)</button>
+            <button class="btn secondary sm" @click="applyPolicyPreset('unlimited_conc')">预设：不限并发</button>
+          </div>
+        </div>
+
+        <div
+          v-if="policyMsg"
+          :class="policyMsg.kind === 'err' ? 'error-banner' : 'badge b-ok'"
+          style="margin-bottom: 12px; display: block; padding: 8px 12px; font-size: 13px"
+        >
+          {{ policyMsg.text }}
+        </div>
+
+        <div class="form-row" style="gap: 14px; align-items: flex-end">
+          <div class="field">
+            <label>总开关 (enabled)</label>
+            <select v-model="policyForm.enabled" class="input mono" @change="policyFormDirty = true">
+              <option :value="true">开启（允许 Web / 提交时申请）</option>
+              <option :value="false">暂停（仅允许管理员手动加时）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>兑换费率 (积分 / 小时)</label>
+            <input
+              v-model.number="policyForm.points_per_hour"
+              type="number"
+              min="0"
+              step="10"
+              class="input mono"
+              style="width: 130px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div class="field">
+            <label>计费步长 (秒)</label>
+            <input
+              v-model.number="policyForm.step_seconds"
+              type="number"
+              min="60"
+              step="600"
+              class="input mono"
+              style="width: 120px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div class="field">
+            <label>步长整倍校验</label>
+            <select v-model="policyForm.require_step_multiple" class="input mono" @change="policyFormDirty = true">
+              <option :value="false">宽松（任意非负秒数）</option>
+              <option :value="true">严格（必须为步长整数倍）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row" style="gap: 14px; align-items: flex-end; margin-top: 12px">
+          <div class="field">
+            <label>编译总上限 (小时, 1–24)</label>
+            <input
+              v-model.number="policyForm.max_compile_hours"
+              type="number"
+              min="1"
+              max="24"
+              step="0.5"
+              class="input mono"
+              style="width: 140px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div class="field">
+            <label>重放总上限 (小时, 1–24)</label>
+            <input
+              v-model.number="policyForm.max_replay_hours"
+              type="number"
+              min="1"
+              max="24"
+              step="0.5"
+              class="input mono"
+              style="width: 140px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div class="field">
+            <label>全站并发加时上限 (0=不限)</label>
+            <input
+              v-model.number="policyForm.max_concurrent_boosted_global"
+              type="number"
+              min="0"
+              max="64"
+              class="input mono"
+              style="width: 160px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div class="field">
+            <label>单用户并发加时上限 (0=不限)</label>
+            <input
+              v-model.number="policyForm.max_concurrent_boosted_per_submitter"
+              type="number"
+              min="0"
+              max="16"
+              class="input mono"
+              style="width: 170px"
+              @input="policyFormDirty = true"
+            />
+          </div>
+          <div style="display: flex; gap: 8px; margin-left: auto">
+            <button
+              class="btn secondary"
+              :disabled="!timeoutBoostPolicy || !policyFormDirty"
+              @click="timeoutBoostPolicy && syncPolicyFormFromServer(timeoutBoostPolicy)"
+            >
+              重置修改
+            </button>
+            <button class="btn" :disabled="policySaving" @click="saveTimeoutBoostPolicy">
+              {{ policySaving ? "保存中..." : "保存并热生效" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt" v-if="timeoutBoostPolicy">
+        <h3><Layers :size="15" />各档位基础预算与当前可延长额度</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>档位 (Tier)</th>
+                <th>基础编译</th>
+                <th>基础重放</th>
+                <th>基础整单</th>
+                <th>编译上限 (可再加)</th>
+                <th>重放上限 (可再加)</th>
+                <th>满额参考积分</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(tv, name) in timeoutBoostPolicy.tiers" :key="name">
+                <td class="mono">{{ name }}</td>
+                <td class="mono">{{ fmtDurationSec(tv.base_compile_timeout_s) }}</td>
+                <td class="mono">{{ fmtDurationSec(tv.base_replay_timeout_s) }}</td>
+                <td class="mono">{{ fmtDurationSec(tv.base_job_timeout_s) }}</td>
+                <td class="mono">
+                  {{ fmtDurationSec(tv.max_compile_timeout_s) }}
+                  <span class="badge b-info" style="margin-left: 6px">+{{ tv.max_extra_compile_hours }}h</span>
+                </td>
+                <td class="mono">
+                  {{ fmtDurationSec(tv.max_replay_timeout_s) }}
+                  <span class="badge b-info" style="margin-left: 6px">+{{ tv.max_extra_replay_hours }}h</span>
+                </td>
+                <td class="mono">
+                  {{ Math.round((tv.max_extra_compile_hours + tv.max_extra_replay_hours) * timeoutBoostPolicy.points_per_hour) }} 分
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section v-else-if="tab === 'policy' && !authed" class="card" style="max-width: 460px; margin: 48px auto; text-align: center">
+      <h3>仅管理员可调整控制面策略</h3>
+      <p class="sub" style="margin: 10px 0 16px">请先登录管理员模式以查看并修改超时延长策略与并发配额。</p>
+      <button class="btn" @click="openLoginModal"><Lock :size="14" />管理员登录</button>
     </section>
 
     <!-- Admin: Stateless JWT Issuer -->
@@ -1740,6 +2140,143 @@ onUnmounted(() => {
           </div>
 
           <div v-if="selectedJob.diagnostic" class="error-banner mono">{{ selectedJob.diagnostic }}</div>
+
+          <!-- Effective Timeout Budget & Live Admin Boost Panel -->
+          <div
+            v-if="selectedJob.effective_compile_timeout_s != null || (authed && ['queued', 'running'].includes(selectedJob.status) && ['verify_proof', 'refute'].includes(selectedJob.kind))"
+            class="card"
+            style="margin-bottom: 14px; padding: 12px 14px"
+          >
+            <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+                <span style="font-weight: 600; display: inline-flex; align-items: center; gap: 5px">
+                  <Zap :size="14" style="color: var(--info)" />超时预算
+                </span>
+                <span class="mono sub" style="margin: 0">
+                  编译 {{ fmtDurationSec(selectedJob.effective_compile_timeout_s) }}
+                  <span v-if="(selectedJob.extra_compile_timeout_s || 0) > 0" style="color: var(--info)">
+                    (+{{ fmtDurationSec(selectedJob.extra_compile_timeout_s) }})
+                  </span>
+                  · 重放 {{ fmtDurationSec(selectedJob.effective_replay_timeout_s) }}
+                  <span v-if="(selectedJob.extra_replay_timeout_s || 0) > 0" style="color: var(--info)">
+                    (+{{ fmtDurationSec(selectedJob.extra_replay_timeout_s) }})
+                  </span>
+                  · 整单 {{ fmtDurationSec(selectedJob.effective_job_timeout_s) }}
+                </span>
+                <span v-if="selectedJob.timeout_boost_reason" class="badge b-muted">{{ selectedJob.timeout_boost_reason }}</span>
+              </div>
+              <div
+                v-if="authed && ['queued', 'running'].includes(selectedJob.status) && ['verify_proof', 'refute'].includes(selectedJob.kind)"
+                style="display: flex; gap: 6px; flex-wrap: wrap"
+              >
+                <button
+                  class="btn secondary sm"
+                  :disabled="jobBoostBusy || (selectedJob.status === 'running' && ['compiled', 'replaying'].includes(selectedJob.phase))"
+                  :title="selectedJob.status === 'running' && ['compiled', 'replaying'].includes(selectedJob.phase) ? '已过编译阶段' : '给当前任务追加 1 小时编译时长'"
+                  @click="applyJobBoost(selectedJob.job_id, 3600, 0, 'admin quick +1h compile')"
+                >
+                  +1h 编译
+                </button>
+                <button
+                  class="btn secondary sm"
+                  :disabled="jobBoostBusy"
+                  @click="applyJobBoost(selectedJob.job_id, 0, 3600, 'admin quick +1h replay')"
+                >
+                  +1h 重放
+                </button>
+                <button
+                  class="btn secondary sm"
+                  :disabled="jobBoostBusy"
+                  @click="applyJobBoost(selectedJob.job_id, 0, 7200, 'admin quick +2h replay')"
+                >
+                  +2h 重放
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="authed && ['queued', 'running'].includes(selectedJob.status) && ['verify_proof', 'refute'].includes(selectedJob.kind)"
+              class="form-row"
+              style="margin-top: 10px; gap: 8px; align-items: flex-end"
+            >
+              <div class="field">
+                <label>自定义 +编译 (小时)</label>
+                <input
+                  v-model.number="jobBoostForm.add_compile_hours"
+                  type="number"
+                  min="0"
+                  max="8"
+                  step="0.5"
+                  class="input mono"
+                  style="width: 110px; padding: 5px 8px"
+                  :disabled="selectedJob.status === 'running' && ['compiled', 'replaying'].includes(selectedJob.phase)"
+                />
+              </div>
+              <div class="field">
+                <label>自定义 +重放 (小时)</label>
+                <input
+                  v-model.number="jobBoostForm.add_replay_hours"
+                  type="number"
+                  min="0"
+                  max="8"
+                  step="0.5"
+                  class="input mono"
+                  style="width: 110px; padding: 5px 8px"
+                />
+              </div>
+              <div class="field" style="flex: 1; min-width: 160px">
+                <label>备注原因</label>
+                <input v-model="jobBoostForm.reason" class="input" style="padding: 5px 8px" placeholder="admin manual boost" />
+              </div>
+              <button
+                class="btn sm"
+                :disabled="jobBoostBusy"
+                @click="
+                  applyJobBoost(
+                    selectedJob.job_id,
+                    Math.round((Number(jobBoostForm.add_compile_hours) || 0) * 3600),
+                    Math.round((Number(jobBoostForm.add_replay_hours) || 0) * 3600),
+                  )
+                "
+              >
+                {{ jobBoostBusy ? "应用中..." : "应用加时" }}
+              </button>
+            </div>
+
+            <div
+              v-if="jobBoostMsg"
+              :class="jobBoostMsg.kind === 'err' ? 'error-banner' : 'badge b-ok'"
+              style="margin-top: 8px; display: block; padding: 6px 10px; font-size: 12px"
+            >
+              {{ jobBoostMsg.text }}
+            </div>
+
+            <div v-if="selectedJob.timeout_boost_history?.length" style="margin-top: 10px">
+              <div class="sub" style="margin-bottom: 4px">加时审计记录 ({{ selectedJob.timeout_boost_history.length }})</div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>来源 / 操作人</th>
+                      <th>编译增量</th>
+                      <th>重放增量</th>
+                      <th>原因</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="bh in selectedJob.timeout_boost_history" :key="bh.id">
+                      <td class="mono sub">{{ fmtTime(bh.created_at) }}</td>
+                      <td class="mono">{{ bh.source }} · {{ bh.actor || "-" }}</td>
+                      <td class="mono">{{ bh.delta_compile_timeout_s ? `+${fmtDurationSec(bh.delta_compile_timeout_s)}` : "-" }}</td>
+                      <td class="mono">{{ bh.delta_replay_timeout_s ? `+${fmtDurationSec(bh.delta_replay_timeout_s)}` : "-" }}</td>
+                      <td class="sub">{{ bh.reason || "-" }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
 
           <div class="log-toolbar">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">

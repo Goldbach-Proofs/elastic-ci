@@ -133,6 +133,9 @@ export interface JobSummary {
   task_points: number | null;
   kind: string;
   tier: string;
+  compile_profile?: string | null;
+  extra_compile_timeout_s?: number;
+  extra_replay_timeout_s?: number;
   module: string;
   submitter: string;
   status: string;
@@ -150,6 +153,61 @@ export interface JobSummary {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface TimeoutBoostAuditEntry {
+  id: number;
+  job_id: string;
+  actor: string;
+  source: "submit" | "web" | "admin";
+  delta_compile_timeout_s: number;
+  delta_replay_timeout_s: number;
+  total_extra_compile_timeout_s: number;
+  total_extra_replay_timeout_s: number;
+  reason: string;
+  idempotency_key: string | null;
+  created_at: string;
+}
+
+export interface TierTimeoutBoostView {
+  tier: string;
+  base_compile_timeout_s: number;
+  base_replay_timeout_s: number;
+  base_job_timeout_s: number;
+  max_compile_timeout_s: number;
+  max_replay_timeout_s: number;
+  max_extra_compile_timeout_s: number;
+  max_extra_replay_timeout_s: number;
+  max_extra_compile_hours: number;
+  max_extra_replay_hours: number;
+}
+
+export interface TimeoutBoostPolicy {
+  enabled: boolean;
+  points_per_hour: number;
+  step_seconds: number;
+  require_step_multiple: boolean;
+  max_compile_timeout_s: number;
+  max_replay_timeout_s: number;
+  max_concurrent_boosted_global: number;
+  max_concurrent_boosted_per_submitter: number;
+  active_boosted_running: number;
+  active_boosted_queued: number;
+  tiers: Record<string, TierTimeoutBoostView>;
+}
+
+export interface JobTimeoutBoostResp {
+  job_id: string;
+  status: string;
+  phase: string;
+  applied: boolean;
+  idempotent_replay: boolean;
+  extra_compile_timeout_s: number;
+  extra_replay_timeout_s: number;
+  effective_compile_timeout_s: number;
+  effective_replay_timeout_s: number;
+  effective_job_timeout_s: number;
+  timeout_boost_reason: string;
 }
 
 export interface JobMetrics {
@@ -176,6 +234,11 @@ export interface JobDetail extends JobSummary {
   harness_version: string;
   diagnostic: string;
   log_bytes: number;
+  timeout_boost_reason?: string;
+  effective_compile_timeout_s?: number | null;
+  effective_replay_timeout_s?: number | null;
+  effective_job_timeout_s?: number | null;
+  timeout_boost_history?: TimeoutBoostAuditEntry[];
   metrics: JobMetrics | null;
   archive_commit_sha: string | null;
   archive_error: string | null;
