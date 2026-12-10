@@ -95,7 +95,7 @@ class MasterConfig(BaseModel):
             "standard": ResourceLimits(
                 cpus=6.0,
                 memory_mb=32768,
-                cache_fetch_timeout_s=300,
+                cache_fetch_timeout_s=900,
                 dep_compile_timeout_s=3600,
                 compile_timeout_s=3600,
                 replay_timeout_s=2400,
@@ -105,7 +105,7 @@ class MasterConfig(BaseModel):
             "grh": ResourceLimits(
                 cpus=16.0,
                 memory_mb=49152,
-                cache_fetch_timeout_s=300,
+                cache_fetch_timeout_s=900,
                 dep_compile_timeout_s=3600,
                 compile_timeout_s=3600,
                 replay_timeout_s=4500,
@@ -243,6 +243,7 @@ class WorkerConfig(BaseModel):
     config_path: str = Field(default="", exclude=True)
     max_cache_gb: float = 500.0
     min_free_disk_gb: float = 5.0
+    cache_fetch_concurrency: int = 6
 
     # Execution & sandbox
     sandbox: Literal["systemd", "subprocess"] = "systemd"
@@ -318,4 +319,6 @@ class WorkerConfig(BaseModel):
             cfg.max_cpus = float(os.environ["CI_WORKER_MAX_CPUS"])
         if os.environ.get("CI_WORKER_MAX_MEMORY_MB"):
             cfg.max_memory_mb = int(os.environ["CI_WORKER_MAX_MEMORY_MB"])
+        if os.environ.get("CI_WORKER_CACHE_FETCH_CONCURRENCY"):
+            cfg.cache_fetch_concurrency = max(1, int(os.environ["CI_WORKER_CACHE_FETCH_CONCURRENCY"]))
         return cfg

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..shared.hashing import sha256_file
@@ -19,8 +21,9 @@ class SharedLocalCache:
         self.olean_dir = self.root / "olean"
         self.leck_records_dir = self.root / "leck" / "records"
         self.leck_objects_dir = self.root / "leck" / "objects"
+        self.leck_installed_dir = self.root / "leck" / "installed"
         self.max_bytes = int(max(0.5, max_gb) * (1024**3))
-        for d in (self.olean_dir, self.leck_records_dir, self.leck_objects_dir):
+        for d in (self.olean_dir, self.leck_records_dir, self.leck_objects_dir, self.leck_installed_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def path_for(self, kind: ArtifactKind, cache_key: str) -> Path:
@@ -86,6 +89,67 @@ class SharedLocalCache:
             os.link(src, dst)
         except OSError:
             shutil.copyfile(src, dst)
+
+    def leck_installed_marker_path(self, cache_key: str) -> Path:
+        return self.leck_installed_dir / f"{cache_key}.json"
+
+    def mark_leck_bundle_installed(self, cache_key: str, rel_files: Sequence[str]) -> Path:
+        """Persist a lightweight manifest marker recording which leck files a bundle installed."""
+        self.leck_installed_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.leck_installed_marker_path(cache_key)
+        payload = json.dumps({"files": sorted(set(rel_files))}, separators=(",", ":")).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.leck_installed_dir, prefix=".installed-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dst)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        return dst
+
+    def is_leck_bundle_installed(self, cache_key: str) -> bool:
+        """Fast O(1) stat check confirming every record/object from a cached `.leck.tar.gz` is present.
+
+        Also refreshes mtime on referenced `leck/records` and `leck/objects` files so `prune_lru()`
+        keeps actively-used dependencies hot. Self-heals by returning ``False`` (and dropping the
+        stale marker) if any referenced file was evicted or corrupted.
+        """
+        marker = self.leck_installed_marker_path(cache_key)
+        if not marker.is_file() or marker.is_symlink():
+            return False
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            marker.unlink(missing_ok=True)
+            return False
+        files = data.get("files") if isinstance(data, dict) else None
+        if not isinstance(files, list) or not files:
+            marker.unlink(missing_ok=True)
+            return False
+        leck_root = self.root / "leck"
+        resolved_targets: list[Path] = []
+        for rel in files:
+            if not isinstance(rel, str) or "/" not in rel or ".." in rel.split("/"):
+                marker.unlink(missing_ok=True)
+                return False
+            target = leck_root / rel
+            if not target.is_file() or target.is_symlink():
+                marker.unlink(missing_ok=True)
+                return False
+            resolved_targets.append(target)
+        for target in resolved_targets:
+            try:
+                os.utime(target, None)
+            except OSError:
+                pass
+        try:
+            os.utime(marker, None)
+        except OSError:
+            pass
+        return True
 
     def prune_lru(self) -> int:
         """Evict oldest cached files when total size exceeds max_bytes. Returns evicted count."""

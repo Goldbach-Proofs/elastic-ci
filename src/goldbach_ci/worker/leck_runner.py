@@ -173,6 +173,7 @@ def export_module_leck_bundle_to_file(
     dst_path: Path,
     *,
     compresslevel: int = 1,
+    out_manifest: list[str] | None = None,
 ) -> int | None:
     """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
     records_dir = leck_store_dir / "records"
@@ -223,6 +224,9 @@ def export_module_leck_bundle_to_file(
             os.chmod(tmp_path, 0o444)
         size = tmp_path.stat().st_size
         os.replace(tmp_path, dst_path)
+        if out_manifest is not None:
+            out_manifest.clear()
+            out_manifest.extend([f"objects/{obj_sha}", f"records/{rec_path.name}"])
         return size
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -352,8 +356,12 @@ def _read_valid_goal_env_marker(
     return None
 
 
-def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
-    """Install a trusted .leck.tar.gz bundle (records/<k>.leck + objects/<sha>) into local Leck store."""
+def install_leck_bundle_manifest(leck_store_dir: Path, bundle_bytes: bytes) -> list[str] | None:
+    """Install a trusted .leck.tar.gz bundle (records/<k>.leck + objects/<sha>) into local Leck store.
+
+    Returns the list of installed relative paths (e.g. ``["objects/<sha>", "records/<k>.leck"]``)
+    on success, or ``None`` if the bundle is malformed or fails integrity verification.
+    """
     records_dir, objects_dir = _ensure_leck_store_dirs(leck_store_dir)
     extracted_objects: dict[str, bytes] = {}
     extracted_records: dict[str, bytes] = {}
@@ -361,34 +369,43 @@ def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
         with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
             for member in tf.getmembers():
                 if not member.isfile() or member.issym() or member.islnk():
-                    return False
+                    return None
                 parts = member.name.replace("\\", "/").lstrip("./").split("/")
                 if len(parts) != 2:
-                    return False
+                    return None
                 kind_dir, fname = parts
                 f = tf.extractfile(member)
                 if f is None:
-                    return False
+                    return None
                 raw = f.read()
                 if kind_dir == "objects" and _HEX64_RE.fullmatch(fname):
                     if hashlib.sha256(raw).hexdigest() != fname:
-                        return False
+                        return None
                     extracted_objects[fname] = raw
                 elif kind_dir == "records" and fname.endswith(".leck") and _HEX64_RE.fullmatch(fname[:-5]):
                     extracted_records[fname] = raw
                 else:
-                    return False
+                    return None
     except (tarfile.TarError, OSError):
-        return False
+        return None
 
     if not extracted_objects or not extracted_records:
-        return False
+        return None
 
+    installed_relpaths: list[str] = []
     # Publish objects first, then records (Leck atomic visibility invariant)
-    for dst_dir, items in ((objects_dir, extracted_objects), (records_dir, extracted_records)):
+    for kind_dir, dst_dir, items in (
+        ("objects", objects_dir, extracted_objects),
+        ("records", records_dir, extracted_records),
+    ):
         for fname, raw in items.items():
+            installed_relpaths.append(f"{kind_dir}/{fname}")
             target = dst_dir / fname
             if target.is_file():
+                try:
+                    os.utime(target, None)
+                except OSError:
+                    pass
                 continue
             fd, tmp_name = tempfile.mkstemp(dir=dst_dir, prefix=".install-")
             try:
@@ -402,7 +419,12 @@ def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
             finally:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
-    return True
+    return installed_relpaths
+
+
+def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
+    """Install a trusted .leck.tar.gz bundle (records/<k>.leck + objects/<sha>) into local Leck store."""
+    return install_leck_bundle_manifest(leck_store_dir, bundle_bytes) is not None
 
 
 @dataclass
