@@ -1091,7 +1091,7 @@ class WorkerAgent:
                     if size is None:
                         continue
                     if manifest:
-                        self.cache.mark_leck_bundle_installed(ckey, manifest)
+                        self.cache.mark_leck_bundle_installed(ckey, manifest, bundle_bytes=size)
                     self.cache.pin_pending_upload(ckey, ArtifactKind.LECK_RECORD, leck_files=manifest)
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(leck_dst)
                     published.append(
@@ -1184,8 +1184,9 @@ class WorkerAgent:
                     cached_ext_modules.add(mod)
                     metrics.cache_hits += 1
                     if not is_statement:
-                        if self.cache.is_leck_bundle_installed(ckey):
-                            self._oss_traffic.record_local_saved(ArtifactKind.LECK_RECORD.value, 0, 1)
+                        leck_ok, leck_saved_bytes = self.cache.check_leck_bundle_installed(ckey)
+                        if leck_ok:
+                            self._oss_traffic.record_local_saved(ArtifactKind.LECK_RECORD.value, leck_saved_bytes, 1)
                             continue
                         leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
                         if leck_hit is not None:
@@ -1204,7 +1205,7 @@ class WorkerAgent:
             installed = install_leck_bundle_manifest(leck_store_dir, bundle_bytes)
             if installed is None:
                 return False
-            self.cache.mark_leck_bundle_installed(ckey, installed)
+            self.cache.mark_leck_bundle_installed(ckey, installed, bundle_bytes=len(bundle_bytes))
             return True
 
         def _install_local_leck_file(ckey: str, leck_path: Path) -> bool:

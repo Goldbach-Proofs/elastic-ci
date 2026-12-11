@@ -254,11 +254,16 @@ class SharedLocalCache:
                 pinned_leck_rels.add(f"objects/{ckey}")
         return pinned_olean_names, pinned_leck_rels
 
-    def mark_leck_bundle_installed(self, cache_key: str, rel_files: Sequence[str]) -> Path:
+    def mark_leck_bundle_installed(
+        self, cache_key: str, rel_files: Sequence[str], *, bundle_bytes: int | None = None
+    ) -> Path:
         """Persist a lightweight manifest marker recording which leck files a bundle installed."""
         self.leck_installed_dir.mkdir(parents=True, exist_ok=True)
         dst = self.leck_installed_marker_path(cache_key)
-        payload = json.dumps({"files": sorted(set(rel_files))}, separators=(",", ":")).encode("utf-8")
+        doc: dict[str, object] = {"files": sorted(set(rel_files))}
+        if bundle_bytes is not None and int(bundle_bytes) > 0:
+            doc["bundle_bytes"] = int(bundle_bytes)
+        payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(dir=self.leck_installed_dir, prefix=".installed-")
         try:
             with os.fdopen(fd, "wb") as fh:
@@ -271,35 +276,35 @@ class SharedLocalCache:
                 os.unlink(tmp_name)
         return dst
 
-    def is_leck_bundle_installed(self, cache_key: str) -> bool:
-        """Fast O(1) stat check confirming every record/object from a cached `.leck.tar.gz` is present.
+    def check_leck_bundle_installed(self, cache_key: str) -> tuple[bool, int]:
+        """Fast O(1) stat check returning `(installed, bundle_bytes)` for an unpacked `.leck.tar.gz`.
 
         Also refreshes mtime on referenced `leck/records` and `leck/objects` files so `prune_lru()`
-        keeps actively-used dependencies hot. Self-heals by returning ``False`` (and dropping the
-        stale marker) if any referenced file was evicted or corrupted.
+        keeps actively-used dependencies hot. Self-heals by returning ``(False, 0)`` (and dropping
+        the stale marker) if any referenced file was evicted or corrupted.
         """
         marker = self.leck_installed_marker_path(cache_key)
         if not marker.is_file() or marker.is_symlink():
-            return False
+            return False, 0
         try:
             data = json.loads(marker.read_text(encoding="utf-8"))
         except Exception:
             marker.unlink(missing_ok=True)
-            return False
+            return False, 0
         files = data.get("files") if isinstance(data, dict) else None
         if not isinstance(files, list) or not files:
             marker.unlink(missing_ok=True)
-            return False
+            return False, 0
         leck_root = self.root / "leck"
         resolved_targets: list[Path] = []
         for rel in files:
             if not isinstance(rel, str) or "/" not in rel or ".." in rel.split("/"):
                 marker.unlink(missing_ok=True)
-                return False
+                return False, 0
             target = leck_root / rel
             if not target.is_file() or target.is_symlink():
                 marker.unlink(missing_ok=True)
-                return False
+                return False, 0
             resolved_targets.append(target)
         for target in resolved_targets:
             try:
@@ -310,7 +315,16 @@ class SharedLocalCache:
             os.utime(marker, None)
         except OSError:
             pass
-        return True
+        raw_bytes = data.get("bundle_bytes") if isinstance(data, dict) else 0
+        try:
+            bundle_bytes = max(0, int(raw_bytes or 0))
+        except (TypeError, ValueError):
+            bundle_bytes = 0
+        return True, bundle_bytes
+
+    def is_leck_bundle_installed(self, cache_key: str) -> bool:
+        """Fast O(1) stat check confirming every record/object from a cached `.leck.tar.gz` is present."""
+        return self.check_leck_bundle_installed(cache_key)[0]
 
     @contextmanager
     def _try_prune_lock(self):

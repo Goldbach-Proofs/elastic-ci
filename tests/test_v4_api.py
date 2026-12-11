@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.3.0 & public status includes high-signal analytics
+        # 1. Version aligned to 4.3.1 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.3.0"
-        assert __version__ == "4.3.0"
+        assert body["service_version"] == "4.3.1"
+        assert __version__ == "4.3.1"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -998,3 +998,125 @@ async def test_admin_storage_and_oss_traffic_telemetry(tmp_path: Path) -> None:
         assert len(data["hourly_24h"]) == 24
         assert len(data["daily_14d"]) == 14
         assert data["telemetry_started_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_hygiene_bundle_gc_outbox_prune_and_leck_saved_bytes(tmp_path: Path) -> None:
+    """Verify bundle_retention_days only prunes expired `bundles/` (never `artifacts/`), outbox/evictions prune cleanly, and Leck saved bytes persist."""
+    from datetime import UTC, datetime, timedelta
+
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.master.scheduler import MasterRuntime
+    from goldbach_ci.master.storage import LocalStorage
+    from goldbach_ci.shared.protocol import ArchiveStatus, ArtifactKind, JobStatus
+    from goldbach_ci.worker.cache import SharedLocalCache
+
+    cfg = MasterConfig(
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+        jwt_secret="hygiene-test-secret-key-32-bytes-min",
+        admin_token="hygiene-admin",
+        web_token="hygiene-web",
+        bundle_retention_days=7,
+    )
+    store = MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
+    storage = LocalStorage(Path(cfg.storage.local_dir), cfg.public_url, cfg.jwt_secret)
+    repo = ProofRepoManager(cfg.github_sync)
+    runtime = MasterRuntime(cfg, store, storage, repo)
+
+    old_iso = (datetime.now(UTC) - timedelta(days=10)).isoformat().replace("+00:00", "Z")
+    fresh_iso = (datetime.now(UTC) - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+
+    # Seed 4 storage objects: expired archived bundle, expired pending-archive bundle, fresh bundle, and an accepted .olean artifact
+    await storage.put_bytes("bundles/old-archived.tar.gz", b"old-bundle")
+    await storage.put_bytes("bundles/old-pending.tar.gz", b"pending-bundle")
+    await storage.put_bytes("bundles/fresh-archived.tar.gz", b"fresh-bundle")
+    await storage.put_bytes("artifacts/Conjectures/Keep/abc.olean", b"precious-olean")
+
+    with store._lock:
+        for jid, bkey, st, ast, fin in (
+            ("job_old_done", "bundles/old-archived.tar.gz", JobStatus.ACCEPTED.value, ArchiveStatus.ARCHIVED.value, old_iso),
+            ("job_old_pend", "bundles/old-pending.tar.gz", JobStatus.ACCEPTED.value, ArchiveStatus.PENDING.value, old_iso),
+            ("job_fresh", "bundles/fresh-archived.tar.gz", JobStatus.ACCEPTED.value, ArchiveStatus.ARCHIVED.value, fresh_iso),
+            ("job_weird_art", "artifacts/Conjectures/Keep/abc.olean", JobStatus.ACCEPTED.value, ArchiveStatus.ARCHIVED.value, old_iso),
+        ):
+            store._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, task_id, kind, tier, module, submitted_at, bundle_key,
+                    status, phase, archive_status, created_at, finished_at
+                ) VALUES (?, ?, 'verify_proof', 'grh', 'M', ?, ?, ?, 'completed', ?, ?, ?)
+                """,
+                (jid, f"L-{jid}", fin, bkey, st, ast, fin, fin),
+            )
+        store._conn.commit()
+
+    pruned_bundles = await runtime.prune_expired_bundles()
+    assert pruned_bundles == 1
+
+    # Only expired terminal non-pending `bundles/` was deleted; pending, fresh, and `artifacts/*.olean` remain untouched!
+    assert (await storage.head("bundles/old-archived.tar.gz"))[0] is False
+    assert (await storage.head("bundles/old-pending.tar.gz"))[0] is True
+    assert (await storage.head("bundles/fresh-archived.tar.gz"))[0] is True
+    assert (await storage.head("artifacts/Conjectures/Keep/abc.olean"))[0] is True
+    assert store.get_job_row("job_old_done")["bundle_key"] is None
+    assert store.get_job_row("job_old_pend")["bundle_key"] == "bundles/old-pending.tar.gz"
+
+    # Outbox pruning: deletes delivered rows >14d old, keeps undelivered & recent delivered
+    old_outbox_iso = (datetime.now(UTC) - timedelta(days=20)).isoformat().replace("+00:00", "Z")
+    with store._lock:
+        store._conn.execute(
+            "INSERT INTO web_outbox (event_id, job_id, event_type, target_url, payload_json, next_retry_at, delivered_at, created_at) "
+            "VALUES ('ev_old', 'j1', 'completed', 'http://x', '{}', 0, ?, ?)",
+            (old_outbox_iso, old_outbox_iso),
+        )
+        store._conn.execute(
+            "INSERT INTO web_outbox (event_id, job_id, event_type, target_url, payload_json, next_retry_at, delivered_at, created_at) "
+            "VALUES ('ev_fresh', 'j2', 'completed', 'http://x', '{}', 0, ?, ?)",
+            (fresh_iso, fresh_iso),
+        )
+        store._conn.execute(
+            "INSERT INTO web_outbox (event_id, job_id, event_type, target_url, payload_json, next_retry_at, delivered_at, created_at) "
+            "VALUES ('ev_pend', 'j3', 'completed', 'http://x', '{}', 0, NULL, ?)",
+            (old_outbox_iso,),
+        )
+        store._conn.commit()
+    assert store.prune_delivered_outbox(14) == 1
+    remaining_evs = {r["event_id"] for r in store._conn.execute("SELECT event_id FROM web_outbox").fetchall()}
+    assert remaining_evs == {"ev_fresh", "ev_pend"}
+
+    # cache_evictions pruning keeps latest seq so worker eviction cursors never regress
+    old_evict_iso = (datetime.now(UTC) - timedelta(days=40)).isoformat().replace("+00:00", "Z")
+    with store._lock:
+        store._conn.execute(
+            "INSERT INTO cache_evictions (cache_key, kind, reason, created_at) VALUES ('ck1', 'olean', 'conflict', ?)",
+            (old_evict_iso,),
+        )
+        store._conn.execute(
+            "INSERT INTO cache_evictions (cache_key, kind, reason, created_at) VALUES ('ck2', 'olean', 'conflict', ?)",
+            (old_evict_iso,),
+        )
+        store._conn.commit()
+    assert store.prune_old_cache_evictions(30) == 1
+    rem_seq = store._conn.execute("SELECT seq, cache_key FROM cache_evictions").fetchall()
+    assert len(rem_seq) == 1 and rem_seq[0]["cache_key"] == "ck2"
+    store.optimize_db()
+    store.close()
+
+    # Worker Leck installed marker persists exact bundle_bytes for local-cache offload telemetry
+    cache = SharedLocalCache(tmp_path / "worker-cache")
+    obj_rel = "objects/" + "a" * 64
+    obj_file = cache.leck_dir / obj_rel
+    obj_file.parent.mkdir(parents=True, exist_ok=True)
+    obj_file.write_bytes(b"leck-obj-data")
+    ck_with_sz = "1" * 64
+    cache.mark_leck_bundle_installed(ck_with_sz, [obj_rel], bundle_bytes=765432)
+    assert cache.check_leck_bundle_installed(ck_with_sz) == (True, 765432)
+    assert cache.is_leck_bundle_installed(ck_with_sz) is True
+
+    # Legacy marker without bundle_bytes still returns (True, 0) cleanly
+    ck_legacy = "2" * 64
+    cache.mark_leck_bundle_installed(ck_legacy, [obj_rel])
+    assert cache.check_leck_bundle_installed(ck_legacy) == (True, 0)
+    assert ArtifactKind.LECK_RECORD.value == "leck_record"
