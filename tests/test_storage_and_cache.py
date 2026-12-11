@@ -366,6 +366,7 @@ def test_prune_lru_size_weighted_hysteresis_and_ephemeral_hygiene(tmp_path: Path
         protect_age_s=60.0,
         ephemeral_max_age_s=120.0,
         ephemeral_sweep_interval_s=0.0,
+        unreferenced_leck_grace_s=1200.0,
     )
     # Override max_bytes to 10 MiB for fast deterministic test (low watermark = 5 MiB)
     cache.max_bytes = 10 * 1024 * 1024
@@ -814,6 +815,60 @@ async def test_upload_cache_grants_retries_and_only_unpins_after_confirmed(tmp_p
     # Confirmed upload was unpinned; failed upload stays pinned!
     assert not worker.cache.pending_upload_path(ck_ok, ArtifactKind.OLEAN).exists()
     assert worker.cache.pending_upload_path(ck_fail, ArtifactKind.OLEAN).is_file()
+
+
+def test_leck_query_objects_and_verified_leck_cache_survive_multi_hour_replay(tmp_path: Path) -> None:
+    """Default 24h ephemeral TTL protects long `leck match` goal objects, and verified Leck cache outranks .olean."""
+    import os
+    import time
+
+    cache = SharedLocalCache(
+        tmp_path / "cache",
+        max_gb=0.5,
+        low_watermark_ratio=0.85,
+        protect_age_s=60.0,
+        ephemeral_sweep_interval_s=0.0,
+    )
+    cache.max_bytes = 6 * 1024 * 1024  # 6 MiB cap -> 5.1 MiB low watermark
+    now = time.time()
+    four_hours_ago = now - (4 * 3600.0)
+    thirty_hours_ago = now - (30 * 3600.0)
+
+    # 1. Goal object created 4h ago during a long `leck match` MUST NOT be deleted (default TTL = 24h)
+    q_obj_dir = cache.leck_queries_dir / "objects"
+    q_obj_dir.mkdir(parents=True, exist_ok=True)
+    active_goal_obj = q_obj_dir / ("a" * 64)
+    active_goal_obj.write_bytes(b"g" * 4096)
+    os.utime(active_goal_obj, (four_hours_ago, four_hours_ago))
+
+    # 30h old query object IS cleaned
+    old_goal_obj = q_obj_dir / ("f" * 64)
+    old_goal_obj.write_bytes(b"o" * 4096)
+    os.utime(old_goal_obj, (thirty_hours_ago, thirty_hours_ago))
+
+    # 2. In-flight unreferenced Leck object written 4h ago (< 12h grace) MUST NOT be evicted by normal LRU
+    inflight_obj = cache.leck_objects_dir / ("b" * 64)
+    inflight_obj.write_bytes(b"i" * (2 * 1024 * 1024))
+    os.utime(inflight_obj, (four_hours_ago, four_hours_ago))
+
+    # 3. Equal-size, equal-age (4h old) installed Leck object vs raw .olean -> .olean MUST be evicted first!
+    installed_ck = "c" * 64
+    installed_obj_rel = f"objects/{'d' * 64}"
+    installed_obj = cache.leck_dir / installed_obj_rel
+    installed_obj.write_bytes(b"L" * (3 * 1024 * 1024))
+    os.utime(installed_obj, (four_hours_ago, four_hours_ago))
+    cache.mark_leck_bundle_installed(installed_ck, [installed_obj_rel])
+
+    raw_olean = cache.put_bytes(ArtifactKind.OLEAN, "e" * 64, b"O" * (3 * 1024 * 1024))
+    os.utime(raw_olean, (four_hours_ago, four_hours_ago))
+
+    # Total = 2 + 3 + 3 = 8 MiB > 6 MiB cap -> evict down to <= 3 MiB; raw_olean evicted first!
+    cache.prune_lru(force_ephemeral=True)
+    assert active_goal_obj.is_file()
+    assert not old_goal_obj.exists()
+    assert inflight_obj.is_file()
+    assert not raw_olean.exists()
+    assert installed_obj.is_file()
 
 
 

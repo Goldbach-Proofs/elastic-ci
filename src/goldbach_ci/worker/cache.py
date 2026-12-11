@@ -57,9 +57,10 @@ class SharedLocalCache:
         low_watermark_ratio: float = 0.85,
         min_free_gb: float = 0.0,
         protect_age_s: float = 300.0,
-        ephemeral_max_age_s: float = 3600.0,
+        ephemeral_max_age_s: float = 24 * 3600.0,
         ephemeral_sweep_interval_s: float = 300.0,
         pending_upload_orphan_ttl_s: float = 12 * 3600.0,
+        unreferenced_leck_grace_s: float = 12 * 3600.0,
     ) -> None:
         self.root = root_dir.resolve()
         self.olean_dir = self.root / "olean"
@@ -78,6 +79,7 @@ class SharedLocalCache:
         self.ephemeral_max_age_s = max(60.0, float(ephemeral_max_age_s))
         self.ephemeral_sweep_interval_s = max(0.0, float(ephemeral_sweep_interval_s))
         self.pending_upload_orphan_ttl_s = max(60.0, float(pending_upload_orphan_ttl_s))
+        self.unreferenced_leck_grace_s = max(60.0, float(unreferenced_leck_grace_s))
         self._inproc_prune_lock = threading.Lock()
         for d in (
             self.olean_dir,
@@ -534,11 +536,17 @@ class SharedLocalCache:
             evicted += broken_removed
 
             # Score each candidate: higher score = evict FIRST.
-            # Small files (<= 1 MiB) reduce to pure LRU; huge unused files (e.g. 900 MiB Cut leaves)
-            # and unreferenced stale Leck objects (failed/rejected runs) are evicted much sooner.
+            # - Redundant `.leck.tar.gz` (already unpacked): 100x (evict first).
+            # - Truly stale unreferenced Leck blobs (>= unreferenced_leck_grace_s, default 12h): 10x.
+            # - Fresh unreferenced Leck blobs (< unreferenced_leck_grace_s): protected from normal LRU
+            #   because a multi-hour in-flight `leck match` writes verified dependency modules to
+            #   `leck/{records,objects}` long before step 6 writes `leck/installed/*.json`!
+            # - Valid installed Leck blobs (`leck/records`, `leck/objects`): 0.25x (4x higher retention
+            #   priority than raw `.olean` so previously verified modules keep their Leck replay cache!).
+            # - Normal `.olean`: 1.0x (weighted by age_s * size_mib).
             protected_candidates: list[tuple[float, int, Path, str | None]] = []
             eligible_candidates: list[tuple[float, int, Path, str | None]] = []
-            unreferenced_grace_s = max(1200.0, self.protect_age_s * 2.0)
+            unreferenced_grace_s = max(self.unreferenced_leck_grace_s, self.protect_age_s * 2.0)
 
             for mtime_ns, size, p, leck_rel in entries:
                 # Never evict artifacts waiting to be confirmed uploaded to OSS!
@@ -548,15 +556,21 @@ class SharedLocalCache:
                     continue
                 age_s = max(1.0, now - (mtime_ns / 1e9))
                 size_mib = max(1.0, size / _MIB)
+                in_flight_unreferenced_leck = (
+                    leck_rel is not None and leck_rel not in rel_to_markers and age_s < unreferenced_grace_s
+                )
                 if p.name.endswith(".leck.tar.gz"):
                     tier_mult = 100.0
                 elif leck_rel is not None and leck_rel not in rel_to_markers and age_s >= unreferenced_grace_s:
                     tier_mult = 10.0
+                elif leck_rel is not None:
+                    # Prefer keeping verified Leck kernel records/objects over raw .olean files
+                    tier_mult = 0.25
                 else:
                     tier_mult = 1.0
                 score = age_s * size_mib * tier_mult
                 item = (score, size, p, leck_rel)
-                if age_s < self.protect_age_s:
+                if age_s < self.protect_age_s or in_flight_unreferenced_leck:
                     protected_candidates.append(item)
                 else:
                     eligible_candidates.append(item)
