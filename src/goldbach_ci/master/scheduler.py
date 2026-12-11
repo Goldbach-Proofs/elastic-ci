@@ -782,6 +782,16 @@ class MasterRuntime:
                     if 200 <= resp.status_code < 300:
                         self.store.mark_outbox_delivered(int(item["id"]))
                         delivered += 1
+                    elif resp.status_code in (400, 404, 409, 410, 422):
+                        err_msg = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        LOG.warning(
+                            "Web outbox id=%s job=%s event=%s permanently rejected (%s); dead-lettering",
+                            item["id"],
+                            item["job_id"],
+                            item["event_type"],
+                            err_msg,
+                        )
+                        self.store.mark_outbox_dead_letter(int(item["id"]), int(item["attempts"]) + 1, err_msg)
                     else:
                         self.store.mark_outbox_failed(
                             int(item["id"]), int(item["attempts"]) + 1, f"HTTP {resp.status_code}: {resp.text[:200]}"

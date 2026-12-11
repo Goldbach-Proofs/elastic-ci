@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.29 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.30 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.29"
-        assert __version__ == "4.2.29"
+        assert body["service_version"] == "4.2.30"
+        assert __version__ == "4.2.30"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -749,3 +749,80 @@ def test_assembly_jobs_prioritized_ahead_of_regular_submissions(tmp_path: Path):
 
     j3 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
     assert j3 is not None and j3["job_id"] == "regular-first"
+
+
+@pytest.mark.asyncio
+async def test_outbox_dead_letters_permanent_4xx_and_retries_transient_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Outbox dead-letters permanent 409/400/404/422 rejections while keeping 401/429/500 retryable."""
+    from types import SimpleNamespace
+
+    from goldbach_ci.master import scheduler as sched_mod
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.master.scheduler import MasterRuntime
+    from goldbach_ci.master.storage import build_storage
+
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        web_callback_secret="cb-secret",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+    )
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    repo = ProofRepoManager(cfg.github_sync)
+    sched = MasterRuntime(cfg=cfg, store=store, storage=build_storage(cfg), repo=repo)
+
+    store.enqueue_outbox(
+        job_id="job_409",
+        event_type="archived",
+        target_url="https://web.example/archived-409",
+        payload_json='{"event_id":"e409"}',
+    )
+    store.enqueue_outbox(
+        job_id="job_500",
+        event_type="archived",
+        target_url="https://web.example/archived-500",
+        payload_json='{"event_id":"e500"}',
+    )
+    store.enqueue_outbox(
+        job_id="job_429",
+        event_type="archived",
+        target_url="https://web.example/archived-429",
+        payload_json='{"event_id":"e429"}',
+    )
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, url: str, **_kw):
+            if url.endswith("-409"):
+                return SimpleNamespace(status_code=409, text='{"error":"invalid_archive"}')
+            if url.endswith("-429"):
+                return SimpleNamespace(status_code=429, text="rate limited")
+            return SimpleNamespace(status_code=500, text="server error")
+
+    monkeypatch.setattr(sched_mod.httpx2, "AsyncClient", lambda **_kw: _FakeClient())
+    delivered = await sched.flush_outbox_once()
+    assert delivered == 0
+
+    rows = {
+        r["job_id"]: dict(r)
+        for r in store._conn.execute("SELECT job_id, attempts, delivered_at, last_error FROM web_outbox").fetchall()
+    }
+    # 409 is permanently dead-lettered (delivered_at set -> no longer blocks outbox_pending)
+    assert rows["job_409"]["delivered_at"] is not None
+    assert rows["job_409"]["last_error"].startswith("dead_letter:HTTP 409:")
+    # 500 and 429 remain pending for exponential-backoff retry
+    assert rows["job_500"]["delivered_at"] is None
+    assert rows["job_500"]["attempts"] == 1
+    assert rows["job_429"]["delivered_at"] is None
+    assert rows["job_429"]["attempts"] == 1
