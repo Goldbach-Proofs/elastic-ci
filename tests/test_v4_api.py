@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.30 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.31 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.30"
-        assert __version__ == "4.2.30"
+        assert body["service_version"] == "4.2.31"
+        assert __version__ == "4.2.31"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -450,6 +450,8 @@ async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldba
         async def get(self, url: str) -> _FakeResp:
             called_urls.append(url)
             if "/api/tasks?" in url:
+                if "view=compact" not in url:
+                    return _FakeResp(200, {"tasks": [], "upgrade_required": True})
                 if "offset=0" in url:
                     return _FakeResp(
                         200,
@@ -481,6 +483,7 @@ async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldba
         "L-goldbach-cut-retired": None,
         "L-erdos-42": 610,
     }
+    assert any("/api/tasks?" in u and "view=compact" in u for u in called_urls)
     assert not any("/api/task?" in u for u in called_urls)
     assert not any("L-goldbach-cut-retired" in u for u in called_urls)
 

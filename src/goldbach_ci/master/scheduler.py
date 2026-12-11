@@ -96,16 +96,18 @@ class MasterRuntime:
             try:
                 async def _load_pages() -> bool:
                     got_any_page = False
-                    async with httpx2.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                    async with httpx2.AsyncClient(timeout=8.0, follow_redirects=True) as client:
                         offset = 0
                         while offset < 2000:
                             r = await client.get(
-                                f"{origin}/api/tasks?limit=100&offset={offset}&include_challenges=1"
+                                f"{origin}/api/tasks?view=compact&limit=100&offset={offset}&include_challenges=1"
                             )
                             if r.status_code != 200:
                                 break
-                            got_any_page = True
                             data = r.json()
+                            if data.get("upgrade_required"):
+                                return False
+                            got_any_page = True
                             tasks = data.get("tasks") or []
                             for t in tasks:
                                 if not isinstance(t, dict):
@@ -120,7 +122,7 @@ class MasterRuntime:
                                 break
                     return got_any_page
 
-                ok = await asyncio.wait_for(_load_pages(), timeout=6.0)
+                ok = await asyncio.wait_for(_load_pages(), timeout=15.0)
             except Exception:
                 ok = False
             now2 = time.monotonic()
@@ -198,10 +200,10 @@ class MasterRuntime:
                 return tid, prev_val, 30.0
 
         try:
-            async with httpx2.AsyncClient(timeout=2.5, follow_redirects=True) as client:
+            async with httpx2.AsyncClient(timeout=5.0, follow_redirects=True) as client:
                 fetched = await asyncio.wait_for(
                     asyncio.gather(*(_fetch_other(client, tid) for tid in missing_other), return_exceptions=True),
-                    timeout=4.0,
+                    timeout=8.0,
                 )
             now2 = time.monotonic()
             for item in fetched:
