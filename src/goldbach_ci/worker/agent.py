@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from collections.abc import Callable
@@ -45,6 +46,7 @@ from ..shared.protocol import (
     JobPhaseUpdateRequest,
     JobResultRequest,
     JobResultResponse,
+    OssTrafficDeltaItem,
     ProofManifest,
     ResourceLimits,
     UploadedItem,
@@ -211,6 +213,80 @@ def reap_orphan_work_dirs(
     return removed
 
 
+class _OssTrafficAccumulator:
+    """Thread-safe delta accumulator for worker-side object storage traffic and local-cache savings."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, dict[str, int]] = {}
+
+    def _entry(self, category: str) -> dict[str, int]:
+        cat = (category or "other").strip()[:32] or "other"
+        ent = self._buckets.get(cat)
+        if ent is None:
+            ent = {
+                "get_bytes": 0,
+                "get_ops": 0,
+                "put_bytes": 0,
+                "put_ops": 0,
+                "local_saved_bytes": 0,
+                "local_saved_ops": 0,
+            }
+            self._buckets[cat] = ent
+        return ent
+
+    def record_get(self, category: str, size_bytes: int) -> None:
+        with self._lock:
+            e = self._entry(category)
+            e["get_bytes"] += max(0, int(size_bytes))
+            e["get_ops"] += 1
+
+    def record_put(self, category: str, size_bytes: int) -> None:
+        with self._lock:
+            e = self._entry(category)
+            e["put_bytes"] += max(0, int(size_bytes))
+            e["put_ops"] += 1
+
+    def record_local_saved(self, category: str, size_bytes: int, ops: int = 1) -> None:
+        with self._lock:
+            e = self._entry(category)
+            e["local_saved_bytes"] += max(0, int(size_bytes))
+            e["local_saved_ops"] += max(0, int(ops))
+
+    def drain(self) -> list[OssTrafficDeltaItem]:
+        with self._lock:
+            if not self._buckets:
+                return []
+            items = [
+                OssTrafficDeltaItem(
+                    category=cat,
+                    get_bytes=vals["get_bytes"],
+                    get_ops=vals["get_ops"],
+                    put_bytes=vals["put_bytes"],
+                    put_ops=vals["put_ops"],
+                    local_saved_bytes=vals["local_saved_bytes"],
+                    local_saved_ops=vals["local_saved_ops"],
+                )
+                for cat, vals in self._buckets.items()
+                if any(vals.values())
+            ]
+            self._buckets.clear()
+            return items
+
+    def restore(self, items: list[OssTrafficDeltaItem]) -> None:
+        if not items:
+            return
+        with self._lock:
+            for it in items:
+                e = self._entry(it.category)
+                e["get_bytes"] += it.get_bytes
+                e["get_ops"] += it.get_ops
+                e["put_bytes"] += it.put_bytes
+                e["put_ops"] += it.put_ops
+                e["local_saved_bytes"] += it.local_saved_bytes
+                e["local_saved_ops"] += it.local_saved_ops
+
+
 class WorkerAgent:
     def __init__(self, cfg: WorkerConfig, *, http_client: httpx2.AsyncClient | None = None) -> None:
         self.cfg = cfg
@@ -229,6 +305,7 @@ class WorkerAgent:
             min_free_gb=cfg.cache_min_free_disk_gb,
         )
         self._cache_eviction_cursor: int = self.cache.get_eviction_cursor()
+        self._oss_traffic = _OssTrafficAccumulator()
         self._worker_id = _worker_id_from_jwt(cfg.worker_jwt)
         self.sandbox = SandboxRunner(
             mode=cfg.sandbox,
@@ -417,6 +494,7 @@ class WorkerAgent:
         else:
             worker_peak_mem_mb = worker_mem_mb
         evict_cursor = max(self._cache_eviction_cursor, self.cache.get_eviction_cursor())
+        traffic_delta = self._oss_traffic.drain()
         req = WorkerHeartbeatRequest(
             hostname=telem.hostname,
             cpu_cores=telem.cpu_cores,
@@ -457,17 +535,22 @@ class WorkerAgent:
             base_snapshot_id=self._base_snapshot_id,
             active_jobs=[self._current_job] if self._current_job else [],
             cache_eviction_cursor=evict_cursor,
+            oss_traffic_delta=traffic_delta,
         )
-        resp = await self._client.post(
-            "/api/worker/v1/heartbeat",
-            json=req.model_dump(mode="json"),
-            headers=self._auth_headers(),
-        )
-        if resp.status_code in (401, 403):
-            LOG.error("Worker JWT rejected by Master (HTTP %d): stopping worker", resp.status_code)
-            self._stop.set()
-            return None
-        resp.raise_for_status()
+        try:
+            resp = await self._client.post(
+                "/api/worker/v1/heartbeat",
+                json=req.model_dump(mode="json"),
+                headers=self._auth_headers(),
+            )
+            if resp.status_code in (401, 403):
+                LOG.error("Worker JWT rejected by Master (HTTP %d): stopping worker", resp.status_code)
+                self._stop.set()
+                return None
+            resp.raise_for_status()
+        except Exception:
+            self._oss_traffic.restore(traffic_delta)
+            raise
         parsed = WorkerHeartbeatResponse.model_validate(resp.json())
         self._drain = parsed.drain
         self._target_snapshot = parsed.target_base_snapshot
@@ -747,7 +830,9 @@ class WorkerAgent:
         await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
         assert lease.bundle_get_url is not None
         try:
-            raw_archive = await asyncio.wait_for(self._download_bytes(lease.bundle_get_url), timeout=max(1.0, fetch_budget))
+            raw_archive = await asyncio.wait_for(
+                self._download_bytes(lease.bundle_get_url, category="bundle"), timeout=max(1.0, fetch_budget)
+            )
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
             log_line(f"[FAIL] TIME bundle download exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
@@ -1089,15 +1174,26 @@ class WorkerAgent:
             for mod, ckey in ext_keys.items():
                 hit = self.cache.get(ArtifactKind.OLEAN, ckey)
                 if hit is not None:
+                    try:
+                        hit_size = hit.stat().st_size
+                    except OSError:
+                        hit_size = 0
+                    self._oss_traffic.record_local_saved(ArtifactKind.OLEAN.value, hit_size, 1)
                     rel = relpath_from_module(mod).removeprefix("lean/")
                     self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
                     cached_ext_modules.add(mod)
                     metrics.cache_hits += 1
                     if not is_statement:
                         if self.cache.is_leck_bundle_installed(ckey):
+                            self._oss_traffic.record_local_saved(ArtifactKind.LECK_RECORD.value, 0, 1)
                             continue
                         leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
                         if leck_hit is not None:
+                            try:
+                                leck_size = leck_hit.stat().st_size
+                            except OSError:
+                                leck_size = 0
+                            self._oss_traffic.record_local_saved(ArtifactKind.LECK_RECORD.value, leck_size, 1)
                             pending_local_leck_installs.append((ckey, leck_hit))
                         elif lease.remote_cache_enabled:
                             remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.LECK_RECORD))
@@ -1154,7 +1250,9 @@ class WorkerAgent:
 
                     async def _fetch_grant(grant: Any) -> None:
                         async with dl_sem:
-                            data = await self._download_bytes(grant.url, client=ext_client)
+                            data = await self._download_bytes(
+                                grant.url, client=ext_client, category=grant.kind.value
+                            )
                             if grant.sha256:
                                 actual_sha = await asyncio.to_thread(sha256_bytes, data)
                                 if actual_sha != grant.sha256:
@@ -1511,7 +1609,7 @@ class WorkerAgent:
 
         if lease.bundle_get_url:
             await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
-            raw_archive = await self._download_bytes(lease.bundle_get_url)
+            raw_archive = await self._download_bytes(lease.bundle_get_url, category="bundle")
             files, _ = extract_and_validate_tar_gz(raw_archive)
             for rel, content in files.items():
                 files_sha256[rel] = sha256_bytes(content)
@@ -1534,7 +1632,13 @@ class WorkerAgent:
             cached_mods: set[str] = set()
             queries: list[CacheKeyQuery] = []
             for m, ck in ext_keys.items():
-                if self.cache.get(ArtifactKind.OLEAN, ck) is not None:
+                hit = self.cache.get(ArtifactKind.OLEAN, ck)
+                if hit is not None:
+                    try:
+                        hit_size = hit.stat().st_size
+                    except OSError:
+                        hit_size = 0
+                    self._oss_traffic.record_local_saved(ArtifactKind.OLEAN.value, hit_size, 1)
                     cached_mods.add(m)
                     metrics.cache_hits += 1
                 else:
@@ -1554,7 +1658,7 @@ class WorkerAgent:
                     cg_resp.raise_for_status()
                     cg = CacheGetResponse.model_validate(cg_resp.json())
                     for g in cg.grants:
-                        data = await self._download_bytes(g.url)
+                        data = await self._download_bytes(g.url, category=g.kind.value)
                         self.cache.put_bytes(g.kind, g.cache_key, data)
                         if g.cache_key in ckey_to_mod:
                             cached_mods.add(ckey_to_mod[g.cache_key])
@@ -1761,7 +1865,9 @@ class WorkerAgent:
             http2=_HTTP2_AVAILABLE,
         )
 
-    async def _download_bytes(self, url: str, *, client: httpx2.AsyncClient | None = None) -> bytes:
+    async def _download_bytes(
+        self, url: str, *, client: httpx2.AsyncClient | None = None, category: str | None = None
+    ) -> bytes:
         rel = self._master_relative_storage_path(url)
         if rel is not None:
             resp = await self._client.get(rel)
@@ -1771,6 +1877,8 @@ class WorkerAgent:
             async with self._make_external_http_client(timeout_s=120.0) as ext:
                 resp = await ext.get(url)
         resp.raise_for_status()
+        if category and not (rel is not None and "__repo_source__" in rel):
+            self._oss_traffic.record_get(category, len(resp.content))
         return resp.content
 
     async def _upload_cache_grants(
@@ -1823,6 +1931,7 @@ class WorkerAgent:
                         else:
                             resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
                         if resp.status_code in (200, 201):
+                            self._oss_traffic.record_put(g.kind.value, size_bytes)
                             return UploadedItem(
                                 cache_key=g.cache_key,
                                 kind=g.kind,
@@ -1915,7 +2024,7 @@ class WorkerAgent:
             return
         LOG.info("Syncing new target base snapshot %s", ref.snapshot_id[:16])
         try:
-            raw = await self._download_bytes(ref.get_url)
+            raw = await self._download_bytes(ref.get_url, category="snapshot")
             if sha256_bytes(raw) != ref.sha256:
                 LOG.error("Base snapshot SHA-256 mismatch for %s", ref.snapshot_id)
                 return

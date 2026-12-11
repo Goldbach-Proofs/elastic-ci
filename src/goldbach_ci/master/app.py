@@ -40,6 +40,12 @@ def create_app(
 ) -> FastAPI:
     master_store = store or MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
     master_storage = storage or build_storage(cfg)
+    if getattr(master_storage, "on_transfer", None) is None:
+
+        def _on_master_storage_transfer(op: str, category: str, size_bytes: int) -> None:
+            master_store.record_master_storage_op(op, category, size_bytes)
+
+        master_storage.on_transfer = _on_master_storage_transfer
     master_repo = repo or ProofRepoManager(cfg.github_sync)
     runtime = MasterRuntime(cfg, master_store, master_storage, master_repo)
 

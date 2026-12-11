@@ -316,6 +316,18 @@ class ActiveJobProgress(BaseModel):
     peak_mem_mb: float = 0.0
 
 
+class OssTrafficDeltaItem(BaseModel):
+    category: str = Field(default="other", max_length=32)
+    get_bytes: int = Field(default=0, ge=0)
+    get_ops: int = Field(default=0, ge=0)
+    put_bytes: int = Field(default=0, ge=0)
+    put_ops: int = Field(default=0, ge=0)
+    head_ops: int = Field(default=0, ge=0)
+    delete_ops: int = Field(default=0, ge=0)
+    local_saved_bytes: int = Field(default=0, ge=0)
+    local_saved_ops: int = Field(default=0, ge=0)
+
+
 class WorkerHeartbeatRequest(BaseModel):
     hostname: str = ""
     cpu_cores: int = 1
@@ -356,6 +368,7 @@ class WorkerHeartbeatRequest(BaseModel):
     base_snapshot_id: str | None = None
     active_jobs: list[ActiveJobProgress] = Field(default_factory=list)
     cache_eviction_cursor: int = 0
+    oss_traffic_delta: list[OssTrafficDeltaItem] = Field(default_factory=list)
 
 
 class WorkerHeartbeatResponse(BaseModel):
@@ -605,6 +618,110 @@ class PublicStatusResponse(BaseModel):
 class AdminOverviewResponse(PublicStatusResponse):
     outbox_pending: int = 0
     archive_pending: int = 0
+
+
+class OssInventoryKindStats(BaseModel):
+    kind: str
+    available_count: int = 0
+    available_bytes: int = 0
+    evicted_count: int = 0
+    evicted_bytes: int = 0
+    hit_count_total: int = 0
+
+
+class OssCacheDailyUpload(BaseModel):
+    day_utc: str
+    olean_bytes: int = 0
+    olean_count: int = 0
+    leck_bytes: int = 0
+    leck_count: int = 0
+    total_bytes: int = 0
+    total_count: int = 0
+
+
+class OssTrafficWindowSummary(BaseModel):
+    get_bytes: int = 0
+    get_ops: int = 0
+    put_bytes: int = 0
+    put_ops: int = 0
+    head_ops: int = 0
+    delete_ops: int = 0
+    local_saved_bytes: int = 0
+    local_saved_ops: int = 0
+    local_offload_ratio: float | None = None
+
+
+class OssTrafficHourlyPoint(BaseModel):
+    hour_utc: str
+    get_bytes: int = 0
+    get_ops: int = 0
+    put_bytes: int = 0
+    put_ops: int = 0
+    head_ops: int = 0
+    delete_ops: int = 0
+    local_saved_bytes: int = 0
+    local_saved_ops: int = 0
+
+
+class OssTrafficDailyPoint(BaseModel):
+    day_utc: str
+    get_bytes: int = 0
+    get_ops: int = 0
+    put_bytes: int = 0
+    put_ops: int = 0
+    head_ops: int = 0
+    delete_ops: int = 0
+    local_saved_bytes: int = 0
+    local_saved_ops: int = 0
+
+
+class OssTrafficCategoryStats(BaseModel):
+    category: str
+    get_bytes: int = 0
+    get_ops: int = 0
+    put_bytes: int = 0
+    put_ops: int = 0
+    head_ops: int = 0
+    delete_ops: int = 0
+    local_saved_bytes: int = 0
+    local_saved_ops: int = 0
+
+
+class OssTrafficSourceStats(BaseModel):
+    source_role: str
+    source_id: str
+    get_bytes: int = 0
+    get_ops: int = 0
+    put_bytes: int = 0
+    put_ops: int = 0
+    head_ops: int = 0
+    delete_ops: int = 0
+    local_saved_bytes: int = 0
+    local_saved_ops: int = 0
+
+
+class AdminStorageTelemetryResponse(BaseModel):
+    hosts: list[HostTelemetryView] = Field(default_factory=list)
+    host_history: dict[str, list[HostHistoryPoint]] = Field(default_factory=dict)
+    storage_backend: str = "local"
+    oss_bucket: str = ""
+    oss_endpoint: str = ""
+    oss_prefix: str = ""
+    inventory_by_kind: list[OssInventoryKindStats] = Field(default_factory=list)
+    inventory_total_available_count: int = 0
+    inventory_total_available_bytes: int = 0
+    inventory_total_evicted_count: int = 0
+    inventory_total_evicted_bytes: int = 0
+    cache_daily_uploads_14d: list[OssCacheDailyUpload] = Field(default_factory=list)
+    summary_24h: OssTrafficWindowSummary = Field(default_factory=OssTrafficWindowSummary)
+    summary_7d: OssTrafficWindowSummary = Field(default_factory=OssTrafficWindowSummary)
+    summary_total: OssTrafficWindowSummary = Field(default_factory=OssTrafficWindowSummary)
+    hourly_24h: list[OssTrafficHourlyPoint] = Field(default_factory=list)
+    daily_14d: list[OssTrafficDailyPoint] = Field(default_factory=list)
+    by_category_24h: list[OssTrafficCategoryStats] = Field(default_factory=list)
+    by_source_24h: list[OssTrafficSourceStats] = Field(default_factory=list)
+    telemetry_started_at: str | None = None
+    updated_at: datetime
 
 
 class WorkerView(BaseModel):

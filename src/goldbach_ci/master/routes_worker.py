@@ -71,6 +71,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> WorkerHeartbeatResponse:
         cancel_jobs, drain = master_store.record_heartbeat(claims, req, lease_timeout_s=cfg.lease_timeout_s)
+        if req.oss_traffic_delta:
+            master_store.record_oss_traffic("worker", claims.sub, req.oss_traffic_delta)
         active_job_limits: dict[str, Any] = {}
         for aj in req.active_jobs:
             if aj.job_id in cancel_jobs:
@@ -470,7 +472,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 status_code=404, detail={"code": "not_local_storage", "message": "Local storage disabled"}
             )
         try:
-            data = await master_storage.get_bytes(key)
+            data = await master_storage.get_bytes(key, emit_telemetry=False)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail={"code": "object_not_found", "message": f"missing {key}"})
         return Response(content=data, media_type="application/octet-stream")
@@ -496,7 +498,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             raise HTTPException(
                 status_code=400, detail={"code": "size_mismatch", "message": f"expected {size}, got {len(body)}"}
             )
-        await master_storage.put_bytes(key, body)
+        await master_storage.put_bytes(key, body, emit_telemetry=False)
         return {"stored": True, "size_bytes": len(body)}
 
 

@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   Activity,
+  HardDrive,
   KeyRound,
   ListChecks,
   Lock,
@@ -15,6 +16,7 @@ import {
   BASE_PREFIX,
   apiFetch,
   type AdminOverview,
+  type AdminStorageTelemetry,
   type JobDetail,
   type JobListResp,
   type JobSummary,
@@ -28,12 +30,13 @@ import { localDateTimeToUtcIso } from "./utils/format";
 const StatusTab = defineAsyncComponent(() => import("./components/StatusTab.vue"));
 const WorkersTab = defineAsyncComponent(() => import("./components/WorkersTab.vue"));
 const JobsTab = defineAsyncComponent(() => import("./components/JobsTab.vue"));
+const StorageTab = defineAsyncComponent(() => import("./components/StorageTab.vue"));
 const PolicyTab = defineAsyncComponent(() => import("./components/PolicyTab.vue"));
 const TokensTab = defineAsyncComponent(() => import("./components/TokensTab.vue"));
 const JobDetailModal = defineAsyncComponent(() => import("./components/JobDetailModal.vue"));
 
-type Tab = "status" | "workers" | "jobs" | "policy" | "tokens";
-const VALID_TABS: Tab[] = ["status", "workers", "jobs", "policy", "tokens"];
+type Tab = "status" | "workers" | "jobs" | "storage" | "policy" | "tokens";
+const VALID_TABS: Tab[] = ["status", "workers", "jobs", "storage", "policy", "tokens"];
 
 function parseInitialParams() {
   const qs = new URLSearchParams(window.location.search);
@@ -90,6 +93,7 @@ const jobFilterAfter = ref(init.after);
 const jobFilterBefore = ref(init.before);
 const jobSort = ref(init.sort);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
+const storageTelemetry = ref<AdminStorageTelemetry | null>(null);
 const timeoutBoostPolicy = ref<TimeoutBoostPolicy | null>(null);
 const maintenanceStatus = ref<MaintenanceStatus | null>(null);
 const selectedJob = ref<JobDetail | null>(null);
@@ -192,6 +196,7 @@ async function refreshAll() {
         apiFetch<JobListResp>(buildJobsUrl()),
       ]);
       overview.value = null;
+      storageTelemetry.value = null;
       workers.value = ws;
       jobs.value = jl.items;
       jobsTotal.value = jl.total;
@@ -203,13 +208,14 @@ async function refreshAll() {
       tiers.value = pubTiers;
       return;
     }
-    const [ov, ws, jl, ts, tbPol, maint] = await Promise.all([
+    const [ov, ws, jl, ts, tbPol, maint, stTelem] = await Promise.all([
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
       apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
       apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value).catch(() => null),
       apiFetch<MaintenanceStatus>("/api/admin/v1/maintenance", adminToken.value).catch(() => null),
+      apiFetch<AdminStorageTelemetry>("/api/admin/v1/storage-telemetry", adminToken.value).catch(() => null),
     ]);
     overview.value = ov;
     workers.value = ws;
@@ -223,15 +229,19 @@ async function refreshAll() {
     if (maint) {
       maintenanceStatus.value = maint;
     }
+    if (stTelem) {
+      storageTelemetry.value = stTelem;
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
       adminToken.value = "";
       sessionStorage.removeItem("gb_ci_admin_token");
       overview.value = null;
+      storageTelemetry.value = null;
       timeoutBoostPolicy.value = null;
       selectedJob.value = null;
-      if (tab.value === "tokens" || tab.value === "policy") tab.value = "status";
+      if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") tab.value = "status";
       errorMsg.value = "管理员令牌无效或已过期，已切回公开只读看板。";
     } else {
       errorMsg.value = msg;
@@ -278,9 +288,10 @@ function logoutAdmin() {
   adminToken.value = "";
   sessionStorage.removeItem("gb_ci_admin_token");
   overview.value = null;
+  storageTelemetry.value = null;
   timeoutBoostPolicy.value = null;
   selectedJob.value = null;
-  if (tab.value === "tokens" || tab.value === "policy") {
+  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
     tab.value = "status";
   }
   void refreshAll();
@@ -431,6 +442,9 @@ onUnmounted(() => {
         <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
           <ListChecks :size="15" />{{ authed ? "作业与日志" : "作业队列" }}
         </button>
+        <button v-if="authed" class="tab" :class="{ active: tab === 'storage' }" @click="tab = 'storage'">
+          <HardDrive :size="15" />存储与 OSS
+        </button>
         <button v-if="authed" class="tab" :class="{ active: tab === 'policy' }" @click="tab = 'policy'">
           <Sliders :size="15" />策略配置
         </button>
@@ -527,6 +541,15 @@ onUnmounted(() => {
       @go-page="goPage"
       @open-job="openJob"
       @copy-text="copyText"
+    />
+
+    <StorageTab
+      v-else-if="tab === 'storage'"
+      :authed="authed"
+      :telemetry="storageTelemetry"
+      :refreshing="refreshing"
+      @open-login="openLoginModal"
+      @refresh="refreshAll"
     />
 
     <PolicyTab

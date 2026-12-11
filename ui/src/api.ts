@@ -117,6 +117,110 @@ export interface AdminOverview extends PublicStatus {
   archive_pending: number;
 }
 
+export interface OssInventoryKindStats {
+  kind: string;
+  available_count: number;
+  available_bytes: number;
+  evicted_count: number;
+  evicted_bytes: number;
+  hit_count_total: number;
+}
+
+export interface OssCacheDailyUpload {
+  day_utc: string;
+  olean_bytes: number;
+  olean_count: number;
+  leck_bytes: number;
+  leck_count: number;
+  total_bytes: number;
+  total_count: number;
+}
+
+export interface OssTrafficWindowSummary {
+  get_bytes: number;
+  get_ops: number;
+  put_bytes: number;
+  put_ops: number;
+  head_ops: number;
+  delete_ops: number;
+  local_saved_bytes: number;
+  local_saved_ops: number;
+  local_offload_ratio: number | null;
+}
+
+export interface OssTrafficHourlyPoint {
+  hour_utc: string;
+  get_bytes: number;
+  get_ops: number;
+  put_bytes: number;
+  put_ops: number;
+  head_ops: number;
+  delete_ops: number;
+  local_saved_bytes: number;
+  local_saved_ops: number;
+}
+
+export interface OssTrafficDailyPoint {
+  day_utc: string;
+  get_bytes: number;
+  get_ops: number;
+  put_bytes: number;
+  put_ops: number;
+  head_ops: number;
+  delete_ops: number;
+  local_saved_bytes: number;
+  local_saved_ops: number;
+}
+
+export interface OssTrafficCategoryStats {
+  category: string;
+  get_bytes: number;
+  get_ops: number;
+  put_bytes: number;
+  put_ops: number;
+  head_ops: number;
+  delete_ops: number;
+  local_saved_bytes: number;
+  local_saved_ops: number;
+}
+
+export interface OssTrafficSourceStats {
+  source_role: string;
+  source_id: string;
+  get_bytes: number;
+  get_ops: number;
+  put_bytes: number;
+  put_ops: number;
+  head_ops: number;
+  delete_ops: number;
+  local_saved_bytes: number;
+  local_saved_ops: number;
+}
+
+export interface AdminStorageTelemetry {
+  hosts: HostTelemetryView[];
+  host_history: Record<string, HostHistoryPoint[]>;
+  storage_backend: string;
+  oss_bucket: string;
+  oss_endpoint: string;
+  oss_prefix: string;
+  inventory_by_kind: OssInventoryKindStats[];
+  inventory_total_available_count: number;
+  inventory_total_available_bytes: number;
+  inventory_total_evicted_count: number;
+  inventory_total_evicted_bytes: number;
+  cache_daily_uploads_14d: OssCacheDailyUpload[];
+  summary_24h: OssTrafficWindowSummary;
+  summary_7d: OssTrafficWindowSummary;
+  summary_total: OssTrafficWindowSummary;
+  hourly_24h: OssTrafficHourlyPoint[];
+  daily_14d: OssTrafficDailyPoint[];
+  by_category_24h: OssTrafficCategoryStats[];
+  by_source_24h: OssTrafficSourceStats[];
+  telemetry_started_at: string | null;
+  updated_at: string;
+}
+
 export interface WorkerView {
   worker_id: string;
   hostname: string;

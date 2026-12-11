@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.32 & public status includes high-signal analytics
+        # 1. Version aligned to 4.3.0 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.32"
-        assert __version__ == "4.2.32"
+        assert body["service_version"] == "4.3.0"
+        assert __version__ == "4.3.0"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -829,3 +829,172 @@ async def test_outbox_dead_letters_permanent_4xx_and_retries_transient_errors(
     assert rows["job_500"]["attempts"] == 1
     assert rows["job_429"]["delivered_at"] is None
     assert rows["job_429"]["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_storage_and_oss_traffic_telemetry(tmp_path: Path) -> None:
+    """OSS traffic telemetry + host storage endpoint is strictly admin-only and aggregates Master + Worker stats."""
+    from goldbach_ci.shared.protocol import ArtifactKind
+    from goldbach_ci.worker.agent import _OssTrafficAccumulator
+
+    cfg = MasterConfig(
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        storage=StorageConfig(
+            backend="local",
+            local_dir=str(tmp_path / "storage"),
+            oss_bucket="test-bucket",
+            oss_prefix="ci-v4",
+        ),
+        jwt_secret="oss-telemetry-secret-key-32-bytes-min",
+        admin_token="oss-admin-secret",
+        web_token="oss-web-secret",
+        public_url="http://testserver",
+    )
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    admin_headers = {"Authorization": "Bearer oss-admin-secret"}
+
+    # Unit check: worker accumulator drain + restore never drops bytes on failed heartbeat
+    acc = _OssTrafficAccumulator()
+    acc.record_get("olean", 1024)
+    acc.record_put("leck_record", 2048)
+    acc.record_local_saved("olean", 4096, 2)
+    drained = acc.drain()
+    assert len(drained) == 2
+    assert acc.drain() == []
+    acc.restore(drained)
+    restored = {it.category: it for it in acc.drain()}
+    assert restored["olean"].get_bytes == 1024
+    assert restored["olean"].local_saved_bytes == 4096
+    assert restored["olean"].local_saved_ops == 2
+    assert restored["leck_record"].put_bytes == 2048
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Endpoint requires admin token (401 without token)
+        unauth = await client.get("/api/admin/v1/storage-telemetry")
+        assert unauth.status_code == 401
+
+        # Public status MUST NOT expose OSS traffic/inventory telemetry
+        pub = (await client.get("/api/public/v1/status")).json()
+        assert "summary_24h" not in pub
+        assert "inventory_by_kind" not in pub
+        assert "oss_bucket" not in pub
+
+        # 2. Issue worker token and send heartbeat carrying host storage + oss_traffic_delta
+        tok = await client.post(
+            "/api/admin/v1/tokens/issue",
+            json={"worker_id": "grh-oss-1", "tier": "grh", "trust": "trusted"},
+            headers=admin_headers,
+        )
+        assert tok.status_code == 200
+        w_headers = {"Authorization": f"Bearer {tok.json()['jwt']}"}
+
+        hb = await client.post(
+            "/api/worker/v1/heartbeat",
+            json={
+                "hostname": "goldbach-main-ci",
+                "cpu_cores": 64,
+                "cpu_pct": 25.0,
+                "mem_used_mb": 40000,
+                "mem_total_mb": 256000,
+                "disk_free_gb": 480.0,
+                "disk_total_gb": 984.0,
+                "disk_used_gb": 504.0,
+                "disk_min_free_gb": 100.0,
+                "cache_total_gb": 320.0,
+                "cache_max_gb": 500.0,
+                "cache_low_gb": 400.0,
+                "cache_small_gb": 70.0,
+                "cache_small_files": 50000,
+                "cache_large_gb": 250.0,
+                "cache_large_files": 900,
+                "work_used_gb": 18.0,
+                "oss_traffic_delta": [
+                    {
+                        "category": "olean",
+                        "get_bytes": 10_000_000,
+                        "get_ops": 3,
+                        "put_bytes": 25_000_000,
+                        "put_ops": 5,
+                        "local_saved_bytes": 90_000_000,
+                        "local_saved_ops": 40,
+                    },
+                    {
+                        "category": "leck_record",
+                        "put_bytes": 5_000_000,
+                        "put_ops": 5,
+                        "local_saved_ops": 40,
+                    },
+                ],
+            },
+            headers=w_headers,
+        )
+        assert hb.status_code == 200
+
+        # 3. Exercise Master-side storage hook (put + head + get + delete) and register cache inventory
+        await app.state.storage.put_bytes("bundles/job-1.tar.gz", b"x" * 4096)
+        ok, sz = await app.state.storage.head("bundles/job-1.tar.gz")
+        assert ok and sz == 4096
+        got = await app.state.storage.get_bytes("bundles/job-1.tar.gz")
+        assert len(got) == 4096
+        await app.state.storage.delete("bundles/job-1.tar.gz")
+
+        app.state.store.register_cache_object(
+            cache_key="ck-olean-1",
+            kind=ArtifactKind.OLEAN,
+            module="Conjectures.Test.M1",
+            base_snapshot_id="snap1",
+            storage_key="artifacts/ck-olean-1.olean",
+            size_bytes=123_456,
+            sha256="a" * 64,
+        )
+        app.state.store.register_cache_object(
+            cache_key="ck-leck-1",
+            kind=ArtifactKind.LECK_RECORD,
+            module="Conjectures.Test.M1",
+            base_snapshot_id="snap1",
+            storage_key="artifacts/ck-leck-1.leck.tar.gz",
+            size_bytes=45_678,
+            sha256="b" * 64,
+        )
+
+        # 4. Query admin-only /api/admin/v1/storage-telemetry
+        res = await client.get("/api/admin/v1/storage-telemetry", headers=admin_headers)
+        assert res.status_code == 200
+        data = res.json()
+
+        assert len(data["hosts"]) == 1
+        assert data["hosts"][0]["hostname"] == "goldbach-main-ci"
+        assert data["hosts"][0]["cache_total_gb"] == 320.0
+        assert data["inventory_total_available_count"] == 2
+        assert data["inventory_total_available_bytes"] == 123_456 + 45_678
+        assert len(data["cache_daily_uploads_14d"]) == 14
+        assert data["cache_daily_uploads_14d"][-1]["total_bytes"] == 123_456 + 45_678
+
+        s24 = data["summary_24h"]
+        assert s24["get_bytes"] == 10_000_000 + 4096
+        assert s24["get_ops"] == 4
+        assert s24["put_bytes"] == 30_000_000 + 4096
+        assert s24["put_ops"] == 11
+        assert s24["head_ops"] == 1
+        assert s24["delete_ops"] == 1
+        assert s24["local_saved_bytes"] == 90_000_000
+        assert s24["local_saved_ops"] == 80
+        assert s24["local_offload_ratio"] is not None
+        assert 0.89 < s24["local_offload_ratio"] < 0.91
+
+        cats = {c["category"]: c for c in data["by_category_24h"]}
+        assert cats["olean"]["get_bytes"] == 10_000_000
+        assert cats["bundle"]["put_bytes"] == 4096
+        assert cats["bundle"]["head_ops"] == 1
+        assert cats["bundle"]["delete_ops"] == 1
+
+        srcs = {(s["source_role"], s["source_id"]): s for s in data["by_source_24h"]}
+        assert srcs[("worker", "grh-oss-1")]["put_bytes"] == 30_000_000
+        assert srcs[("master", "master")]["put_bytes"] == 4096
+        assert len(data["hourly_24h"]) == 24
+        assert len(data["daily_14d"]) == 14
+        assert data["telemetry_started_at"] is not None

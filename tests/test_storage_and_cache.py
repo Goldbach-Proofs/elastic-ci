@@ -549,7 +549,7 @@ async def test_worker_remote_leck_fetch_does_not_duplicate_tarball_locally(tmp_p
         async def post(self, *_args, **_kwargs) -> _FakeResp:
             return _FakeResp()
 
-    async def _fake_download_bytes(_url: str, *, client=None) -> bytes:
+    async def _fake_download_bytes(_url: str, *, client=None, **_kwargs) -> bytes:
         return bundle
 
     monkeypatch.setattr(worker, "_report_phase", _noop_report_phase)
