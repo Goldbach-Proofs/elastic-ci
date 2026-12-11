@@ -268,6 +268,7 @@ class MasterRuntime:
             ev = self._event_for_tier(tier)
             ev.clear()
             tb_policy = self.get_timeout_boost_config()
+            pq_policy = self.cfg.priority_queue
             row = self.store.lease_next_job(
                 worker_id=worker_id,
                 tier=tier,
@@ -275,6 +276,8 @@ class MasterRuntime:
                 lease_timeout_s=self.cfg.lease_timeout_s,
                 max_concurrent_boosted_global=tb_policy.max_concurrent_boosted_global,
                 max_concurrent_boosted_per_submitter=tb_policy.max_concurrent_boosted_per_submitter,
+                max_concurrent_priority_global=pq_policy.max_concurrent_priority_global,
+                max_concurrent_priority_per_submitter=pq_policy.max_concurrent_priority_per_submitter,
             )
             if row is not None:
                 self.enqueue_job_event(row, "running")

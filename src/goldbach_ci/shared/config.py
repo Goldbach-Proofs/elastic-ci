@@ -74,6 +74,13 @@ class TimeoutBoostConfig(BaseModel):
     max_concurrent_boosted_per_submitter: int = Field(default=0, ge=0)  # 0 = unlimited
 
 
+class PriorityQueueConfig(BaseModel):
+    """Anti-starvation concurrency limits for high-priority (`priority > 0`) proof/refute jobs."""
+
+    max_concurrent_priority_global: int = Field(default=0, ge=0)         # 0 = unlimited
+    max_concurrent_priority_per_submitter: int = Field(default=0, ge=0)  # 0 = unlimited
+
+
 class StandardFastLaneConfig(BaseModel):
     """Master-side fast-lane routing for lightweight non-GRH jobs onto dedicated `standard` workers.
 
@@ -149,6 +156,7 @@ class MasterConfig(BaseModel):
     github_sync: GitHubSyncConfig = Field(default_factory=GitHubSyncConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     timeout_boost: TimeoutBoostConfig = Field(default_factory=TimeoutBoostConfig)
+    priority_queue: PriorityQueueConfig = Field(default_factory=PriorityQueueConfig)
     standard_fast_lane: StandardFastLaneConfig = Field(default_factory=StandardFastLaneConfig)
 
     @classmethod

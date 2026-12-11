@@ -360,7 +360,11 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             trust=claims.trust,
         )
         runtime.enqueue_job_event(row, "completed")
-        if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+        if (
+            int(row.get("extra_compile_timeout_s") or 0) > 0
+            or int(row.get("extra_replay_timeout_s") or 0) > 0
+            or int(row.get("priority") or 0) > 0
+        ):
             runtime.notify_all_tiers()
         # NOTE: Do NOT cancel competing submitters' queued/running jobs on ACCEPTED!
         # Goldbach Desk runs a 1-hour shared reward pool window after the first ACCEPTED proof;
