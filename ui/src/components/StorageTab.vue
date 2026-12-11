@@ -5,6 +5,16 @@ import { BarChart3, Cloud, Database, HardDrive, Lock, RefreshCw } from "lucide-v
 import EChart from "./EChart.vue";
 import WorkloadSection from "./WorkloadSection.vue";
 import type { AdminStorageTelemetry, AdminWorkloadAnalytics, HostTelemetryView } from "../api";
+import {
+  CHART_COLORS,
+  darkCategoryXAxis,
+  darkChartOption,
+  darkLegend,
+  darkMarkLine,
+  darkShadowAxisPointer,
+  darkTooltip,
+  darkValueYAxis,
+} from "../utils/chartTheme";
 import { dayjs, fmtBytes, fmtHourShort, fmtPct, fmtTime } from "../utils/format";
 
 const props = defineProps<{
@@ -149,65 +159,30 @@ const hostStorageHistoryOptions = computed<Record<string, EChartsCoreOption | nu
         : 0;
     const cacheCap = h.cache_max_gb > 0 ? Math.round(h.cache_max_gb) : 0;
 
-    result[h.hostname] = {
-      backgroundColor: "transparent",
+    result[h.hostname] = darkChartOption({
       animation: false,
       grid: { top: 36, left: 52, right: 20, bottom: 24 },
-      tooltip: {
-        trigger: "axis",
-        backgroundColor: "#0e1722",
-        borderColor: "#2f435c",
-        textStyle: { color: "#e6edf3", fontSize: 12 },
-      },
-      legend: {
-        top: 0,
-        right: 8,
-        itemWidth: 12,
-        itemHeight: 8,
-        textStyle: { color: "#8b9bb0", fontSize: 11 },
-      },
-      xAxis: {
-        type: "category",
-        data: labels,
-        boundaryGap: false,
-        axisLine: { lineStyle: { color: "#253445" } },
-        axisTick: { show: false },
-        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      },
-      yAxis: {
-        type: "value",
+      tooltip: darkTooltip(),
+      legend: darkLegend({ right: 8, itemWidth: 12 }),
+      xAxis: darkCategoryXAxis(labels, { boundaryGap: false }),
+      yAxis: darkValueYAxis({
         name: "GiB",
-        nameGap: 10,
-        nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 14, 0, 0] },
         min: 0,
         max: diskTotal,
-        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-        splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-      },
+        nameTextStyle: { padding: [0, 14, 0, 0] },
+      }),
       series: [
         {
           name: "整盘已用 (GiB)",
           type: "line",
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#22c55e" },
-          lineStyle: { width: 2, color: "#22c55e" },
+          itemStyle: { color: CHART_COLORS.ok },
+          lineStyle: { width: 2, color: CHART_COLORS.ok },
           areaStyle: { color: "rgba(34, 197, 94, 0.09)" },
           markLine:
             minFreeCap > 0
-              ? {
-                  silent: true,
-                  animation: false,
-                  symbol: "none",
-                  lineStyle: { color: "#f87171", type: "dashed", width: 1 },
-                  label: {
-                    formatter: `保底红线 ${minFreeCap}G`,
-                    color: "#f87171",
-                    fontSize: 10,
-                    position: "insideEndTop",
-                  },
-                  data: [{ yAxis: minFreeCap }],
-                }
+              ? darkMarkLine(`保底红线 ${minFreeCap}G`, minFreeCap, CHART_COLORS.errBright)
               : undefined,
           data: diskUsed,
         },
@@ -216,23 +191,11 @@ const hostStorageHistoryOptions = computed<Record<string, EChartsCoreOption | nu
           type: "line",
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#c084fc" },
-          lineStyle: { width: 2, color: "#c084fc" },
+          itemStyle: { color: CHART_COLORS.purple },
+          lineStyle: { width: 2, color: CHART_COLORS.purple },
           markLine:
             cacheCap > 0
-              ? {
-                  silent: true,
-                  animation: false,
-                  symbol: "none",
-                  lineStyle: { color: "#38bdf8", type: "dashed", width: 1 },
-                  label: {
-                    formatter: `缓存上限 ${cacheCap}G`,
-                    color: "#7dd3fc",
-                    fontSize: 10,
-                    position: "insideEndTop",
-                  },
-                  data: [{ yAxis: cacheCap }],
-                }
+              ? darkMarkLine(`缓存上限 ${cacheCap}G`, cacheCap, CHART_COLORS.info, "y", CHART_COLORS.infoSoft)
               : undefined,
           data: cacheGb,
         },
@@ -241,12 +204,12 @@ const hostStorageHistoryOptions = computed<Record<string, EChartsCoreOption | nu
           type: "line",
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#f59e0b" },
-          lineStyle: { width: 1.5, color: "#f59e0b" },
+          itemStyle: { color: CHART_COLORS.warn },
+          lineStyle: { width: 1.5, color: CHART_COLORS.warn },
           data: workGb,
         },
       ],
-    };
+    });
   }
   return result;
 });
@@ -270,15 +233,10 @@ const hourlyTrafficOption = computed<EChartsCoreOption>(() => {
   const putSeries = pts.map((p) => Number((p.put_bytes / divisor).toFixed(2)));
   const savedSeries = pts.map((p) => Number((p.local_saved_bytes / divisor).toFixed(2)));
 
-  return {
-    backgroundColor: "transparent",
+  return darkChartOption({
     animationDuration: 240,
     grid: { top: 34, left: 54, right: 16, bottom: 26 },
-    tooltip: {
-      trigger: "axis",
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
+    tooltip: darkTooltip({
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [];
         if (!list.length) return "";
@@ -293,47 +251,25 @@ const hourlyTrafficOption = computed<EChartsCoreOption>(() => {
           `<div style="color:#94a3b8;margin-top:2px">HEAD ${fmtInt(p.head_ops)} · DEL ${fmtInt(p.delete_ops)}</div>`,
         ].join("");
       },
-    },
-    legend: {
-      top: 0,
-      right: 6,
-      itemWidth: 11,
-      itemHeight: 8,
-      textStyle: { color: "#8b9bb0", fontSize: 11 },
-    },
-    xAxis: {
-      type: "category",
-      data: labels,
-      axisLine: { lineStyle: { color: "#253445" } },
-      axisTick: { show: false },
-      axisLabel: {
-        color: "#8b9bb0",
-        fontSize: 11,
-        fontFamily: "ui-monospace, monospace",
-        interval: (index: number) => index % 4 === 0 || index === labels.length - 1,
-      },
-    },
-    yAxis: {
-      type: "value",
-      name: unit,
-      nameGap: 10,
-      nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 12, 0, 0] },
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-    },
+    }),
+    legend: darkLegend(),
+    xAxis: darkCategoryXAxis(labels, {
+      axisLabel: { interval: (index: number) => index % 4 === 0 || index === labels.length - 1 },
+    }),
+    yAxis: darkValueYAxis({ name: unit, nameTextStyle: { padding: [0, 12, 0, 0] } }),
     series: [
       {
         name: `OSS 下行 (${unit})`,
         type: "bar",
         barMaxWidth: 12,
-        itemStyle: { color: "#f87171", borderRadius: [2, 2, 0, 0] },
+        itemStyle: { color: CHART_COLORS.errBright, borderRadius: [2, 2, 0, 0] },
         data: getSeries,
       },
       {
         name: `OSS 上行 (${unit})`,
         type: "bar",
         barMaxWidth: 12,
-        itemStyle: { color: "#38bdf8", borderRadius: [2, 2, 0, 0] },
+        itemStyle: { color: CHART_COLORS.info, borderRadius: [2, 2, 0, 0] },
         data: putSeries,
       },
       {
@@ -341,13 +277,13 @@ const hourlyTrafficOption = computed<EChartsCoreOption>(() => {
         type: "line",
         smooth: true,
         showSymbol: false,
-        itemStyle: { color: "#4ade80" },
-        lineStyle: { width: 2, color: "#4ade80" },
+        itemStyle: { color: CHART_COLORS.okBright },
+        lineStyle: { width: 2, color: CHART_COLORS.okBright },
         areaStyle: { color: "rgba(74, 222, 128, 0.08)" },
         data: savedSeries,
       },
     ],
-  };
+  });
 });
 
 const hasCacheUploads = computed(() =>
@@ -361,16 +297,11 @@ const cacheDailyUploadsOption = computed<EChartsCoreOption>(() => {
   const oleanGb = days.map((d) => Number((d.olean_bytes / GiB).toFixed(2)));
   const leckGb = days.map((d) => Number((d.leck_bytes / GiB).toFixed(2)));
 
-  return {
-    backgroundColor: "transparent",
+  return darkChartOption({
     animationDuration: 240,
     grid: { top: 34, left: 50, right: 16, bottom: 26 },
-    tooltip: {
-      trigger: "axis",
-      axisPointer: { type: "shadow", shadowStyle: { color: "rgba(56, 189, 248, 0.08)" } },
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
+    tooltip: darkTooltip({
+      axisPointer: darkShadowAxisPointer(),
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [];
         if (!list.length) return "";
@@ -384,36 +315,17 @@ const cacheDailyUploadsOption = computed<EChartsCoreOption>(() => {
           `<div style="color:#c084fc">● Leck 记录：${fmtBytes(d.leck_bytes)} (${fmtInt(d.leck_count)})</div>`,
         ].join("");
       },
-    },
-    legend: {
-      top: 0,
-      right: 6,
-      itemWidth: 11,
-      itemHeight: 8,
-      textStyle: { color: "#8b9bb0", fontSize: 11 },
-    },
-    xAxis: {
-      type: "category",
-      data: labels,
-      axisLine: { lineStyle: { color: "#253445" } },
-      axisTick: { show: false },
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-    },
-    yAxis: {
-      type: "value",
-      name: "GiB",
-      nameGap: 10,
-      nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 12, 0, 0] },
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-    },
+    }),
+    legend: darkLegend(),
+    xAxis: darkCategoryXAxis(labels),
+    yAxis: darkValueYAxis({ name: "GiB", nameTextStyle: { padding: [0, 12, 0, 0] } }),
     series: [
       {
         name: ".olean (GiB)",
         type: "bar",
         stack: "upload",
         barMaxWidth: 20,
-        itemStyle: { color: "#38bdf8", borderRadius: [0, 0, 2, 2] },
+        itemStyle: { color: CHART_COLORS.info, borderRadius: [0, 0, 2, 2] },
         data: oleanGb,
       },
       {
@@ -421,11 +333,11 @@ const cacheDailyUploadsOption = computed<EChartsCoreOption>(() => {
         type: "bar",
         stack: "upload",
         barMaxWidth: 20,
-        itemStyle: { color: "#c084fc", borderRadius: [2, 2, 0, 0] },
+        itemStyle: { color: CHART_COLORS.purple, borderRadius: [2, 2, 0, 0] },
         data: leckGb,
       },
     ],
-  };
+  });
 });
 
 const oleanInv = computed(() =>

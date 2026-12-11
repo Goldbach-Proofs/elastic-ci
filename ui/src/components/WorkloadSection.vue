@@ -4,6 +4,17 @@ import type { EChartsCoreOption } from "echarts/core";
 import { BarChart3, Clock, Cpu, Crosshair } from "lucide-vue-next";
 import EChart from "./EChart.vue";
 import type { AdminWorkloadAnalytics, WorkloadScatterPoint } from "../api";
+import {
+  CHART_COLORS,
+  CHART_MONO_FONT,
+  darkCategoryXAxis,
+  darkChartOption,
+  darkLegend,
+  darkMarkLine,
+  darkShadowAxisPointer,
+  darkTooltip,
+  darkValueYAxis,
+} from "../utils/chartTheme";
 import { fmtMemMb, fmtMs, fmtPct } from "../utils/format";
 
 const props = defineProps<{
@@ -67,16 +78,11 @@ const durationBinsChartOption = computed<EChartsCoreOption>(() => {
   const depH = bins.map((b) => b.dep_hours);
   const othH = bins.map((b) => b.other_hours);
 
-  return {
-    backgroundColor: "transparent",
+  return darkChartOption({
     animationDuration: 240,
     grid: { top: 40, left: 54, right: 56, bottom: 26 },
-    tooltip: {
-      trigger: "axis",
-      axisPointer: { type: "shadow", shadowStyle: { color: "rgba(56, 189, 248, 0.08)" } },
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
+    tooltip: darkTooltip({
+      axisPointer: darkShadowAxisPointer(),
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [];
         if (!list.length) return "";
@@ -95,38 +101,17 @@ const durationBinsChartOption = computed<EChartsCoreOption>(() => {
           `<div style="color:#94a3b8">● 拉取/其他：${fmtHours(b.other_hours)}</div>`,
         ].join("");
       },
-    },
-    legend: {
-      top: 0,
-      right: 6,
-      itemWidth: 11,
-      itemHeight: 8,
-      textStyle: { color: "#8b9bb0", fontSize: 11 },
-    },
-    xAxis: {
-      type: "category",
-      data: labels,
-      axisLine: { lineStyle: { color: "#253445" } },
-      axisTick: { show: false },
-      axisLabel: { color: "#c9d4e0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-    },
+    }),
+    legend: darkLegend(),
+    xAxis: darkCategoryXAxis(labels, { axisLabel: { color: CHART_COLORS.textSoft } }),
     yAxis: [
-      {
-        type: "value",
-        name: "单数",
-        nameGap: 10,
-        nameTextStyle: { color: "#8b9bb0", fontSize: 11 },
-        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-        splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-      },
-      {
-        type: "value",
+      darkValueYAxis({ name: "单数" }),
+      darkValueYAxis({
         name: "机时 (h)",
-        nameGap: 10,
-        nameTextStyle: { color: "#38bdf8", fontSize: 11 },
-        axisLabel: { color: "#7dd3fc", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+        nameTextStyle: { color: CHART_COLORS.info },
+        axisLabel: { color: CHART_COLORS.infoSoft },
         splitLine: { show: false },
-      },
+      }),
     ],
     series: [
       {
@@ -135,47 +120,15 @@ const durationBinsChartOption = computed<EChartsCoreOption>(() => {
         yAxisIndex: 0,
         barMaxWidth: 24,
         barGap: "18%",
-        itemStyle: { color: "rgba(148, 163, 184, 0.28)", borderColor: "#64748b", borderWidth: 1, borderRadius: [3, 3, 0, 0] },
+        itemStyle: { color: "rgba(148, 163, 184, 0.28)", borderColor: CHART_COLORS.slate, borderWidth: 1, borderRadius: [3, 3, 0, 0] },
         data: jobs,
       },
-      {
-        name: "编译机时",
-        type: "bar",
-        yAxisIndex: 1,
-        stack: "hours",
-        barMaxWidth: 24,
-        itemStyle: { color: "#38bdf8" },
-        data: compH,
-      },
-      {
-        name: "重放机时",
-        type: "bar",
-        yAxisIndex: 1,
-        stack: "hours",
-        barMaxWidth: 24,
-        itemStyle: { color: "#c084fc" },
-        data: repH,
-      },
-      {
-        name: "冷依赖机时",
-        type: "bar",
-        yAxisIndex: 1,
-        stack: "hours",
-        barMaxWidth: 24,
-        itemStyle: { color: "#f59e0b" },
-        data: depH,
-      },
-      {
-        name: "其他机时",
-        type: "bar",
-        yAxisIndex: 1,
-        stack: "hours",
-        barMaxWidth: 24,
-        itemStyle: { color: "#64748b", borderRadius: [3, 3, 0, 0] },
-        data: othH,
-      },
+      { name: "编译机时", type: "bar", yAxisIndex: 1, stack: "hours", barMaxWidth: 24, itemStyle: { color: CHART_COLORS.info }, data: compH },
+      { name: "重放机时", type: "bar", yAxisIndex: 1, stack: "hours", barMaxWidth: 24, itemStyle: { color: CHART_COLORS.purple }, data: repH },
+      { name: "冷依赖机时", type: "bar", yAxisIndex: 1, stack: "hours", barMaxWidth: 24, itemStyle: { color: CHART_COLORS.warn }, data: depH },
+      { name: "其他机时", type: "bar", yAxisIndex: 1, stack: "hours", barMaxWidth: 24, itemStyle: { color: CHART_COLORS.slate, borderRadius: [3, 3, 0, 0] }, data: othH },
     ],
-  };
+  });
 });
 
 interface ScatterDatum {
@@ -204,15 +157,11 @@ const scatterChartOption = computed<EChartsCoreOption>(() => {
     return `${(v / 3600).toFixed(v % 3600 === 0 ? 0 : 1)}h`;
   };
 
-  return {
-    backgroundColor: "transparent",
+  return darkChartOption({
     animation: false,
     grid: { top: 38, left: 54, right: 22, bottom: 32 },
-    tooltip: {
+    tooltip: darkTooltip({
       trigger: "item",
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
       formatter: (params: unknown) => {
         const d = (params as { data?: ScatterDatum })?.data;
         if (!d?.pt) return "";
@@ -227,14 +176,8 @@ const scatterChartOption = computed<EChartsCoreOption>(() => {
           `<div style="color:#8b9bb0;font-size:11px;margin-top:3px">点击圆点可直接打开作业详情与日志</div>`,
         ].join("");
       },
-    },
-    legend: {
-      top: 0,
-      right: 6,
-      itemWidth: 10,
-      itemHeight: 10,
-      textStyle: { color: "#8b9bb0", fontSize: 11 },
-    },
+    }),
+    legend: darkLegend({ itemWidth: 10, itemHeight: 10 }),
     xAxis: {
       type: "log",
       logBase: 10,
@@ -242,39 +185,28 @@ const scatterChartOption = computed<EChartsCoreOption>(() => {
       name: "耗时（对数）",
       nameLocation: "middle",
       nameGap: 20,
-      nameTextStyle: { color: "#8b9bb0", fontSize: 11 },
-      axisLine: { lineStyle: { color: "#253445" } },
+      nameTextStyle: { color: CHART_COLORS.muted, fontSize: 11 },
+      axisLine: { lineStyle: { color: CHART_COLORS.axisLine } },
       axisLabel: {
-        color: "#8b9bb0",
+        color: CHART_COLORS.muted,
         fontSize: 11,
-        fontFamily: "ui-monospace, monospace",
+        fontFamily: CHART_MONO_FONT,
         formatter: (val: number) => fmtLogSec(val),
       },
-      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
+      splitLine: { lineStyle: { color: CHART_COLORS.splitLine, type: "dashed" } },
     },
-    yAxis: {
-      type: "value",
+    yAxis: darkValueYAxis({
       name: "峰值内存 (GiB)",
-      nameGap: 10,
-      nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 0, 0, 18] },
       min: 0,
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-    },
+      nameTextStyle: { padding: [0, 0, 0, 18] },
+    }),
     series: [
       {
         name: `通过 (${accepted.length})`,
         type: "scatter",
         symbolSize: (val: number[]) => (val[0] >= 600 ? 9 : val[0] >= 60 ? 6 : 4),
         itemStyle: { color: "rgba(34, 197, 94, 0.72)" },
-        markLine: {
-          silent: true,
-          animation: false,
-          symbol: "none",
-          lineStyle: { color: "rgba(251, 191, 36, 0.55)", type: "dashed", width: 1 },
-          label: { formatter: "10m 重型线", color: "#fbbf24", fontSize: 10, position: "insideEndTop" },
-          data: [{ xAxis: 600 }],
-        },
+        markLine: darkMarkLine("10m 重型线", 600, "rgba(251, 191, 36, 0.55)", "x", CHART_COLORS.warnBright),
         data: accepted,
       },
       {
@@ -292,7 +224,7 @@ const scatterChartOption = computed<EChartsCoreOption>(() => {
         data: errored,
       },
     ],
-  };
+  });
 });
 
 function onScatterClick(params: unknown) {

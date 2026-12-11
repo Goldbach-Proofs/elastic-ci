@@ -16,16 +16,10 @@ import {
   BASE_PREFIX,
   apiFetch,
   type AdminOverview,
-  type AdminStorageTelemetry,
-  type AdminWorkloadAnalytics,
   type JobDetail,
-  type JobListResp,
-  type JobSummary,
-  type MaintenanceStatus,
-  type PublicStatus,
-  type TimeoutBoostPolicy,
   type WorkerView,
 } from "./api";
+import { useClusterQueries, type ClusterTab } from "./composables/useClusterQueries";
 import { localDateTimeToUtcIso } from "./utils/format";
 
 const StatusTab = defineAsyncComponent(() => import("./components/StatusTab.vue"));
@@ -36,13 +30,12 @@ const PolicyTab = defineAsyncComponent(() => import("./components/PolicyTab.vue"
 const TokensTab = defineAsyncComponent(() => import("./components/TokensTab.vue"));
 const JobDetailModal = defineAsyncComponent(() => import("./components/JobDetailModal.vue"));
 
-type Tab = "status" | "workers" | "jobs" | "storage" | "policy" | "tokens";
-const VALID_TABS: Tab[] = ["status", "workers", "jobs", "storage", "policy", "tokens"];
+const VALID_TABS: ClusterTab[] = ["status", "workers", "jobs", "storage", "policy", "tokens"];
 
 function parseInitialParams() {
   const qs = new URLSearchParams(window.location.search);
-  const qTab = qs.get("tab") as Tab | null;
-  const initTab: Tab =
+  const qTab = qs.get("tab") as ClusterTab | null;
+  const initTab: ClusterTab =
     qTab && VALID_TABS.includes(qTab)
       ? qTab
       : window.location.pathname.startsWith("/admin")
@@ -64,27 +57,21 @@ function parseInitialParams() {
 }
 
 const init = parseInitialParams();
-const tab = ref<Tab>(init.tab);
+const tab = ref<ClusterTab>(init.tab);
 const adminToken = ref<string>(sessionStorage.getItem("gb_ci_admin_token") || "");
 const tokenInput = ref("");
 const authed = computed(() => adminToken.value.length > 0);
 const showLoginModal = ref(false);
 const loginError = ref("");
 const loggingIn = ref(false);
-const errorMsg = ref("");
-const refreshing = ref(false);
+const actionError = ref("");
 const copiedKey = ref("");
 const nowMs = ref(Date.now());
 
-const pubStatus = ref<PublicStatus | null>(null);
-const overview = ref<AdminOverview | null>(null);
-const workers = ref<WorkerView[]>([]);
-const jobs = ref<JobSummary[]>([]);
-const jobsTotal = ref(0);
 const jobPage = ref(init.page);
 const jobPageSize = ref(15);
-const jobTotalPages = ref(1);
 const jobSearch = ref(init.q);
+const committedJobSearch = ref(init.q);
 const jobFilterStatus = ref(init.status);
 const jobFilterKind = ref(init.kind);
 const jobFilterTier = ref(init.tier);
@@ -93,58 +80,9 @@ const jobFilterWindow = ref(init.window);
 const jobFilterAfter = ref(init.after);
 const jobFilterBefore = ref(init.before);
 const jobSort = ref(init.sort);
-const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
-const storageTelemetry = ref<AdminStorageTelemetry | null>(null);
-const workloadAnalytics = ref<AdminWorkloadAnalytics | null>(null);
-const timeoutBoostPolicy = ref<TimeoutBoostPolicy | null>(null);
-const maintenanceStatus = ref<MaintenanceStatus | null>(null);
 const selectedJob = ref<JobDetail | null>(null);
 
-const totalJobsRunning = computed(() =>
-  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_running || 0), 0),
-);
-const totalJobsQueued = computed(() =>
-  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_queued || 0), 0),
-);
-
-const workerFilterOptions = computed(() => {
-  const ids = new Set<string>();
-  for (const w of workers.value) {
-    if (w.worker_id) ids.add(w.worker_id);
-  }
-  if (jobFilterWorker.value) ids.add(jobFilterWorker.value);
-  return Array.from(ids).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-});
-
-let pollTimer: number | null = null;
-let clockTimer: number | null = null;
-
-function syncUrlState() {
-  const qs = new URLSearchParams();
-  if (tab.value !== "status") qs.set("tab", tab.value);
-  if (tab.value === "jobs") {
-    if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
-    if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
-    if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
-    if (jobFilterWorker.value) qs.set("worker", jobFilterWorker.value);
-    if (jobFilterWindow.value) qs.set("window", jobFilterWindow.value);
-    if (jobFilterWindow.value === "custom") {
-      if (jobFilterAfter.value) qs.set("after", jobFilterAfter.value);
-      if (jobFilterBefore.value) qs.set("before", jobFilterBefore.value);
-    }
-    if (jobSort.value && jobSort.value !== "created_desc") qs.set("sort", jobSort.value);
-    if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
-    if (jobPage.value > 1) qs.set("page", String(jobPage.value));
-  }
-  const query = qs.toString();
-  const basePath = BASE_PREFIX ? `${BASE_PREFIX}/` : "/";
-  const nextUrl = query ? `${basePath}?${query}` : basePath;
-  if (window.location.pathname + window.location.search !== nextUrl) {
-    window.history.replaceState(null, "", nextUrl);
-  }
-}
-
-function buildJobsUrl(): string {
+const jobsUrl = computed<string>(() => {
   const qs = new URLSearchParams();
   qs.set("page", String(jobPage.value));
   qs.set("page_size", String(jobPageSize.value));
@@ -163,99 +101,92 @@ function buildJobsUrl(): string {
   if (jobSort.value && jobSort.value !== "created_desc") {
     qs.set("sort", jobSort.value);
   }
-  if (jobSearch.value.trim()) qs.set("q", jobSearch.value.trim());
+  if (committedJobSearch.value.trim()) qs.set("q", committedJobSearch.value.trim());
   const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
   return `${prefix}?${qs.toString()}`;
-}
+});
 
-async function refreshJobsOnly() {
-  refreshing.value = true;
-  try {
-    syncUrlState();
-    const jl = await apiFetch<JobListResp>(buildJobsUrl(), authed.value ? adminToken.value : undefined);
-    jobs.value = jl.items;
-    jobsTotal.value = jl.total;
-    jobTotalPages.value = jl.total_pages;
-    if (jobPage.value > jl.total_pages) {
-      jobPage.value = jl.total_pages;
-    }
-  } catch (err: unknown) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    refreshing.value = false;
+function handleAdminAuthExpired() {
+  if (!adminToken.value) return;
+  adminToken.value = "";
+  sessionStorage.removeItem("gb_ci_admin_token");
+  selectedJob.value = null;
+  clearAdminCache();
+  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
+    tab.value = "status";
   }
+  actionError.value = "管理员令牌无效或已过期，已切回公开只读看板。";
 }
 
-async function refreshAll() {
-  refreshing.value = true;
-  try {
-    errorMsg.value = "";
-    const status = await apiFetch<PublicStatus>("/api/public/v1/status");
-    pubStatus.value = status;
-    if (!authed.value) {
-      const [ws, jl] = await Promise.all([
-        apiFetch<WorkerView[]>("/api/public/v1/workers"),
-        apiFetch<JobListResp>(buildJobsUrl()),
-      ]);
-      overview.value = null;
-      storageTelemetry.value = null;
-      workloadAnalytics.value = null;
-      workers.value = ws;
-      jobs.value = jl.items;
-      jobsTotal.value = jl.total;
-      jobTotalPages.value = jl.total_pages;
-      const pubTiers: Record<string, { cpus: number; memory_mb: number }> = {};
-      for (const t of status.tiers || []) {
-        pubTiers[t.tier] = { cpus: 0, memory_mb: 0 };
-      }
-      tiers.value = pubTiers;
-      return;
+const {
+  pubStatus,
+  overview,
+  workers,
+  jobs,
+  jobsTotal,
+  jobTotalPages,
+  tiers,
+  timeoutBoostPolicy,
+  maintenanceStatus,
+  storageTelemetry,
+  workloadAnalytics,
+  refreshing,
+  queryError,
+  refreshActive,
+  refreshJobs,
+  clearAdminCache,
+  setPolicyCache,
+  setMaintenanceCache,
+} = useClusterQueries({
+  tab,
+  authed,
+  adminToken,
+  jobsUrl,
+  onAuthError: handleAdminAuthExpired,
+});
+
+const errorMsg = computed(() => actionError.value || queryError.value);
+
+const totalJobsRunning = computed(() =>
+  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_running || 0), 0),
+);
+const totalJobsQueued = computed(() =>
+  (pubStatus.value?.tiers || []).reduce((acc, t) => acc + (t.jobs_queued || 0), 0),
+);
+
+const workerFilterOptions = computed(() => {
+  const ids = new Set<string>();
+  for (const w of workers.value) {
+    if (w.worker_id) ids.add(w.worker_id);
+  }
+  if (jobFilterWorker.value) ids.add(jobFilterWorker.value);
+  return Array.from(ids).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+});
+
+let clockTimer: number | null = null;
+
+function syncUrlState() {
+  const qs = new URLSearchParams();
+  if (tab.value !== "status") qs.set("tab", tab.value);
+  if (tab.value === "jobs") {
+    if (jobFilterStatus.value) qs.set("status", jobFilterStatus.value);
+    if (jobFilterKind.value) qs.set("kind", jobFilterKind.value);
+    if (jobFilterTier.value) qs.set("tier", jobFilterTier.value);
+    if (jobFilterWorker.value) qs.set("worker", jobFilterWorker.value);
+    if (jobFilterWindow.value) qs.set("window", jobFilterWindow.value);
+    if (jobFilterWindow.value === "custom") {
+      if (jobFilterAfter.value) qs.set("after", jobFilterAfter.value);
+      if (jobFilterBefore.value) qs.set("before", jobFilterBefore.value);
     }
-    const [ov, ws, jl, ts, tbPol, maint, stTelem, wlAna] = await Promise.all([
-      apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
-      apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
-      apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
-      apiFetch<Record<string, { cpus: number; memory_mb: number }>>("/api/admin/v1/tiers", adminToken.value),
-      apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value).catch(() => null),
-      apiFetch<MaintenanceStatus>("/api/admin/v1/maintenance", adminToken.value).catch(() => null),
-      apiFetch<AdminStorageTelemetry>("/api/admin/v1/storage-telemetry", adminToken.value).catch(() => null),
-      apiFetch<AdminWorkloadAnalytics>("/api/admin/v1/workload-analytics", adminToken.value).catch(() => null),
-    ]);
-    overview.value = ov;
-    workers.value = ws;
-    jobs.value = jl.items;
-    jobsTotal.value = jl.total;
-    jobTotalPages.value = jl.total_pages;
-    tiers.value = ts && typeof ts === "object" ? ts : {};
-    if (tbPol) {
-      timeoutBoostPolicy.value = tbPol;
-    }
-    if (maint) {
-      maintenanceStatus.value = maint;
-    }
-    if (stTelem) {
-      storageTelemetry.value = stTelem;
-    }
-    if (wlAna) {
-      workloadAnalytics.value = wlAna;
-    }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
-      adminToken.value = "";
-      sessionStorage.removeItem("gb_ci_admin_token");
-      overview.value = null;
-      storageTelemetry.value = null;
-      workloadAnalytics.value = null;
-      timeoutBoostPolicy.value = null;
-      selectedJob.value = null;
-      if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") tab.value = "status";
-      errorMsg.value = "管理员令牌无效或已过期，已切回公开只读看板。";
-    } else {
-      errorMsg.value = msg;
-    }
-  } finally {
-    refreshing.value = false;
+    if (jobSort.value && jobSort.value !== "created_desc") qs.set("sort", jobSort.value);
+    if (committedJobSearch.value.trim()) qs.set("q", committedJobSearch.value.trim());
+    if (jobPage.value > 1) qs.set("page", String(jobPage.value));
+  }
+  const query = qs.toString();
+  const basePath = BASE_PREFIX ? `${BASE_PREFIX}/` : "/";
+  const nextUrl = query ? `${basePath}?${query}` : basePath;
+  if (window.location.pathname + window.location.search !== nextUrl) {
+    window.history.replaceState(null, "", nextUrl);
   }
 }
 
@@ -280,9 +211,10 @@ async function loginAdmin() {
     await apiFetch<AdminOverview>("/api/admin/v1/overview", t);
     adminToken.value = t;
     sessionStorage.setItem("gb_ci_admin_token", t);
+    actionError.value = "";
     showLoginModal.value = false;
     tokenInput.value = "";
-    await refreshAll();
+    await refreshActive();
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     loginError.value =
@@ -295,51 +227,50 @@ async function loginAdmin() {
 function logoutAdmin() {
   adminToken.value = "";
   sessionStorage.removeItem("gb_ci_admin_token");
-  overview.value = null;
-  storageTelemetry.value = null;
-  workloadAnalytics.value = null;
-  timeoutBoostPolicy.value = null;
+  actionError.value = "";
   selectedJob.value = null;
+  clearAdminCache();
   if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
     tab.value = "status";
   }
-  void refreshAll();
+  void refreshActive();
 }
 
 async function toggleDrain(w: WorkerView) {
   try {
-    errorMsg.value = "";
+    actionError.value = "";
     await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}/drain`, adminToken.value, {
       method: "POST",
       body: JSON.stringify({ drain: !w.drain_requested }),
     });
-    await refreshAll();
+    await refreshActive();
   } catch (err: unknown) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
+    actionError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
 async function deleteWorker(w: WorkerView) {
   try {
-    errorMsg.value = "";
+    actionError.value = "";
     await apiFetch(`/api/admin/v1/workers/${encodeURIComponent(w.worker_id)}`, adminToken.value, {
       method: "DELETE",
     });
-    await refreshAll();
+    await refreshActive();
   } catch (err: unknown) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
+    actionError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
 async function openJob(jobId: string) {
   try {
+    actionError.value = "";
     const prefix = authed.value ? "/api/admin/v1/jobs" : "/api/public/v1/jobs";
     selectedJob.value = await apiFetch<JobDetail>(
       `${prefix}/${encodeURIComponent(jobId)}`,
       authed.value ? adminToken.value : undefined,
     );
   } catch (err: unknown) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
+    actionError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -349,7 +280,7 @@ async function cancelJob(jobId: string) {
     method: "POST",
     body: JSON.stringify({ reason: "cancelled by admin" }),
   });
-  await refreshAll();
+  await refreshActive();
   if (selectedJob.value?.job_id === jobId) {
     await openJob(jobId);
   }
@@ -361,7 +292,7 @@ async function refreshBaseSnapshot() {
     body: JSON.stringify({ reason: "manual admin ui" }),
   });
   alert(`已派发底座刷新作业：${res.job_id}`);
-  await refreshAll();
+  await refreshActive();
 }
 
 async function copyText(text: string, key = "generic") {
@@ -376,12 +307,14 @@ function goPage(next: number) {
   const clamped = Math.max(1, Math.min(jobTotalPages.value, next));
   if (clamped === jobPage.value) return;
   jobPage.value = clamped;
-  void refreshJobsOnly();
+  syncUrlState();
 }
 
 function queryJobsResetPage() {
+  committedJobSearch.value = jobSearch.value;
   jobPage.value = 1;
-  void refreshJobsOnly();
+  syncUrlState();
+  void refreshJobs();
 }
 
 function onKeyDown(ev: KeyboardEvent) {
@@ -396,6 +329,12 @@ function onKeyDown(ev: KeyboardEvent) {
 
 watch(tab, () => {
   syncUrlState();
+});
+
+watch(jobTotalPages, (tp) => {
+  if (jobPage.value > tp) {
+    jobPage.value = tp;
+  }
 });
 
 watch(
@@ -413,14 +352,11 @@ watch(
   () => {
     jobPage.value = 1;
     syncUrlState();
-    void refreshJobsOnly();
   },
 );
 
 onMounted(() => {
-  void refreshAll();
   window.addEventListener("keydown", onKeyDown);
-  pollTimer = window.setInterval(refreshAll, 5000);
   clockTimer = window.setInterval(() => {
     nowMs.value = Date.now();
   }, 1000);
@@ -428,7 +364,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeyDown);
-  if (pollTimer) clearInterval(pollTimer);
   if (clockTimer) clearInterval(clockTimer);
 });
 </script>
@@ -439,7 +374,7 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.2.16" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.5.0" }}</span>
       </div>
       <nav class="tabs">
         <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">
@@ -516,7 +451,7 @@ onUnmounted(() => {
       :authed="authed"
       :refreshing="refreshing"
       :now-ms="nowMs"
-      @refresh="refreshAll"
+      @refresh="refreshActive"
       @refresh-base="refreshBaseSnapshot"
       @open-job="openJob"
       @toggle-drain="toggleDrain"
@@ -546,7 +481,7 @@ onUnmounted(() => {
       :worker-filter-options="workerFilterOptions"
       :copied-key="copiedKey"
       @query="queryJobsResetPage"
-      @refresh="refreshJobsOnly"
+      @refresh="refreshJobs"
       @go-page="goPage"
       @open-job="openJob"
       @copy-text="copyText"
@@ -559,7 +494,7 @@ onUnmounted(() => {
       :workload="workloadAnalytics"
       :refreshing="refreshing"
       @open-login="openLoginModal"
-      @refresh="refreshAll"
+      @refresh="refreshActive"
       @open-job="openJob"
     />
 
@@ -570,11 +505,11 @@ onUnmounted(() => {
       :policy="timeoutBoostPolicy"
       :maintenance="maintenanceStatus"
       @open-login="openLoginModal"
-      @policy-updated="(pol) => (timeoutBoostPolicy = pol)"
+      @policy-updated="(pol) => setPolicyCache(pol)"
       @maintenance-updated="
         (m) => {
-          maintenanceStatus = m;
-          void refreshAll();
+          setMaintenanceCache(m);
+          void refreshActive();
         }
       "
     />
@@ -598,7 +533,7 @@ onUnmounted(() => {
       :copied-key="copiedKey"
       @close="selectedJob = null"
       @updated="(j) => (selectedJob = j)"
-      @refresh-cluster="refreshAll"
+      @refresh-cluster="refreshActive"
       @cancel-job="cancelJob"
       @copy-text="copyText"
     />
@@ -614,7 +549,7 @@ onUnmounted(() => {
         </div>
         <div class="modal-body">
           <p class="sub" style="margin-top: 0; margin-bottom: 12px">
-            请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以解锁节点操作、实时日志、取消任务与 JWT 签发。
+            请输入 Master 配置的 <span class="mono">CI_ADMIN_TOKEN</span> 以解锁节点操作、实时日志、取消任务、管理监控与 JWT 签发。
           </p>
           <div v-if="loginError" class="error-banner" style="margin-bottom: 10px">{{ loginError }}</div>
           <div style="display: flex; gap: 8px">
