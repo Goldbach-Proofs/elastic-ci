@@ -46,6 +46,10 @@ class AnalyticsMixin:
                 """
                 SELECT worker_id, hostname, tier, status, active_job_id,
                        cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
+                       disk_total_gb, disk_used_gb, disk_min_free_gb,
+                       cache_total_gb, cache_max_gb, cache_low_gb,
+                       cache_small_gb, cache_small_files, cache_large_gb, cache_large_files,
+                       cache_ephemeral_gb, work_used_gb,
                        zram_used_mb, zram_total_mb, zram_phys_mb, zram_compr_ratio,
                        slice_mem_used_mb, slice_mem_max_mb, last_heartbeat_at
                 FROM workers
@@ -136,6 +140,11 @@ class AnalyticsMixin:
                 key=lambda r: float(r["last_heartbeat_at"]),
                 default=freshest,
             )
+            storage_src = max(
+                (r for r in group if float(r["disk_total_gb"] or 0.0) > 0.0),
+                key=lambda r: float(r["last_heartbeat_at"]),
+                default=freshest,
+            )
             host_tiers = list(dict.fromkeys(str(r["tier"]) for r in group))
             hosts.append(
                 HostTelemetryView(
@@ -147,7 +156,19 @@ class AnalyticsMixin:
                     cpu_pct=float(freshest["cpu_pct"]),
                     mem_used_mb=int(freshest["mem_used_mb"]),
                     mem_total_mb=int(freshest["mem_total_mb"]),
-                    disk_free_gb=float(freshest["disk_free_gb"]),
+                    disk_free_gb=float(storage_src["disk_free_gb"]),
+                    disk_total_gb=float(storage_src["disk_total_gb"] or 0.0),
+                    disk_used_gb=float(storage_src["disk_used_gb"] or 0.0),
+                    disk_min_free_gb=float(storage_src["disk_min_free_gb"] or 0.0),
+                    cache_total_gb=float(storage_src["cache_total_gb"] or 0.0),
+                    cache_max_gb=float(storage_src["cache_max_gb"] or 0.0),
+                    cache_low_gb=float(storage_src["cache_low_gb"] or 0.0),
+                    cache_small_gb=float(storage_src["cache_small_gb"] or 0.0),
+                    cache_small_files=int(storage_src["cache_small_files"] or 0),
+                    cache_large_gb=float(storage_src["cache_large_gb"] or 0.0),
+                    cache_large_files=int(storage_src["cache_large_files"] or 0),
+                    cache_ephemeral_gb=float(storage_src["cache_ephemeral_gb"] or 0.0),
+                    work_used_gb=float(storage_src["work_used_gb"] or 0.0),
                     zram_used_mb=float(zram_src["zram_used_mb"] or 0.0),
                     zram_total_mb=float(zram_src["zram_total_mb"] or 0.0),
                     zram_phys_mb=float(zram_src["zram_phys_mb"] or 0.0),

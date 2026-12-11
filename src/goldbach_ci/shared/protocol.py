@@ -321,6 +321,18 @@ class WorkerHeartbeatRequest(BaseModel):
     mem_used_mb: int = 0
     mem_total_mb: int = 0
     disk_free_gb: float = 0.0
+    disk_total_gb: float = 0.0
+    disk_used_gb: float = 0.0
+    disk_min_free_gb: float = 0.0
+    cache_total_gb: float = 0.0
+    cache_max_gb: float = 0.0
+    cache_low_gb: float = 0.0
+    cache_small_gb: float = 0.0
+    cache_small_files: int = 0
+    cache_large_gb: float = 0.0
+    cache_large_files: int = 0
+    cache_ephemeral_gb: float = 0.0
+    work_used_gb: float = 0.0
     worker_cpu_cores: float = 0.0
     worker_mem_mb: float = 0.0
     worker_ram_mb: float = 0.0
@@ -510,6 +522,18 @@ class HostTelemetryView(BaseModel):
     mem_used_mb: int
     mem_total_mb: int
     disk_free_gb: float
+    disk_total_gb: float = 0.0
+    disk_used_gb: float = 0.0
+    disk_min_free_gb: float = 0.0
+    cache_total_gb: float = 0.0
+    cache_max_gb: float = 0.0
+    cache_low_gb: float = 0.0
+    cache_small_gb: float = 0.0
+    cache_small_files: int = 0
+    cache_large_gb: float = 0.0
+    cache_large_files: int = 0
+    cache_ephemeral_gb: float = 0.0
+    work_used_gb: float = 0.0
     zram_used_mb: float = 0.0
     zram_total_mb: float = 0.0
     zram_phys_mb: float = 0.0
@@ -526,6 +550,10 @@ class HostHistoryPoint(BaseModel):
     mem_total_mb: int
     zram_used_mb: float = 0.0
     slice_mem_used_mb: float = 0.0
+    disk_used_gb: float = 0.0
+    disk_total_gb: float = 0.0
+    cache_total_gb: float = 0.0
+    work_used_gb: float = 0.0
 
 
 class MaintenanceState(BaseModel):

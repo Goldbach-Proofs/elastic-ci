@@ -600,4 +600,55 @@ async def test_worker_remote_leck_fetch_does_not_duplicate_tarball_locally(tmp_p
     assert not worker.cache.path_for(ArtifactKind.LECK_RECORD, ckey).exists()
 
 
+def test_sample_storage_breakdown_splits_tiers_and_excludes_hardlinks(tmp_path: Path, monkeypatch) -> None:
+    """Storage telemetry splits <50MB vs >=50MB pools, ephemeral leck dirs, and excludes hardlinks in work_dir."""
+    import os
+
+    from goldbach_ci.worker import sysinfo as sysinfo_mod
+
+    # Lower threshold to 10 KiB and scale _GIB to 1 KiB so the test runs fast with exact 2-decimal precision
+    monkeypatch.setattr(sysinfo_mod, "_LARGE_CACHE_THRESHOLD_BYTES", 10 * 1024)
+    monkeypatch.setattr(sysinfo_mod, "_GIB", 1024.0)
+
+    cache_dir = tmp_path / "cache"
+    work_dir = tmp_path / "work"
+    (cache_dir / "olean").mkdir(parents=True)
+    (cache_dir / "leck" / "objects").mkdir(parents=True)
+    (cache_dir / "leck" / "records").mkdir(parents=True)
+    (cache_dir / "leck" / "queries").mkdir(parents=True)
+    (work_dir / "job-1").mkdir(parents=True)
+
+    small_olean = cache_dir / "olean" / "small.olean"
+    small_olean.write_bytes(b"s" * 4096)  # 4 KiB (< 10 KiB)
+    large_olean = cache_dir / "olean" / "large.olean"
+    large_olean.write_bytes(b"L" * (20 * 1024))  # 20 KiB (>= 10 KiB)
+    large_obj = cache_dir / "leck" / "objects" / "obj1"
+    large_obj.write_bytes(b"O" * (16 * 1024))  # 16 KiB (>= 10 KiB)
+    small_rec = cache_dir / "leck" / "records" / "r1.leck"
+    small_rec.write_bytes(b"r" * 2048)  # 2 KiB (< 10 KiB)
+    eph_query = cache_dir / "leck" / "queries" / "q1.json"
+    eph_query.write_bytes(b"q" * 8192)  # 8 KiB ephemeral
+
+    # Hardlink large_olean into work_dir (should NOT be counted in work_used_gb!)
+    os.link(large_olean, work_dir / "job-1" / "linked.olean")
+    # Independent file in work_dir (SHOULD be counted)
+    (work_dir / "job-1" / "fresh.olean").write_bytes(b"w" * (12 * 1024))
+
+    bd = sysinfo_mod.sample_storage_breakdown(cache_dir, work_dir, ttl_s=60.0)
+    assert bd["cache_small_files"] == 2
+    assert bd["cache_large_files"] == 2
+    assert bd["cache_small_gb"] == 6.0
+    assert bd["cache_large_gb"] == 36.0
+    assert bd["cache_ephemeral_gb"] == 8.0
+    assert bd["work_used_gb"] == 12.0
+    assert bd["cache_total_gb"] == 50.0
+
+    # Shared snapshot file exists and is reused within ttl_s
+    snap_file = cache_dir / ".storage_telemetry.json"
+    assert snap_file.is_file()
+    (work_dir / "job-1" / "fresh2.olean").write_bytes(b"x" * (64 * 1024))
+    bd_cached = sysinfo_mod.sample_storage_breakdown(cache_dir, work_dir, ttl_s=60.0)
+    assert bd_cached["work_used_gb"] == bd["work_used_gb"]
+
+
 

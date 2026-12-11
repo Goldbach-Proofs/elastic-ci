@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.2.25 & public status includes high-signal analytics
+        # 1. Version aligned to 4.2.26 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.2.25"
-        assert __version__ == "4.2.25"
+        assert body["service_version"] == "4.2.26"
+        assert __version__ == "4.2.26"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -235,6 +235,18 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
                 "zram_compr_ratio": 2.75,
                 "slice_mem_used_mb": 40960.0,
                 "slice_mem_max_mb": 235520.0,
+                "disk_total_gb": 984.0,
+                "disk_used_gb": 512.0,
+                "disk_min_free_gb": 180.0,
+                "cache_total_gb": 357.2,
+                "cache_max_gb": 420.0,
+                "cache_low_gb": 357.0,
+                "cache_small_gb": 65.8,
+                "cache_small_files": 137000,
+                "cache_large_gb": 290.9,
+                "cache_large_files": 1850,
+                "cache_ephemeral_gb": 0.5,
+                "work_used_gb": 42.3,
             },
             headers={"Authorization": f"Bearer {grh_tok}"},
         )
@@ -247,7 +259,24 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         assert pub["hosts"][0]["zram_phys_mb"] == 412.5
         assert pub["hosts"][0]["zram_compr_ratio"] == 2.75
         assert pub["hosts"][0]["slice_mem_max_mb"] == 235520.0
+        assert pub["hosts"][0]["disk_total_gb"] == 984.0
+        assert pub["hosts"][0]["disk_used_gb"] == 512.0
+        assert pub["hosts"][0]["disk_min_free_gb"] == 180.0
+        assert pub["hosts"][0]["cache_total_gb"] == 357.2
+        assert pub["hosts"][0]["cache_max_gb"] == 420.0
+        assert pub["hosts"][0]["cache_low_gb"] == 357.0
+        assert pub["hosts"][0]["cache_small_gb"] == 65.8
+        assert pub["hosts"][0]["cache_small_files"] == 137000
+        assert pub["hosts"][0]["cache_large_gb"] == 290.9
+        assert pub["hosts"][0]["cache_large_files"] == 1850
+        assert pub["hosts"][0]["cache_ephemeral_gb"] == 0.5
+        assert pub["hosts"][0]["work_used_gb"] == 42.3
         assert len(pub["host_history"]["goldbach-main-ci"]) >= 1
+        last_pt = pub["host_history"]["goldbach-main-ci"][-1]
+        assert last_pt["disk_total_gb"] == 984.0
+        assert last_pt["disk_used_gb"] == 512.0
+        assert last_pt["cache_total_gb"] == 357.2
+        assert last_pt["work_used_gb"] == 42.3
         host = pub["hosts"][0]
         assert host["hostname"] == "goldbach-main-ci"
         assert host["workers_online"] == 2
