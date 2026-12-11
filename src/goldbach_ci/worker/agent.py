@@ -618,14 +618,20 @@ class WorkerAgent:
 
             if result_resp.upload_grants:
                 artifact_modules = {(a.cache_key, a.kind): a.module for a in result_req.new_artifacts}
-                await self._upload_cache_grants(
-                    job_id,
-                    lease.lease_token,
-                    result_resp.upload_grants,
-                    local_artifact_paths,
-                    artifact_modules,
-                )
-            await asyncio.to_thread(self.cache.prune_lru)
+                try:
+                    await self._upload_cache_grants(
+                        job_id,
+                        lease.lease_token,
+                        result_resp.upload_grants,
+                        local_artifact_paths,
+                        artifact_modules,
+                    )
+                except Exception:
+                    LOG.warning(
+                        "Post-verdict cache upload failed for job %s (verdict already recorded)",
+                        job_id,
+                        exc_info=True,
+                    )
         except Exception as exc:
             LOG.exception("Unhandled error in job %s", job_id)
             log_line(f"[FATAL] {exc}")
@@ -659,6 +665,10 @@ class WorkerAgent:
             self._current_cancel = None
             self._current_log_file = None
             shutil.rmtree(job_tmp, ignore_errors=True)
+            try:
+                await asyncio.to_thread(self.cache.prune_lru)
+            except Exception:
+                LOG.warning("Local cache LRU prune failed after job %s", job_id, exc_info=True)
 
     # ── concrete job executors ────────────────────────────────────────
 
@@ -1736,30 +1746,47 @@ class WorkerAgent:
                 path = artifact_paths.get((g.cache_key, g.kind))
                 if path is None or not path.is_file():
                     continue
-                size_bytes = path.stat().st_size
-                sha_hex = await asyncio.to_thread(sha256_file, path)
-                headers = {**g.headers, "Content-Length": str(size_bytes)}
-                rel = self._master_relative_storage_path(g.url)
-                if rel is not None:
-                    resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
-                else:
-                    resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
-                if resp.status_code in (200, 201):
-                    uploaded.append(
-                        UploadedItem(
-                            cache_key=g.cache_key,
-                            kind=g.kind,
-                            module=mod_map.get((g.cache_key, g.kind), ""),
-                            size_bytes=size_bytes,
-                            sha256=sha_hex,
+                try:
+                    size_bytes = path.stat().st_size
+                    sha_hex = await asyncio.to_thread(sha256_file, path)
+                    headers = {**g.headers, "Content-Length": str(size_bytes)}
+                    rel = self._master_relative_storage_path(g.url)
+                    if rel is not None:
+                        resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
+                    else:
+                        resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
+                    if resp.status_code in (200, 201):
+                        uploaded.append(
+                            UploadedItem(
+                                cache_key=g.cache_key,
+                                kind=g.kind,
+                                module=mod_map.get((g.cache_key, g.kind), ""),
+                                size_bytes=size_bytes,
+                                sha256=sha_hex,
+                            )
                         )
-                    )
+                except Exception as exc:
+                    LOG.warning("Cache PUT failed for %s (%s) on job %s: %s", g.cache_key, g.kind, job_id, exc)
         if uploaded:
-            await self._client.post(
-                f"/api/worker/v1/jobs/{job_id}/cache-uploaded",
-                json=CacheUploadedRequest(lease_token=lease_token, uploaded=uploaded).model_dump(mode="json"),
-                headers=self._auth_headers(),
-            )
+            chunk_size = 64
+            for i in range(0, len(uploaded), chunk_size):
+                batch = uploaded[i : i + chunk_size]
+                try:
+                    resp = await self._client.post(
+                        f"/api/worker/v1/jobs/{job_id}/cache-uploaded",
+                        json=CacheUploadedRequest(lease_token=lease_token, uploaded=batch).model_dump(mode="json"),
+                        headers=self._auth_headers(),
+                        timeout=180.0,
+                    )
+                    resp.raise_for_status()
+                except Exception as exc:
+                    LOG.warning(
+                        "cache-uploaded batch %d..%d failed for job %s: %s",
+                        i,
+                        i + len(batch),
+                        job_id,
+                        exc,
+                    )
 
     async def _log_flush_loop(self, job_id: str, lease_token: str, log_file: Path, stop_ev: asyncio.Event) -> None:
         while not stop_ev.is_set():
