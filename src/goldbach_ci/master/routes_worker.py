@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from .. import __version__
 from ..shared.hashing import sign_local_storage_url, verify_local_storage_sig
 from ..shared.protocol import (
+    ArchiveStatus,
     ArtifactKind,
     CacheGetRequest,
     CacheGetResponse,
@@ -100,6 +101,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 ttl_s=cfg.storage.presign_ttl_seconds,
             )
             target_snap = target_snap.model_copy(update={"get_url": grant.url})
+        evict_keys, evict_cursor = master_store.list_cache_evictions_since(req.cache_eviction_cursor)
         return WorkerHeartbeatResponse(
             server_time=utc_now(),
             lease_extended_s=cfg.lease_timeout_s,
@@ -108,6 +110,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             drain=drain,
             target_base_snapshot=target_snap,
             master_version=__version__,
+            evict_cache_keys=evict_keys,
+            cache_eviction_cursor=evict_cursor,
         )
 
     @router.post("/api/worker/v1/jobs/lease")
@@ -389,10 +393,18 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     return item, mod_name, skey, False
             return item, mod_name, skey, bool(exists and size == item.size_bytes)
 
+        is_conflict_job = row.get("archive_status") == ArchiveStatus.CONFLICT.value
+        conflict_delete_keys: list[str] = []
         results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))
         for item, mod_name, skey, ok in results:
             if not ok:
                 failed.append(item.cache_key)
+                continue
+            if is_conflict_job and master_store.is_cache_artifact_conflict_only(job_id, item.cache_key, item.kind):
+                # Merge train already marked this job `conflict` while the upload was in flight:
+                # do NOT register dead cache; delete from storage and emit a local eviction tombstone.
+                conflict_delete_keys.append(skey)
+                master_store.record_cache_eviction(item.cache_key, item.kind.value, reason="conflict_late_upload")
                 continue
             master_store.register_cache_object(
                 cache_key=item.cache_key,
@@ -404,6 +416,20 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 sha256=item.sha256,
             )
             registered += 1
+        if conflict_delete_keys:
+            async def _del_late(skey: str) -> None:
+                async with sem:
+                    try:
+                        await master_storage.delete(skey)
+                    except Exception as exc:
+                        LOG.warning("Failed deleting late-uploaded conflict cache %s (%s): %s", skey, job_id, exc)
+
+            await asyncio.gather(*(_del_late(sk) for sk in conflict_delete_keys))
+            LOG.info(
+                "Dropped & deleted %d late-uploaded cache artifact(s) for already-conflicted job %s",
+                len(conflict_delete_keys),
+                job_id,
+            )
 
         if req.activated_base_snapshot_id and row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value:
             raw_snap = master_store.get_kv(f"pending_base_snap:{job_id}")

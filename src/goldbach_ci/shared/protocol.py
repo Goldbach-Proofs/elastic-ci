@@ -341,6 +341,7 @@ class WorkerHeartbeatRequest(BaseModel):
     slice_mem_max_mb: float = 0.0
     base_snapshot_id: str | None = None
     active_jobs: list[ActiveJobProgress] = Field(default_factory=list)
+    cache_eviction_cursor: int = 0
 
 
 class WorkerHeartbeatResponse(BaseModel):
@@ -351,6 +352,8 @@ class WorkerHeartbeatResponse(BaseModel):
     drain: bool = False
     target_base_snapshot: BaseSnapshotRef | None = None
     master_version: str = ""
+    evict_cache_keys: list[str] = Field(default_factory=list)
+    cache_eviction_cursor: int = 0
 
 
 class WorkerLeaseRequest(BaseModel):
