@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import * as echarts from "echarts/core";
-import { BarChart, LineChart } from "echarts/charts";
+import { BarChart, LineChart, ScatterChart } from "echarts/charts";
 import {
   GridComponent,
   LegendComponent,
@@ -14,6 +14,7 @@ import type { EChartsCoreOption } from "echarts/core";
 echarts.use([
   BarChart,
   LineChart,
+  ScatterChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -24,6 +25,10 @@ echarts.use([
 const props = defineProps<{
   option: EChartsCoreOption;
   height?: string;
+}>();
+
+const emit = defineEmits<{
+  (e: "chart-click", params: unknown): void;
 }>();
 
 const el = ref<HTMLDivElement | null>(null);
@@ -42,6 +47,9 @@ function applyOption(opt: EChartsCoreOption, initial = false) {
 onMounted(() => {
   if (!el.value) return;
   chart = echarts.init(el.value, undefined, { renderer: "canvas" });
+  chart.on("click", (params) => {
+    emit("chart-click", params);
+  });
   applyOption(props.option, true);
   ro = new ResizeObserver(() => {
     chart?.resize();

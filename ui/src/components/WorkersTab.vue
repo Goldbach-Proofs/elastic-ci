@@ -48,9 +48,11 @@ function handleDeleteClick(w: WorkerView) {
   <section>
     <div class="grid-4" v-if="authed && overview">
       <div class="card">
-        <h3>24h P95 耗时</h3>
-        <div class="kpi">{{ fmtMs(overview.p95_total_ms_24h) }}</div>
-        <div class="sub">中位 {{ fmtMs(overview.median_total_ms_24h) }}</div>
+        <h3>24h 算力消耗（机时）</h3>
+        <div class="kpi">{{ (overview.worker_hours_24h ?? 0).toFixed(1) }}h</div>
+        <div class="sub">
+          重型单 {{ overview.heavy_jobs_24h_count ?? 0 }} 单 ({{ (overview.heavy_jobs_24h_hours ?? 0).toFixed(1) }}h) · 常规中位 {{ fmtMs(overview.regular_median_ms_24h ?? overview.median_total_ms_24h) }}
+        </div>
       </div>
       <div class="card">
         <h3>待归档 PR 队列</h3>

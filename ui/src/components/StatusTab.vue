@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
-import { AlertTriangle, Clock, Layers, Server } from "lucide-vue-next";
+import { AlertTriangle, Layers, Server } from "lucide-vue-next";
 import EChart from "./EChart.vue";
 import type { PublicStatus } from "../api";
 import {
@@ -227,14 +227,11 @@ const errorTotal24h = computed(() =>
   (props.pubStatus.error_breakdown_24h || []).reduce((acc, item) => acc + item.count, 0),
 );
 
-const stageCards = computed(() => {
-  const st = props.pubStatus.stage_latency_24h;
-  return [
-    { name: "1. 缓存 / 源码拉取", p50: st?.cache_fetch_p50_ms, p95: st?.cache_fetch_p95_ms },
-    { name: "2. 冷依赖补编", p50: st?.dep_compile_p50_ms, p95: st?.dep_compile_p95_ms },
-    { name: "3. 用户提交编译", p50: st?.compile_p50_ms, p95: st?.compile_p95_ms },
-    { name: "4. Leck 内核重放", p50: st?.leck_replay_p50_ms, p95: st?.leck_replay_p95_ms },
-  ];
+const heavyShare24h = computed(() => {
+  const tot = props.pubStatus.worker_hours_24h || 0;
+  const heavy = props.pubStatus.heavy_jobs_24h_hours || 0;
+  if (tot <= 0 || heavy <= 0) return null;
+  return heavy / tot;
 });
 </script>
 
@@ -254,13 +251,19 @@ const stageCards = computed(() => {
         </div>
       </div>
       <div class="card">
-        <h3>24h 中位 / P95 耗时</h3>
-        <div class="kpi" style="font-size: 22px">
-          {{ fmtMs(pubStatus.median_total_ms_24h) }}
-          <span style="color: var(--muted); font-size: 16px">/ {{ fmtMs(pubStatus.p95_total_ms_24h) }}</span>
+        <h3>24h 算力消耗（机时）</h3>
+        <div class="kpi">
+          {{ (pubStatus.worker_hours_24h ?? 0).toFixed(1) }}h
+          <span
+            v-if="heavyShare24h != null"
+            class="badge b-warn"
+            style="vertical-align: middle; margin-left: 6px"
+          >
+            重型占 {{ fmtPct(heavyShare24h) }}
+          </span>
         </div>
         <div class="sub">
-          单单峰值内存 P95：{{ pubStatus.stage_latency_24h.peak_mem_p95_mb != null ? `${(pubStatus.stage_latency_24h.peak_mem_p95_mb / 1024).toFixed(2)} GiB` : "-" }}
+          重型单(≥10m) {{ pubStatus.heavy_jobs_24h_count ?? 0 }} 单 ({{ (pubStatus.heavy_jobs_24h_hours ?? 0).toFixed(1) }}h) · 常规中位 {{ fmtMs(pubStatus.regular_median_ms_24h ?? pubStatus.median_total_ms_24h) }}
         </div>
       </div>
       <div class="card">
@@ -430,22 +433,6 @@ const stageCards = computed(() => {
                 }"
               ></span>
             </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card mt">
-      <div class="row-between" style="margin-bottom: 10px">
-        <h3 style="margin: 0"><Clock :size="15" />24h 流水线四阶段耗时分布（P50 / P95）</h3>
-        <span class="sub" style="margin: 0">快速定位瓶颈位于下载、冷依赖、源码编译还是 Leck 内核重放</span>
-      </div>
-      <div class="stage-grid">
-        <div v-for="sc in stageCards" :key="sc.name" class="stage-cell">
-          <div class="stage-title">{{ sc.name }}</div>
-          <div class="stage-val">
-            {{ fmtMs(sc.p50) }}
-            <span style="font-size: 13px; color: var(--muted); font-weight: 500"> / {{ fmtMs(sc.p95) }}</span>
           </div>
         </div>
       </div>

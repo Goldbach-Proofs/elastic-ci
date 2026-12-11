@@ -101,6 +101,10 @@ export interface PublicStatus {
   jobs_24h_error: number;
   median_total_ms_24h: number | null;
   p95_total_ms_24h: number | null;
+  worker_hours_24h?: number;
+  heavy_jobs_24h_count?: number;
+  heavy_jobs_24h_hours?: number;
+  regular_median_ms_24h?: number | null;
   cache_hits_24h: number;
   cache_misses_24h: number;
   cache_hit_rate_24h: number | null;
@@ -218,6 +222,68 @@ export interface AdminStorageTelemetry {
   by_category_24h: OssTrafficCategoryStats[];
   by_source_24h: OssTrafficSourceStats[];
   telemetry_started_at: string | null;
+  updated_at: string;
+}
+
+export interface StageComputeBreakdown {
+  total_worker_hours: number;
+  compile_hours: number;
+  replay_hours: number;
+  dep_compile_hours: number;
+  dep_compile_jobs: number;
+  cache_fetch_hours: number;
+  other_hours: number;
+}
+
+export interface DurationBinStats {
+  label: string;
+  jobs: number;
+  worker_hours: number;
+  compile_hours: number;
+  replay_hours: number;
+  dep_hours: number;
+  other_hours: number;
+}
+
+export interface WorkloadClassStats {
+  key: string;
+  label: string;
+  jobs: number;
+  worker_hours: number;
+  worker_hours_share: number;
+  p50_ms: number | null;
+  p90_ms: number | null;
+  max_ms: number | null;
+  compile_hours: number;
+  replay_hours: number;
+  peak_mem_p90_mb: number | null;
+  peak_mem_max_mb: number | null;
+}
+
+export interface WorkloadScatterPoint {
+  job_id: string;
+  task_id: string;
+  kind: string;
+  verdict: string;
+  error_code: string | null;
+  file_count: number;
+  total_ms: number;
+  compile_ms: number;
+  leck_replay_ms: number;
+  peak_mem_mb: number;
+  submitter: string;
+  finished_at: string | null;
+}
+
+export interface AdminWorkloadAnalytics {
+  total_jobs_24h: number;
+  total_worker_hours_24h: number;
+  stage_compute_24h: StageComputeBreakdown;
+  duration_bins_24h: DurationBinStats[];
+  workload_classes_24h: WorkloadClassStats[];
+  scatter_points_24h: WorkloadScatterPoint[];
+  scatter_total_jobs: number;
+  scatter_sampled_fast_count: number;
   updated_at: string;
 }
 

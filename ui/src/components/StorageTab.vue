@@ -1,21 +1,26 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
-import { Cloud, Database, HardDrive, Lock, RefreshCw } from "lucide-vue-next";
+import { BarChart3, Cloud, Database, HardDrive, Lock, RefreshCw } from "lucide-vue-next";
 import EChart from "./EChart.vue";
-import type { AdminStorageTelemetry, HostTelemetryView } from "../api";
+import WorkloadSection from "./WorkloadSection.vue";
+import type { AdminStorageTelemetry, AdminWorkloadAnalytics, HostTelemetryView } from "../api";
 import { dayjs, fmtBytes, fmtHourShort, fmtPct, fmtTime } from "../utils/format";
 
 const props = defineProps<{
   authed: boolean;
   telemetry: AdminStorageTelemetry | null;
+  workload: AdminWorkloadAnalytics | null;
   refreshing: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "open-login"): void;
   (e: "refresh"): void;
+  (e: "open-job", jobId: string): void;
 }>();
+
+const subView = ref<"workload" | "storage">("workload");
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
@@ -435,34 +440,57 @@ const leckInv = computed(() =>
   <section>
     <div v-if="!authed" class="card">
       <h3><Lock :size="15" />需要管理员权限</h3>
-      <p class="sub">本机存储水平线与 OSS 对象/流量遥测仅限管理员登录后查看。</p>
+      <p class="sub">24h 算力耗时剖析、本机存储水平线与 OSS 对象/流量遥测仅限管理员登录后查看。</p>
       <button class="btn" @click="emit('open-login')">管理员登录</button>
-    </div>
-
-    <div v-else-if="!telemetry" class="card">
-      <div class="empty-hint">正在加载存储与 OSS 遥测数据...</div>
     </div>
 
     <template v-else>
       <div class="row-between" style="margin-bottom: 12px; flex-wrap: wrap; gap: 8px">
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-          <span class="badge" :class="telemetry.storage_backend === 'oss' ? 'b-info' : 'b-muted'">
-            后端: {{ telemetry.storage_backend.toUpperCase() }}
-          </span>
-          <span v-if="telemetry.oss_bucket" class="sub mono" style="margin: 0">
-            Bucket: {{ telemetry.oss_bucket }}
-            <template v-if="telemetry.oss_prefix"> / {{ telemetry.oss_prefix }}</template>
-          </span>
-          <span v-if="telemetry.telemetry_started_at" class="sub mono" style="margin: 0">
-            · 埋点起始 {{ fmtTime(telemetry.telemetry_started_at) }}
-          </span>
+          <button
+            class="tab"
+            :class="{ active: subView === 'workload' }"
+            @click="subView = 'workload'"
+          >
+            <BarChart3 :size="14" />算力与耗时剖析
+          </button>
+          <button
+            class="tab"
+            :class="{ active: subView === 'storage' }"
+            @click="subView = 'storage'"
+          >
+            <HardDrive :size="14" />存储与 OSS
+          </button>
+          <template v-if="subView === 'storage' && telemetry">
+            <span class="badge" :class="telemetry.storage_backend === 'oss' ? 'b-info' : 'b-muted'">
+              后端: {{ telemetry.storage_backend.toUpperCase() }}
+            </span>
+            <span v-if="telemetry.oss_bucket" class="sub mono" style="margin: 0">
+              Bucket: {{ telemetry.oss_bucket }}
+              <template v-if="telemetry.oss_prefix"> / {{ telemetry.oss_prefix }}</template>
+            </span>
+            <span v-if="telemetry.telemetry_started_at" class="sub mono" style="margin: 0">
+              · 埋点起始 {{ fmtTime(telemetry.telemetry_started_at) }}
+            </span>
+          </template>
         </div>
         <button class="btn secondary sm" :disabled="refreshing" @click="emit('refresh')">
           <RefreshCw :size="13" />刷新遥测
         </button>
       </div>
 
-      <!-- Top OSS Telemetry KPIs -->
+      <WorkloadSection
+        v-if="subView === 'workload'"
+        :analytics="workload"
+        @open-job="(id) => emit('open-job', id)"
+      />
+
+      <div v-else-if="!telemetry" class="card">
+        <div class="empty-hint">正在加载存储与 OSS 遥测数据...</div>
+      </div>
+
+      <template v-else>
+        <!-- Top OSS Telemetry KPIs -->
       <div class="grid-4">
         <div class="card">
           <h3><Database :size="14" />OSS 有效对象存量</h3>
@@ -795,6 +823,7 @@ const leckInv = computed(() =>
           </div>
         </div>
       </div>
+      </template>
     </template>
   </section>
 </template>
