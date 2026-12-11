@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
@@ -20,12 +21,40 @@ from ..shared.config import MasterConfig
 from ..shared.hashing import sha256_file, sign_local_storage_url, verify_local_storage_sig
 from ..shared.protocol import ArtifactKind, PresignedGrant
 
+TransferHook = Callable[[str, str, int], None]
+
+
+def classify_storage_key(key: str) -> str:
+    """Classify a storage object key into a stable telemetry category."""
+    low = key.replace("\\", "/").lstrip("/").lower()
+    if low.endswith(".leck.tar.gz") or "/leck" in low:
+        return "leck_record"
+    if low.endswith(".olean") or "/olean" in low:
+        return "olean"
+    if "bundles/" in low or low.startswith("bundles/") or low.endswith(".bundle.tar.gz"):
+        return "bundle"
+    if "snapshots/" in low or low.startswith("snapshots/") or "base_snapshot" in low:
+        return "snapshot"
+    if "artifacts/" in low or low.startswith("artifacts/"):
+        return "olean"
+    return "other"
+
 
 class StorageError(RuntimeError):
     pass
 
 
 class StorageBackend(ABC):
+    on_transfer: TransferHook | None = None
+
+    def _emit_transfer(self, op: str, key: str, size_bytes: int = 0) -> None:
+        hook = self.on_transfer
+        if hook is None:
+            return
+        try:
+            hook(op, classify_storage_key(key), max(0, int(size_bytes)))
+        except Exception:
+            pass
     @abstractmethod
     async def put_bytes(self, key: str, data: bytes) -> None: ...
 
@@ -85,7 +114,7 @@ class LocalStorage(StorageBackend):
             raise StorageError(f"storage key escapes root: {key!r}")
         return target
 
-    async def put_bytes(self, key: str, data: bytes) -> None:
+    async def put_bytes(self, key: str, data: bytes, *, emit_telemetry: bool = True) -> None:
         target = self.resolve_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".put-")
@@ -96,15 +125,21 @@ class LocalStorage(StorageBackend):
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
+        if emit_telemetry:
+            self._emit_transfer("put", key, len(data))
 
-    async def get_bytes(self, key: str) -> bytes:
+    async def get_bytes(self, key: str, *, emit_telemetry: bool = True) -> bytes:
         target = self.resolve_path(key)
         if not target.is_file():
             raise FileNotFoundError(key)
-        return target.read_bytes()
+        raw = target.read_bytes()
+        if emit_telemetry:
+            self._emit_transfer("get", key, len(raw))
+        return raw
 
     async def head(self, key: str) -> tuple[bool, int]:
         target = self.resolve_path(key)
+        self._emit_transfer("head", key, 0)
         if not target.is_file():
             return False, 0
         return True, target.stat().st_size
@@ -112,6 +147,7 @@ class LocalStorage(StorageBackend):
     async def delete(self, key: str) -> None:
         target = self.resolve_path(key)
         target.unlink(missing_ok=True)
+        self._emit_transfer("delete", key, 0)
 
     def presign_get(
         self,
@@ -259,6 +295,7 @@ class OssStorage(StorageBackend):
             resp = await client.put(url, content=data, headers=headers)
             if resp.status_code not in (200, 201):
                 raise StorageError(f"OSS PUT {fk} failed: {resp.status_code} {resp.text[:200]}")
+        self._emit_transfer("put", key, len(data))
 
     async def get_bytes(self, key: str) -> bytes:
         fk = self._full_key(key)
@@ -270,6 +307,7 @@ class OssStorage(StorageBackend):
                 raise FileNotFoundError(key)
             if resp.status_code != 200:
                 raise StorageError(f"OSS GET {fk} failed: {resp.status_code}")
+            self._emit_transfer("get", key, len(resp.content))
             return resp.content
 
     async def head(self, key: str) -> tuple[bool, int]:
@@ -279,9 +317,11 @@ class OssStorage(StorageBackend):
         async with httpx2.AsyncClient(timeout=10.0) as client:
             resp = await client.head(url, headers=headers)
             if resp.status_code == 404:
+                self._emit_transfer("head", key, 0)
                 return False, 0
             if resp.status_code != 200:
                 raise StorageError(f"OSS HEAD {fk} failed: {resp.status_code}")
+            self._emit_transfer("head", key, 0)
             return True, int(resp.headers.get("Content-Length", "0"))
 
     async def delete(self, key: str) -> None:
@@ -290,6 +330,7 @@ class OssStorage(StorageBackend):
         url = f"{self.scheme}://{self.host}/{quote(fk, safe='/')}"
         async with httpx2.AsyncClient(timeout=15.0) as client:
             await client.delete(url, headers=headers)
+        self._emit_transfer("delete", key, 0)
 
     def presign_get(
         self,

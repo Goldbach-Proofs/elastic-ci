@@ -192,6 +192,24 @@ CREATE TABLE IF NOT EXISTS cache_evictions (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_evictions_created ON cache_evictions(created_at);
 
+CREATE TABLE IF NOT EXISTS oss_traffic_hourly (
+    bucket_hour       TEXT NOT NULL,
+    source_role       TEXT NOT NULL,
+    source_id         TEXT NOT NULL,
+    category          TEXT NOT NULL,
+    get_bytes         INTEGER NOT NULL DEFAULT 0,
+    get_ops           INTEGER NOT NULL DEFAULT 0,
+    put_bytes         INTEGER NOT NULL DEFAULT 0,
+    put_ops           INTEGER NOT NULL DEFAULT 0,
+    head_ops          INTEGER NOT NULL DEFAULT 0,
+    delete_ops        INTEGER NOT NULL DEFAULT 0,
+    local_saved_bytes INTEGER NOT NULL DEFAULT 0,
+    local_saved_ops   INTEGER NOT NULL DEFAULT 0,
+    updated_at        TEXT NOT NULL,
+    PRIMARY KEY (bucket_hour, source_role, source_id, category)
+);
+CREATE INDEX IF NOT EXISTS idx_oss_traffic_hourly_bucket ON oss_traffic_hourly(bucket_hour);
+
 CREATE TABLE IF NOT EXISTS web_outbox (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id          TEXT NOT NULL UNIQUE,

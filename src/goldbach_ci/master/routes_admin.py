@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..shared.protocol import (
     AdminOverviewResponse,
+    AdminStorageTelemetryResponse,
     BaseSnapshotRefreshRequest,
     IssueTokenRequest,
     IssueTokenResponse,
@@ -269,5 +270,13 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
         if was_enabled and not updated.enabled:
             runtime.notify_all_tiers()
         return master_store.build_maintenance_status()
+
+    @router.get(
+        "/api/admin/v1/storage-telemetry",
+        dependencies=[Depends(require_admin)],
+        response_model=AdminStorageTelemetryResponse,
+    )
+    async def admin_storage_telemetry() -> AdminStorageTelemetryResponse:
+        return master_store.build_admin_storage_telemetry(cfg)
 
     return router

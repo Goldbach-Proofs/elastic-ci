@@ -931,6 +931,7 @@ class MasterRuntime:
         while not self._stop.is_set():
             try:
                 self.prune_expired_logs()
+                self.store.prune_old_oss_traffic(90)
                 pruned = await asyncio.to_thread(self.prune_unused_pins)
                 if pruned:
                     LOG.info("Pruned %d unused commit pin ref(s) from proof-repo mirror", pruned)

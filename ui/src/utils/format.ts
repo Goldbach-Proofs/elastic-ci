@@ -100,6 +100,18 @@ export function fmtMemMb(mb: number | null | undefined): string {
   return `${(mb / 1024).toFixed(2)}G`;
 }
 
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes;
+  let idx = 0;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(v)} B` : `${v >= 100 ? v.toFixed(1) : v.toFixed(2)} ${units[idx]}`;
+}
+
 export function fmtQuotaG(mb: number | null | undefined): string {
   if (!mb || mb <= 0) return "-";
   const g = mb / 1024;
