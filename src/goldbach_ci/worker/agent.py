@@ -228,6 +228,7 @@ class WorkerAgent:
             low_watermark_ratio=cfg.cache_low_watermark_ratio,
             min_free_gb=cfg.cache_min_free_disk_gb,
         )
+        self._cache_eviction_cursor: int = self.cache.get_eviction_cursor()
         self._worker_id = _worker_id_from_jwt(cfg.worker_jwt)
         self.sandbox = SandboxRunner(
             mode=cfg.sandbox,
@@ -407,6 +408,7 @@ class WorkerAgent:
             worker_peak_mem_mb = self._current_job_peak_mem_mb
         else:
             worker_peak_mem_mb = worker_mem_mb
+        evict_cursor = max(self._cache_eviction_cursor, self.cache.get_eviction_cursor())
         req = WorkerHeartbeatRequest(
             hostname=telem.hostname,
             cpu_cores=telem.cpu_cores,
@@ -434,6 +436,7 @@ class WorkerAgent:
             slice_mem_max_mb=telem.slice_mem_max_mb,
             base_snapshot_id=self._base_snapshot_id,
             active_jobs=[self._current_job] if self._current_job else [],
+            cache_eviction_cursor=evict_cursor,
         )
         resp = await self._client.post(
             "/api/worker/v1/heartbeat",
@@ -448,6 +451,20 @@ class WorkerAgent:
         parsed = WorkerHeartbeatResponse.model_validate(resp.json())
         self._drain = parsed.drain
         self._target_snapshot = parsed.target_base_snapshot
+        if parsed.evict_cache_keys:
+            try:
+                removed = await asyncio.to_thread(self.cache.evict_keys, parsed.evict_cache_keys)
+                if removed:
+                    LOG.info(
+                        "Evicted %d local cache file(s) from %d Master conflict/GC tombstone(s)",
+                        removed,
+                        len(parsed.evict_cache_keys),
+                    )
+            except Exception:
+                LOG.warning("Failed to apply Master cache evictions", exc_info=True)
+        if parsed.cache_eviction_cursor > evict_cursor:
+            self._cache_eviction_cursor = parsed.cache_eviction_cursor
+            self.cache.set_eviction_cursor(parsed.cache_eviction_cursor)
         if self._current_job and self._current_job.job_id in parsed.cancel_jobs:
             LOG.warning("Master cancelled active job %s", self._current_job.job_id)
             if self._current_cancel is not None:

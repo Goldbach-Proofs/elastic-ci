@@ -593,6 +593,18 @@ class MasterRuntime:
         trust: TrustLevel = TrustLevel.TRUSTED,
     ) -> list[PresignedGrant]:
         is_base_job = job_row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value
+        job_id = str(job_row.get("job_id") or "")
+        if job_id and verdict == Verdict.ACCEPTED and not is_base_job and artifacts:
+            # Record provenance of newly-produced artifacts before issuing grants (even when remote_sync
+            # is disabled) so a subsequent merge-train `conflict` can immediately evict dead local/OSS cache.
+            self.store.record_job_cache_artifacts(
+                job_id,
+                [
+                    (art.cache_key, art.kind, art.module, bool(art.is_dep_rebuild))
+                    for art in artifacts
+                    if art.kind != ArtifactKind.BASE_SNAPSHOT
+                ],
+            )
         if not is_base_job and not self.cfg.cache.remote_sync:
             return []
 
@@ -800,6 +812,42 @@ class MasterRuntime:
                 LOG.exception("Merge train error")
             await self._sleep(self.cfg.github_sync.merge_interval_s)
 
+    async def reclaim_conflict_job_cache(self, job_id: str) -> tuple[int, int]:
+        """Reclaim OSS/local dead-cache artifacts produced exclusively by a conflict job.
+
+        Returns `(deleted_remote_count, evicted_local_key_count)`.
+        """
+        storage_items, evicted_keys = self.store.reclaim_conflict_job_artifacts(job_id)
+        if not storage_items and not evicted_keys:
+            return 0, 0
+        deleted_remote = 0
+        freed_bytes = 0
+        if storage_items:
+            sem = asyncio.Semaphore(16)
+
+            async def _del_one(skey: str, sz: int) -> tuple[bool, int]:
+                async with sem:
+                    try:
+                        await self.storage.delete(skey)
+                        return True, sz
+                    except Exception as exc:
+                        LOG.warning("Failed deleting conflict cache object %s for job %s: %s", skey, job_id, exc)
+                        return False, 0
+
+            results = await asyncio.gather(*(_del_one(skey, sz) for skey, sz in storage_items))
+            for ok, sz in results:
+                if ok:
+                    deleted_remote += 1
+                    freed_bytes += sz
+        LOG.info(
+            "Reclaimed conflict dead-cache for job %s: local_evict_keys=%d remote_deleted=%d/%.1f MiB",
+            job_id,
+            len(evicted_keys),
+            deleted_remote,
+            freed_bytes / (1024 * 1024),
+        )
+        return deleted_remote, len(evicted_keys)
+
     async def run_merge_train_once(self) -> int:
         pending = self.store.list_pending_archives(limit=16)
         if not pending:
@@ -817,6 +865,7 @@ class MasterRuntime:
                 )
                 if updated:
                     self.enqueue_archived_event(updated)
+                    await self.reclaim_conflict_job_cache(job["job_id"])
         if not payloads:
             return 0
         outcomes = await self.repo.merge_batch(payloads)
@@ -834,6 +883,8 @@ class MasterRuntime:
                 self.enqueue_archived_event(updated)
             if st == ArchiveStatus.ARCHIVED:
                 archived_count += 1
+            elif st == ArchiveStatus.CONFLICT:
+                await self.reclaim_conflict_job_cache(out["job_id"])
         if archived_count:
             await asyncio.to_thread(self.repo.sync_and_scan)
         return archived_count

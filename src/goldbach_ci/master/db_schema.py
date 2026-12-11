@@ -159,6 +159,26 @@ CREATE TABLE IF NOT EXISTS cache_objects (
 );
 CREATE INDEX IF NOT EXISTS idx_cache_base ON cache_objects(base_snapshot_id, status);
 
+CREATE TABLE IF NOT EXISTS job_cache_artifacts (
+    job_id            TEXT NOT NULL,
+    cache_key         TEXT NOT NULL,
+    kind              TEXT NOT NULL,
+    module            TEXT NOT NULL DEFAULT '',
+    is_dep_rebuild    INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL,
+    PRIMARY KEY (job_id, cache_key, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_job_cache_artifacts_key ON job_cache_artifacts(cache_key, kind);
+
+CREATE TABLE IF NOT EXISTS cache_evictions (
+    seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+    cache_key         TEXT NOT NULL,
+    kind              TEXT NOT NULL DEFAULT '',
+    reason            TEXT NOT NULL DEFAULT 'conflict',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cache_evictions_created ON cache_evictions(created_at);
+
 CREATE TABLE IF NOT EXISTS web_outbox (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id          TEXT NOT NULL UNIQUE,

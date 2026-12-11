@@ -456,3 +456,98 @@ class SharedLocalCache:
                 _evict_from(protected_candidates)
 
             return evicted
+
+    def get_eviction_cursor(self) -> int:
+        """Read the shared cross-worker cache eviction cursor from disk."""
+        p = self.root / ".eviction_cursor"
+        try:
+            raw = p.read_text(encoding="ascii").strip()
+            return max(0, int(raw)) if raw else 0
+        except (OSError, ValueError):
+            return 0
+
+    def set_eviction_cursor(self, cursor: int) -> None:
+        """Monotonically persist the shared eviction cursor on disk."""
+        cur = max(int(cursor), self.get_eviction_cursor())
+        dst = self.root / ".eviction_cursor"
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=self.root, prefix=".evict-cur-")
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as fh:
+                    fh.write(f"{cur}\n")
+                if os.name == "posix":
+                    os.chmod(tmp_name, 0o644)
+                os.replace(tmp_name, dst)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+        except OSError:
+            pass
+
+    def evict_keys(self, cache_keys: Sequence[str]) -> int:
+        """Immediately remove specific revoked cache keys (`.olean`, `.leck.tar.gz`, and unshared Leck files).
+
+        Used when Master marks a submission `conflict` so dead artifacts never linger in local cache.
+        Refchecks remaining `leck/installed/*.json` markers before deleting any `leck/objects/*` or
+        `leck/records/*` file so shared Leck blobs needed by another valid module are never touched.
+        """
+        unique_keys = [k.strip() for k in dict.fromkeys(cache_keys) if k and k.strip()]
+        if not unique_keys:
+            return 0
+
+        removed = 0
+        candidate_leck_rels: set[str] = set()
+        for ckey in unique_keys:
+            for kind in (ArtifactKind.OLEAN, ArtifactKind.LECK_RECORD):
+                p = self.path_for(kind, ckey)
+                try:
+                    p.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+            marker = self.leck_installed_marker_path(ckey)
+            if marker.is_file() and not marker.is_symlink():
+                try:
+                    data = json.loads(marker.read_text(encoding="utf-8"))
+                    files = data.get("files") if isinstance(data, dict) else None
+                    if isinstance(files, list):
+                        for rel in files:
+                            if isinstance(rel, str) and "/" in rel and ".." not in rel.split("/"):
+                                candidate_leck_rels.add(rel)
+                except Exception:
+                    pass
+                try:
+                    marker.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+
+        if candidate_leck_rels:
+            still_referenced: set[str] = set()
+            if self.leck_installed_dir.is_dir():
+                for other_marker in self.leck_installed_dir.iterdir():
+                    if not other_marker.is_file() or other_marker.name.startswith(".") or not other_marker.name.endswith(".json"):
+                        continue
+                    try:
+                        data = json.loads(other_marker.read_text(encoding="utf-8"))
+                        files = data.get("files") if isinstance(data, dict) else None
+                        if isinstance(files, list):
+                            for rel in files:
+                                if isinstance(rel, str):
+                                    still_referenced.add(rel)
+                    except Exception:
+                        continue
+            for rel in candidate_leck_rels - still_referenced:
+                target = self.leck_dir / rel
+                try:
+                    target.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+        return removed

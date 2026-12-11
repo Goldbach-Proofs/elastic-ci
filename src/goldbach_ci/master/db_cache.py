@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..shared.protocol import (
@@ -59,6 +61,173 @@ class CacheAndOutboxMixin:
                 (cache_key, kind.value, module, base_snapshot_id, storage_key, size_bytes, sha256, utc_iso()),
             )
             self._conn.commit()
+
+    def record_job_cache_artifacts(
+        self,
+        job_id: str,
+        artifacts: Sequence[tuple[str, ArtifactKind, str, bool]],
+    ) -> int:
+        """Record newly-produced `(cache_key, kind, module, is_dep_rebuild)` provenance for a job.
+
+        Skips any `(cache_key, kind)` that was already `available` in `cache_objects` before this job
+        so a later conflicting submission can never claim ownership of a pre-existing `main` artifact.
+        """
+        if not job_id or not artifacts:
+            return 0
+        now_iso = utc_iso()
+        recorded = 0
+        with self._lock:
+            for cache_key, kind, module, is_dep_rebuild in artifacts:
+                if kind == ArtifactKind.BASE_SNAPSHOT:
+                    continue
+                existing = self._conn.execute(
+                    "SELECT 1 FROM cache_objects WHERE cache_key = ? AND kind = ? AND status = 'available'",
+                    (cache_key, kind.value),
+                ).fetchone()
+                if existing is not None:
+                    continue
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO job_cache_artifacts (
+                        job_id, cache_key, kind, module, is_dep_rebuild, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (job_id, cache_key, kind.value, module, 1 if is_dep_rebuild else 0, now_iso),
+                )
+                recorded += int(cur.rowcount or 0)
+            self._conn.commit()
+        return recorded
+
+    def is_cache_artifact_conflict_only(self, job_id: str, cache_key: str, kind: ArtifactKind) -> bool:
+        """Return True if `(cache_key, kind)` belongs only to conflict submission(s) and is not a dep rebuild."""
+        with self._lock:
+            own = self._conn.execute(
+                "SELECT is_dep_rebuild FROM job_cache_artifacts WHERE job_id = ? AND cache_key = ? AND kind = ?",
+                (job_id, cache_key, kind.value),
+            ).fetchone()
+            if own is None or int(own["is_dep_rebuild"]) != 0:
+                return False
+            other = self._conn.execute(
+                """
+                SELECT 1
+                FROM job_cache_artifacts jca
+                JOIN jobs j ON j.job_id = jca.job_id
+                WHERE jca.cache_key = ? AND jca.kind = ? AND jca.job_id != ?
+                  AND (jca.is_dep_rebuild = 1 OR j.archive_status != 'conflict')
+                LIMIT 1
+                """,
+                (cache_key, kind.value, job_id),
+            ).fetchone()
+            return other is None
+
+    def record_cache_eviction(self, cache_key: str, kind: str = "", *, reason: str = "conflict") -> int:
+        """Append a tombstone so workers evict `cache_key` from their host-local SharedLocalCache."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO cache_evictions (cache_key, kind, reason, created_at) VALUES (?, ?, ?, ?)",
+                (cache_key, kind, reason, utc_iso()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def reclaim_conflict_job_artifacts(self, job_id: str) -> tuple[list[tuple[str, int]], list[str]]:
+        """Mark conflict-exclusive cache artifacts as evicted and enqueue worker local-cache tombstones.
+
+        Never touches `is_dep_rebuild=1` items or any `(cache_key, kind)` also produced by another
+        non-conflict job (e.g. a winning archived proof sharing an identical helper module).
+        Returns `(storage_keys_and_sizes_to_delete, distinct_evicted_cache_keys)`.
+        """
+        now_iso = utc_iso()
+        storage_to_delete: list[tuple[str, int]] = []
+        evicted_keys: list[str] = []
+        seen_keys: set[str] = set()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT jca.cache_key, jca.kind
+                FROM job_cache_artifacts jca
+                WHERE jca.job_id = ?
+                  AND jca.is_dep_rebuild = 0
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM job_cache_artifacts other
+                      JOIN jobs oj ON oj.job_id = other.job_id
+                      WHERE other.cache_key = jca.cache_key
+                        AND other.kind = jca.kind
+                        AND other.job_id != jca.job_id
+                        AND (other.is_dep_rebuild = 1 OR oj.archive_status != 'conflict')
+                  )
+                """,
+                (job_id,),
+            ).fetchall()
+            if not rows:
+                return [], []
+
+            for r in rows:
+                ck = str(r["cache_key"])
+                kd = str(r["kind"])
+                co = self._conn.execute(
+                    "SELECT storage_key, size_bytes, status FROM cache_objects WHERE cache_key = ? AND kind = ?",
+                    (ck, kd),
+                ).fetchone()
+                if co is not None and co["status"] == "available":
+                    self._conn.execute(
+                        "UPDATE cache_objects SET status = 'evicted' WHERE cache_key = ? AND kind = ?",
+                        (ck, kd),
+                    )
+                    storage_to_delete.append((str(co["storage_key"]), int(co["size_bytes"] or 0)))
+                if ck not in seen_keys:
+                    seen_keys.add(ck)
+                    evicted_keys.append(ck)
+                    self._conn.execute(
+                        "INSERT INTO cache_evictions (cache_key, kind, reason, created_at) VALUES (?, ?, 'conflict', ?)",
+                        (ck, kd, now_iso),
+                    )
+            self._conn.commit()
+        return storage_to_delete, evicted_keys
+
+    def list_cache_evictions_since(self, cursor: int, *, limit: int = 500) -> tuple[list[str], int]:
+        """Return `(distinct_cache_keys, new_cursor)` for worker heartbeat local-cache eviction."""
+        with self._lock:
+            max_row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM cache_evictions").fetchone()
+            latest_seq = int(max_row["m"] if max_row else 0)
+            if latest_seq <= cursor:
+                return [], latest_seq
+            if cursor <= 0:
+                cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+                rows = self._conn.execute(
+                    """
+                    SELECT seq, cache_key FROM cache_evictions
+                    WHERE created_at >= ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (cutoff, limit),
+                ).fetchall()
+                if not rows:
+                    return [], latest_seq
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT seq, cache_key FROM cache_evictions
+                    WHERE seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (cursor, limit),
+                ).fetchall()
+            keys: list[str] = []
+            seen: set[str] = set()
+            new_cursor = cursor
+            for r in rows:
+                new_cursor = max(new_cursor, int(r["seq"]))
+                ck = str(r["cache_key"])
+                if ck and ck not in seen:
+                    seen.add(ck)
+                    keys.append(ck)
+            if len(rows) < limit:
+                new_cursor = max(new_cursor, latest_seq)
+            return keys, new_cursor
 
     # ── archive / merge train ─────────────────────────────────────────
 
