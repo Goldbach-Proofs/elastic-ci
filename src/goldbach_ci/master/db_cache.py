@@ -359,3 +359,67 @@ class CacheAndOutboxMixin:
                 (attempts, utc_iso(), f"dead_letter:{error}"[:1000], outbox_id),
             )
             self._conn.commit()
+
+    def prune_delivered_outbox(self, retention_days: int = 14) -> int:
+        """Delete already-delivered (or dead-lettered) outbox rows older than `retention_days`."""
+        if retention_days <= 0:
+            return 0
+        cutoff = utc_iso(datetime.now(UTC) - timedelta(days=retention_days))
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
+                (cutoff,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def prune_old_cache_evictions(self, retention_days: int = 30) -> int:
+        """Delete old cache eviction tombstones while preserving the latest seq so cursors never regress."""
+        if retention_days <= 0:
+            return 0
+        cutoff = utc_iso(datetime.now(UTC) - timedelta(days=retention_days))
+        with self._lock:
+            max_row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM cache_evictions").fetchone()
+            latest_seq = int(max_row["m"] if max_row else 0)
+            if latest_seq <= 1:
+                return 0
+            cur = self._conn.execute(
+                "DELETE FROM cache_evictions WHERE created_at < ? AND seq < ?",
+                (cutoff, latest_seq),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def list_expired_job_bundles(self, retention_days: int, *, limit: int = 200) -> list[tuple[str, str]]:
+        """Return `(job_id, bundle_key)` for terminal, non-pending-archive jobs past `bundle_retention_days`.
+
+        Strictly restricted to `bundles/%` submission archives; NEVER touches `artifacts/` (`.olean`/`.leck`).
+        """
+        if retention_days <= 0:
+            return []
+        cutoff = utc_iso(datetime.now(UTC) - timedelta(days=retention_days))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT job_id, bundle_key
+                FROM jobs
+                WHERE bundle_key IS NOT NULL
+                  AND bundle_key LIKE 'bundles/%'
+                  AND status IN ('accepted', 'rejected', 'error', 'cancelled')
+                  AND archive_status != 'pending'
+                  AND COALESCE(finished_at, created_at) < ?
+                ORDER BY COALESCE(finished_at, created_at) ASC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+            return [(str(r["job_id"]), str(r["bundle_key"])) for r in rows]
+
+    def clear_job_bundle_key(self, job_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE jobs SET bundle_key = NULL WHERE job_id = ?", (job_id,))
+            self._conn.commit()
+
+    def optimize_db(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA optimize")

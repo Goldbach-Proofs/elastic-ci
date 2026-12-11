@@ -927,11 +927,41 @@ class MasterRuntime:
                 pass
         return removed
 
+    async def prune_expired_bundles(self, *, batch_limit: int = 200) -> int:
+        """Delete expired submission `.tar.gz` bundles (`bundles/%`) past `bundle_retention_days`.
+
+        Only deletes terminal, non-pending-archive job bundles; never touches `artifacts/` (`.olean`/`.leck`).
+        """
+        if self.cfg.bundle_retention_days <= 0:
+            return 0
+        candidates = self.store.list_expired_job_bundles(self.cfg.bundle_retention_days, limit=batch_limit)
+        if not candidates:
+            return 0
+        removed = 0
+        for job_id, bundle_key in candidates:
+            if not bundle_key.startswith("bundles/"):
+                continue
+            try:
+                await self.storage.delete(bundle_key)
+                self.store.clear_job_bundle_key(job_id)
+                removed += 1
+            except Exception as exc:
+                LOG.warning("Failed pruning expired bundle %s for job %s: %s", bundle_key, job_id, exc)
+        return removed
+
     async def _hygiene_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.prune_expired_logs()
+                pruned_bundles = await self.prune_expired_bundles()
+                if pruned_bundles:
+                    LOG.info("Pruned %d expired submission bundle(s) (>%dd)", pruned_bundles, self.cfg.bundle_retention_days)
+                pruned_outbox = self.store.prune_delivered_outbox(14)
+                if pruned_outbox:
+                    LOG.info("Pruned %d delivered web_outbox row(s) (>14d)", pruned_outbox)
+                self.store.prune_old_cache_evictions(30)
                 self.store.prune_old_oss_traffic(90)
+                self.store.optimize_db()
                 pruned = await asyncio.to_thread(self.prune_unused_pins)
                 if pruned:
                     LOG.info("Pruned %d unused commit pin ref(s) from proof-repo mirror", pruned)
