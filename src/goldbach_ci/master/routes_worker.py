@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -375,11 +376,22 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         snap_id = master_store.get_kv("target_base_snapshot_id") or ""
         registered = 0
         failed: list[str] = []
-        for item in req.uploaded:
+        sem = asyncio.Semaphore(16)
+
+        async def _verify_item(item: Any) -> tuple[Any, str, str, bool]:
             mod_name = item.module or row["module"]
             skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)
-            exists, size = await master_storage.head(skey)
-            if not exists or size != item.size_bytes:
+            async with sem:
+                try:
+                    exists, size = await master_storage.head(skey)
+                except Exception as exc:
+                    LOG.warning("HEAD failed during cache-uploaded for %s (%s): %s", skey, job_id, exc)
+                    return item, mod_name, skey, False
+            return item, mod_name, skey, bool(exists and size == item.size_bytes)
+
+        results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))
+        for item, mod_name, skey, ok in results:
+            if not ok:
                 failed.append(item.cache_key)
                 continue
             master_store.register_cache_object(
