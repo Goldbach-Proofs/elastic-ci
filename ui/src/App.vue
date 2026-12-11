@@ -17,6 +17,7 @@ import {
   apiFetch,
   type AdminOverview,
   type AdminStorageTelemetry,
+  type AdminWorkloadAnalytics,
   type JobDetail,
   type JobListResp,
   type JobSummary,
@@ -94,6 +95,7 @@ const jobFilterBefore = ref(init.before);
 const jobSort = ref(init.sort);
 const tiers = ref<Record<string, { cpus: number; memory_mb: number }>>({});
 const storageTelemetry = ref<AdminStorageTelemetry | null>(null);
+const workloadAnalytics = ref<AdminWorkloadAnalytics | null>(null);
 const timeoutBoostPolicy = ref<TimeoutBoostPolicy | null>(null);
 const maintenanceStatus = ref<MaintenanceStatus | null>(null);
 const selectedJob = ref<JobDetail | null>(null);
@@ -197,6 +199,7 @@ async function refreshAll() {
       ]);
       overview.value = null;
       storageTelemetry.value = null;
+      workloadAnalytics.value = null;
       workers.value = ws;
       jobs.value = jl.items;
       jobsTotal.value = jl.total;
@@ -208,7 +211,7 @@ async function refreshAll() {
       tiers.value = pubTiers;
       return;
     }
-    const [ov, ws, jl, ts, tbPol, maint, stTelem] = await Promise.all([
+    const [ov, ws, jl, ts, tbPol, maint, stTelem, wlAna] = await Promise.all([
       apiFetch<AdminOverview>("/api/admin/v1/overview", adminToken.value),
       apiFetch<WorkerView[]>("/api/admin/v1/workers", adminToken.value),
       apiFetch<JobListResp>(buildJobsUrl(), adminToken.value),
@@ -216,6 +219,7 @@ async function refreshAll() {
       apiFetch<TimeoutBoostPolicy>("/api/admin/v1/policy/timeout-boost", adminToken.value).catch(() => null),
       apiFetch<MaintenanceStatus>("/api/admin/v1/maintenance", adminToken.value).catch(() => null),
       apiFetch<AdminStorageTelemetry>("/api/admin/v1/storage-telemetry", adminToken.value).catch(() => null),
+      apiFetch<AdminWorkloadAnalytics>("/api/admin/v1/workload-analytics", adminToken.value).catch(() => null),
     ]);
     overview.value = ov;
     workers.value = ws;
@@ -232,6 +236,9 @@ async function refreshAll() {
     if (stTelem) {
       storageTelemetry.value = stTelem;
     }
+    if (wlAna) {
+      workloadAnalytics.value = wlAna;
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
@@ -239,6 +246,7 @@ async function refreshAll() {
       sessionStorage.removeItem("gb_ci_admin_token");
       overview.value = null;
       storageTelemetry.value = null;
+      workloadAnalytics.value = null;
       timeoutBoostPolicy.value = null;
       selectedJob.value = null;
       if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") tab.value = "status";
@@ -289,6 +297,7 @@ function logoutAdmin() {
   sessionStorage.removeItem("gb_ci_admin_token");
   overview.value = null;
   storageTelemetry.value = null;
+  workloadAnalytics.value = null;
   timeoutBoostPolicy.value = null;
   selectedJob.value = null;
   if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
@@ -443,7 +452,7 @@ onUnmounted(() => {
           <ListChecks :size="15" />{{ authed ? "作业与日志" : "作业队列" }}
         </button>
         <button v-if="authed" class="tab" :class="{ active: tab === 'storage' }" @click="tab = 'storage'">
-          <HardDrive :size="15" />存储与 OSS
+          <HardDrive :size="15" />管理监控
         </button>
         <button v-if="authed" class="tab" :class="{ active: tab === 'policy' }" @click="tab = 'policy'">
           <Sliders :size="15" />策略配置
@@ -547,9 +556,11 @@ onUnmounted(() => {
       v-else-if="tab === 'storage'"
       :authed="authed"
       :telemetry="storageTelemetry"
+      :workload="workloadAnalytics"
       :refreshing="refreshing"
       @open-login="openLoginModal"
       @refresh="refreshAll"
+      @open-job="openJob"
     />
 
     <PolicyTab

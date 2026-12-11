@@ -604,6 +604,10 @@ class PublicStatusResponse(BaseModel):
     jobs_24h_error: int
     median_total_ms_24h: int | None = None
     p95_total_ms_24h: int | None = None
+    worker_hours_24h: float = 0.0
+    heavy_jobs_24h_count: int = 0
+    heavy_jobs_24h_hours: float = 0.0
+    regular_median_ms_24h: int | None = None
     cache_hits_24h: int = 0
     cache_misses_24h: int = 0
     cache_hit_rate_24h: float | None = None
@@ -721,6 +725,68 @@ class AdminStorageTelemetryResponse(BaseModel):
     by_category_24h: list[OssTrafficCategoryStats] = Field(default_factory=list)
     by_source_24h: list[OssTrafficSourceStats] = Field(default_factory=list)
     telemetry_started_at: str | None = None
+    updated_at: datetime
+
+
+class StageComputeBreakdown(BaseModel):
+    total_worker_hours: float = 0.0
+    compile_hours: float = 0.0
+    replay_hours: float = 0.0
+    dep_compile_hours: float = 0.0
+    dep_compile_jobs: int = 0
+    cache_fetch_hours: float = 0.0
+    other_hours: float = 0.0
+
+
+class DurationBinStats(BaseModel):
+    label: str
+    jobs: int = 0
+    worker_hours: float = 0.0
+    compile_hours: float = 0.0
+    replay_hours: float = 0.0
+    dep_hours: float = 0.0
+    other_hours: float = 0.0
+
+
+class WorkloadClassStats(BaseModel):
+    key: str
+    label: str
+    jobs: int = 0
+    worker_hours: float = 0.0
+    worker_hours_share: float = 0.0
+    p50_ms: int | None = None
+    p90_ms: int | None = None
+    max_ms: int | None = None
+    compile_hours: float = 0.0
+    replay_hours: float = 0.0
+    peak_mem_p90_mb: float | None = None
+    peak_mem_max_mb: float | None = None
+
+
+class WorkloadScatterPoint(BaseModel):
+    job_id: str
+    task_id: str
+    kind: str
+    verdict: str
+    error_code: str | None = None
+    file_count: int = 0
+    total_ms: int
+    compile_ms: int = 0
+    leck_replay_ms: int = 0
+    peak_mem_mb: float = 0.0
+    submitter: str = ""
+    finished_at: str | None = None
+
+
+class AdminWorkloadAnalyticsResponse(BaseModel):
+    total_jobs_24h: int = 0
+    total_worker_hours_24h: float = 0.0
+    stage_compute_24h: StageComputeBreakdown = Field(default_factory=StageComputeBreakdown)
+    duration_bins_24h: list[DurationBinStats] = Field(default_factory=list)
+    workload_classes_24h: list[WorkloadClassStats] = Field(default_factory=list)
+    scatter_points_24h: list[WorkloadScatterPoint] = Field(default_factory=list)
+    scatter_total_jobs: int = 0
+    scatter_sampled_fast_count: int = 0
     updated_at: datetime
 
 

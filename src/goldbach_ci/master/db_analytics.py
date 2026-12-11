@@ -12,6 +12,8 @@ from ..shared.config import MasterConfig
 from ..shared.protocol import (
     AdminOverviewResponse,
     AdminStorageTelemetryResponse,
+    AdminWorkloadAnalyticsResponse,
+    DurationBinStats,
     ErrorCountItem,
     HostHistoryPoint,
     HostTelemetryView,
@@ -26,7 +28,10 @@ from ..shared.protocol import (
     OssTrafficWindowSummary,
     PublicStatusResponse,
     PublicTierSummary,
+    StageComputeBreakdown,
     StageLatencySummary,
+    WorkloadClassStats,
+    WorkloadScatterPoint,
 )
 from .db_schema import (
     utc_iso,
@@ -658,6 +663,14 @@ class AnalyticsMixin:
         vmap = {r["verdict"]: int(r["cnt"]) for r in recent_verdicts}
         med = self._percentile(durations, 0.50)
         p95 = self._percentile(durations, 0.95)
+        heavy_ms_threshold = 600_000  # >= 10m
+        total_ms_sum = sum(durations)
+        worker_hours_24h = round(total_ms_sum / 3_600_000.0, 2)
+        heavy_durs = [d for d in durations if d >= heavy_ms_threshold]
+        regular_durs = [d for d in durations if d < heavy_ms_threshold]
+        heavy_jobs_24h_count = len(heavy_durs)
+        heavy_jobs_24h_hours = round(sum(heavy_durs) / 3_600_000.0, 2)
+        regular_median_ms_24h = self._percentile(regular_durs, 0.50)
         pool_cnt = int(cache_pool_row["cnt"]) if cache_pool_row else 0
         pool_gb = round(int(cache_pool_row["total_bytes"]) / (1024**3), 2) if cache_pool_row else 0.0
 
@@ -675,6 +688,10 @@ class AnalyticsMixin:
             jobs_24h_error=vmap.get("error", 0),
             median_total_ms_24h=med,
             p95_total_ms_24h=p95,
+            worker_hours_24h=worker_hours_24h,
+            heavy_jobs_24h_count=heavy_jobs_24h_count,
+            heavy_jobs_24h_hours=heavy_jobs_24h_hours,
+            regular_median_ms_24h=regular_median_ms_24h,
             cache_hits_24h=cache_hits_24h,
             cache_misses_24h=cache_misses_24h,
             cache_hit_rate_24h=cache_hit_rate,
@@ -690,3 +707,206 @@ class AnalyticsMixin:
                 **base_kwargs, outbox_pending=outbox_pending, archive_pending=archive_pending
             )
         return PublicStatusResponse(**base_kwargs)
+
+    def build_admin_workload_analytics(self, *, hours: int = 24) -> AdminWorkloadAnalyticsResponse:
+        """Build heavy-tail-aware 24h workload profiling for the admin monitoring panel."""
+        now = utc_now()
+        cutoff = utc_iso(now - timedelta(hours=max(1, hours)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT m.job_id, m.verdict, m.cache_fetch_ms, m.dep_compile_ms,
+                       m.compile_ms, m.leck_replay_ms, m.total_ms, m.file_count,
+                       m.peak_mem_mb, m.recorded_at,
+                       j.task_id, j.kind, j.error_code, j.submitter, j.finished_at
+                FROM job_metrics m
+                LEFT JOIN jobs j ON j.job_id = m.job_id
+                WHERE m.recorded_at >= ?
+                ORDER BY m.recorded_at ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        ms_per_h = 3_600_000.0
+        bin_defs: list[tuple[str, int | None]] = [
+            ("<10s", 10_000),
+            ("10-30s", 30_000),
+            ("30s-2m", 120_000),
+            ("2-10m", 600_000),
+            ("10-30m", 1_800_000),
+            ("30m-2h", 7_200_000),
+            ("≥2h", None),
+        ]
+        bin_acc: list[dict[str, float]] = [
+            {"jobs": 0, "tot": 0.0, "comp": 0.0, "rep": 0.0, "dep": 0.0, "oth": 0.0} for _ in bin_defs
+        ]
+
+        class_defs: list[tuple[str, str]] = [
+            ("statement", "题面检查 (statement)"),
+            ("small_proof", "常规小证明 (≤2f 且 <1m)"),
+            ("medium_proof", "中型证明 (1–10m)"),
+            ("heavy_cert", "重型大证书 (≥10m)"),
+        ]
+        class_acc: dict[str, dict[str, Any]] = {
+            k: {"durs": [], "mems": [], "tot_ms": 0, "comp_ms": 0, "rep_ms": 0} for k, _ in class_defs
+        }
+
+        tot_ms_all = 0
+        comp_ms_all = 0
+        rep_ms_all = 0
+        dep_ms_all = 0
+        dep_jobs = 0
+        fetch_ms_all = 0
+        other_ms_all = 0
+
+        important_pts: list[WorkloadScatterPoint] = []
+        fast_pts: list[WorkloadScatterPoint] = []
+
+        for r in rows:
+            t_ms = max(0, int(r["total_ms"] or 0))
+            c_ms = max(0, int(r["compile_ms"] or 0))
+            rp_ms = max(0, int(r["leck_replay_ms"] or 0))
+            d_ms = max(0, int(r["dep_compile_ms"] or 0))
+            f_ms = max(0, int(r["cache_fetch_ms"] or 0))
+            p_mem = max(0.0, float(r["peak_mem_mb"] or 0.0))
+            f_cnt = max(0, int(r["file_count"] or 0))
+            kind = str(r["kind"] or "verify_proof")
+            verdict = str(r["verdict"] or "error")
+
+            # Clamp accounted stage sum to t_ms so stacked breakdown never exceeds 100%
+            stage_sum = c_ms + rp_ms + d_ms + f_ms
+            oth_ms = max(0, t_ms - stage_sum)
+
+            tot_ms_all += t_ms
+            comp_ms_all += c_ms
+            rep_ms_all += rp_ms
+            dep_ms_all += d_ms
+            if d_ms > 0:
+                dep_jobs += 1
+            fetch_ms_all += f_ms
+            other_ms_all += oth_ms
+
+            # Duration bin
+            b_idx = len(bin_defs) - 1
+            for idx, (_, upper) in enumerate(bin_defs):
+                if upper is None or t_ms < upper:
+                    b_idx = idx
+                    break
+            ba = bin_acc[b_idx]
+            ba["jobs"] += 1
+            ba["tot"] += t_ms
+            ba["comp"] += c_ms
+            ba["rep"] += rp_ms
+            ba["dep"] += d_ms
+            ba["oth"] += f_ms + oth_ms
+
+            # Workload class
+            if kind == "check_statement":
+                ck = "statement"
+            elif t_ms >= 600_000:
+                ck = "heavy_cert"
+            elif f_cnt <= 2 and t_ms < 60_000:
+                ck = "small_proof"
+            else:
+                ck = "medium_proof"
+            ca = class_acc[ck]
+            if t_ms > 0:
+                ca["durs"].append(t_ms)
+            if p_mem > 0:
+                ca["mems"].append(p_mem)
+            ca["tot_ms"] += t_ms
+            ca["comp_ms"] += c_ms
+            ca["rep_ms"] += rp_ms
+
+            if t_ms > 0:
+                pt = WorkloadScatterPoint(
+                    job_id=str(r["job_id"]),
+                    task_id=str(r["task_id"] or ""),
+                    kind=kind,
+                    verdict=verdict,
+                    error_code=str(r["error_code"]) if r["error_code"] else None,
+                    file_count=f_cnt,
+                    total_ms=t_ms,
+                    compile_ms=c_ms,
+                    leck_replay_ms=rp_ms,
+                    peak_mem_mb=round(p_mem, 1),
+                    submitter=str(r["submitter"] or ""),
+                    finished_at=str(r["finished_at"] or r["recorded_at"] or ""),
+                )
+                # Preserve 100% of heavy/medium/high-RAM/non-accepted points; downsample dense fast accepted cloud
+                if t_ms >= 30_000 or p_mem >= 4096.0 or verdict != "accepted":
+                    important_pts.append(pt)
+                else:
+                    fast_pts.append(pt)
+
+        # Deterministic uniform sample of fast accepted cloud (up to 450 pts) to keep payload & canvas snappy
+        max_fast = 450
+        if len(fast_pts) > max_fast:
+            step = len(fast_pts) / max_fast
+            sampled_fast = [fast_pts[int(i * step)] for i in range(max_fast)]
+        else:
+            sampled_fast = fast_pts
+        # Cap extreme pathological bursts of important_pts (keep longest/heaviest first)
+        if len(important_pts) > 1500:
+            important_pts = sorted(important_pts, key=lambda p: (p.total_ms, p.peak_mem_mb), reverse=True)[:1500]
+        scatter_pts = [*sampled_fast, *important_pts]
+
+        total_hours = round(tot_ms_all / ms_per_h, 2)
+        stage_compute = StageComputeBreakdown(
+            total_worker_hours=total_hours,
+            compile_hours=round(comp_ms_all / ms_per_h, 2),
+            replay_hours=round(rep_ms_all / ms_per_h, 2),
+            dep_compile_hours=round(dep_ms_all / ms_per_h, 2),
+            dep_compile_jobs=dep_jobs,
+            cache_fetch_hours=round(fetch_ms_all / ms_per_h, 2),
+            other_hours=round(other_ms_all / ms_per_h, 2),
+        )
+
+        duration_bins = [
+            DurationBinStats(
+                label=label,
+                jobs=int(ba["jobs"]),
+                worker_hours=round(ba["tot"] / ms_per_h, 2),
+                compile_hours=round(ba["comp"] / ms_per_h, 2),
+                replay_hours=round(ba["rep"] / ms_per_h, 2),
+                dep_hours=round(ba["dep"] / ms_per_h, 2),
+                other_hours=round(ba["oth"] / ms_per_h, 2),
+            )
+            for (label, _), ba in zip(bin_defs, bin_acc, strict=True)
+        ]
+
+        workload_classes: list[WorkloadClassStats] = []
+        for ck, label in class_defs:
+            ca = class_acc[ck]
+            durs = sorted(ca["durs"])
+            mems = sorted(ca["mems"])
+            wh = round(ca["tot_ms"] / ms_per_h, 2)
+            share = round(ca["tot_ms"] / tot_ms_all, 4) if tot_ms_all > 0 else 0.0
+            workload_classes.append(
+                WorkloadClassStats(
+                    key=ck,
+                    label=label,
+                    jobs=len(durs),
+                    worker_hours=wh,
+                    worker_hours_share=share,
+                    p50_ms=self._percentile(durs, 0.50),
+                    p90_ms=self._percentile(durs, 0.90),
+                    max_ms=durs[-1] if durs else None,
+                    compile_hours=round(ca["comp_ms"] / ms_per_h, 2),
+                    replay_hours=round(ca["rep_ms"] / ms_per_h, 2),
+                    peak_mem_p90_mb=self._percentile_f(mems, 0.90),
+                    peak_mem_max_mb=round(mems[-1], 1) if mems else None,
+                )
+            )
+
+        return AdminWorkloadAnalyticsResponse(
+            total_jobs_24h=len(rows),
+            total_worker_hours_24h=total_hours,
+            stage_compute_24h=stage_compute,
+            duration_bins_24h=duration_bins,
+            workload_classes_24h=workload_classes,
+            scatter_points_24h=scatter_pts,
+            scatter_total_jobs=len(important_pts) + len(fast_pts),
+            scatter_sampled_fast_count=len(sampled_fast),
+            updated_at=now,
+        )

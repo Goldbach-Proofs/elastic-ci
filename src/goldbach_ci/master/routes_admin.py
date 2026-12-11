@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from ..shared.protocol import (
     AdminOverviewResponse,
     AdminStorageTelemetryResponse,
+    AdminWorkloadAnalyticsResponse,
     BaseSnapshotRefreshRequest,
     IssueTokenRequest,
     IssueTokenResponse,
@@ -278,5 +279,13 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
     )
     async def admin_storage_telemetry() -> AdminStorageTelemetryResponse:
         return master_store.build_admin_storage_telemetry(cfg)
+
+    @router.get(
+        "/api/admin/v1/workload-analytics",
+        dependencies=[Depends(require_admin)],
+        response_model=AdminWorkloadAnalyticsResponse,
+    )
+    async def admin_workload_analytics() -> AdminWorkloadAnalyticsResponse:
+        return master_store.build_admin_workload_analytics(hours=24)
 
     return router

@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.3.1 & public status includes high-signal analytics
+        # 1. Version aligned to 4.4.0 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.3.1"
-        assert __version__ == "4.3.1"
+        assert body["service_version"] == "4.4.0"
+        assert __version__ == "4.4.0"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -1120,3 +1120,90 @@ async def test_hygiene_bundle_gc_outbox_prune_and_leck_saved_bytes(tmp_path: Pat
     cache.mark_leck_bundle_installed(ck_legacy, [obj_rel])
     assert cache.check_leck_bundle_installed(ck_legacy) == (True, 0)
     assert ArtifactKind.LECK_RECORD.value == "leck_record"
+
+
+@pytest.mark.asyncio
+async def test_admin_workload_analytics_and_public_worker_hours(tmp_path: Path) -> None:
+    """Verify public status exposes concise worker-hours summary while deep #2/#3/#4 profiling is strictly admin-only."""
+    from datetime import UTC, datetime
+
+    cfg = MasterConfig(
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+        jwt_secret="workload-analytics-secret-32-bytes",
+        admin_token="workload-admin-tok",
+        web_token="workload-web-tok",
+        public_url="http://testserver",
+    )
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    # Seed 3 distinct workload classes: statement (5s), small proof (20s), heavy cert (3600s = 1.0h, 64 GiB)
+    store = app.state.store
+    with store._lock:
+        for jid, tid, kind, verdict, fc, tot_ms, cmp_ms, rep_ms, dep_ms, mem_mb in (
+            ("j_stmt", "L-stmt-1", "check_statement", "accepted", 1, 5_000, 0, 4_500, 0, 1024.0),
+            ("j_small", "L-small-1", "verify_proof", "accepted", 1, 20_000, 12_000, 7_000, 0, 2048.0),
+            ("j_heavy", "L-cut-heavy", "verify_proof", "rejected", 128, 3_600_000, 2_700_000, 800_000, 50_000, 65536.0),
+        ):
+            store._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, task_id, kind, tier, module, submitted_at, file_count,
+                    status, phase, verdict, submitter, created_at, finished_at
+                ) VALUES (?, ?, ?, 'grh', 'M', ?, ?, ?, 'completed', ?, 'alice', ?, ?)
+                """,
+                (jid, tid, kind, now_iso, fc, verdict, verdict, now_iso, now_iso),
+            )
+            store._conn.execute(
+                """
+                INSERT INTO job_metrics (
+                    job_id, attempt, worker_id, tier, verdict, cache_fetch_ms, dep_compile_ms,
+                    compile_ms, leck_replay_ms, total_ms, file_count, peak_mem_mb, recorded_at
+                ) VALUES (?, 1, 'grh-1', 'grh', ?, 500, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (jid, verdict, dep_ms, cmp_ms, rep_ms, tot_ms, fc, mem_mb, now_iso),
+            )
+        store._conn.commit()
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Public status has worker_hours summary (#1), NOT deep scatter/bins
+        pub = (await client.get("/api/public/v1/status")).json()
+        assert pub["worker_hours_24h"] == 1.01
+        assert pub["heavy_jobs_24h_count"] == 1
+        assert pub["heavy_jobs_24h_hours"] == 1.0
+        assert pub["regular_median_ms_24h"] in (5_000, 20_000)
+        assert "scatter_points_24h" not in pub
+        assert "duration_bins_24h" not in pub
+
+        # 2. Admin endpoint rejects unauthenticated requests
+        unauth = await client.get("/api/admin/v1/workload-analytics")
+        assert unauth.status_code == 401
+
+        # 3. Admin endpoint returns full #2/#3/#4 profiling
+        res = await client.get(
+            "/api/admin/v1/workload-analytics",
+            headers={"Authorization": "Bearer workload-admin-tok"},
+        )
+        assert res.status_code == 200
+        wl = res.json()
+        assert wl["total_jobs_24h"] == 3
+        assert wl["total_worker_hours_24h"] == 1.01
+        assert wl["stage_compute_24h"]["dep_compile_jobs"] == 1
+        assert len(wl["duration_bins_24h"]) == 7
+
+        classes = {c["key"]: c for c in wl["workload_classes_24h"]}
+        assert classes["statement"]["jobs"] == 1
+        assert classes["small_proof"]["jobs"] == 1
+        assert classes["heavy_cert"]["jobs"] == 1
+        assert classes["heavy_cert"]["worker_hours_share"] > 0.98
+        assert classes["heavy_cert"]["peak_mem_max_mb"] == 65536.0
+
+        pts = {p["job_id"]: p for p in wl["scatter_points_24h"]}
+        assert "j_heavy" in pts
+        assert pts["j_heavy"]["verdict"] == "rejected"
+        assert pts["j_heavy"]["peak_mem_mb"] == 65536.0
