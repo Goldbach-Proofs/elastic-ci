@@ -196,3 +196,139 @@ def test_leck_runner_rejects_oom_on_final_rung(tmp_path: Path) -> None:
     assert out.error_code == "oom_killed"
     assert out.backoff_steps == 0
     assert len(sb.calls) == 1
+
+
+def test_leck_progress_tracker_formats_per_module_logs_and_in_flight() -> None:
+    """Progress tracker folds cached reused deps, logs per-module breakdown + RSS/mem, and tracks in-flight modules."""
+    from goldbach_ci.worker.leck_runner import (
+        LECK_PROGRESS_PREFIX,
+        _LeckProgressTracker,
+        strip_leck_progress_lines,
+    )
+    from goldbach_ci.worker.sandbox import LiveSandboxUsage
+
+    class _FakeLiveSandbox:
+        def get_live_usage_detail(self) -> LiveSandboxUsage:
+            return LiveSandboxUsage(
+                cpu_cores=2.0,
+                mem_mb=18.4 * 1024,
+                ram_mb=14.2 * 1024,
+                swap_mb=4.2 * 1024,
+                peak_mem_mb=20.0 * 1024,
+                active_count=1,
+            )
+
+    logs: list[str] = []
+    stages: list[str] = []
+    tracker = _LeckProgressTracker(
+        eff_j=4,
+        eff_t=1,
+        expected_replay_total=2,
+        log_fn=logs.append,
+        stage_fn=stages.append,
+        sandbox=_FakeLiveSandbox(),  # type: ignore[arg-type]
+    )
+
+    # 3 cached deps reused -> folded silently until first real replay starts
+    for idx in range(3):
+        tracker.handle_stderr_line(
+            LECK_PROGRESS_PREFIX
+            + json.dumps({"event": "module_done", "module": f"Conjectures.Dep{idx}", "state": "reused", "duration_ms": 1})
+        )
+    assert logs == []
+
+    # First submission module starts & finishes
+    tracker.handle_stderr_line(
+        LECK_PROGRESS_PREFIX
+        + json.dumps(
+            {
+                "event": "module_start",
+                "lane": 0,
+                "module": "Conjectures.Cuts.Orb01",
+                "target": False,
+                "olean_bytes": 18 * 1024 * 1024,
+            }
+        )
+    )
+    assert len(logs) == 1 and "Reused 3 cached dependency modules" in logs[0]
+    assert "Conjectures.Cuts.Orb01" in tracker.format_in_flight()
+
+    tracker.handle_stderr_line(
+        LECK_PROGRESS_PREFIX
+        + json.dumps(
+            {
+                "event": "module_done",
+                "lane": 0,
+                "module": "Conjectures.Cuts.Orb01",
+                "target": False,
+                "state": "replayed",
+                "duration_ms": 14820,
+                "restore_ms": 310,
+                "read_ms": 40,
+                "replay_ms": 14350,
+                "save_ms": 160,
+                "declarations": 42,
+                "olean_bytes": 18 * 1024 * 1024,
+                "worker_rss_bytes": int(6.82 * 1024**3),
+            }
+        )
+    )
+    assert len(logs) == 2
+    assert "[LECK 1/2] OK   Conjectures.Cuts.Orb01  (4j/1t)" in logs[1]
+    assert "wall=14.82s (imp=0.31s kernel=14.35s save=0.16s)" in logs[1]
+    assert "decls=42" in logs[1]
+    assert "olean=18.00MiB" in logs[1]
+    assert "rss=6.82GiB" in logs[1]
+    assert "ram=14.20+zram=4.20" in logs[1]
+    assert stages[-1] == "replaying 1/2 (4j/1t) · Orb01"
+    assert tracker.format_in_flight() == ""
+
+    # Second module starts and stays in-flight (simulating timeout/OOM)
+    tracker.handle_stderr_line(
+        LECK_PROGRESS_PREFIX
+        + json.dumps(
+            {
+                "event": "module_start",
+                "lane": 1,
+                "module": "Conjectures.Cuts.Orb02",
+                "target": True,
+                "olean_bytes": 120 * 1024 * 1024,
+            }
+        )
+    )
+    assert "Conjectures.Cuts.Orb02" in tracker.format_in_flight()
+    assert "120.0MiB" in tracker.format_in_flight()
+
+    # strip_leck_progress_lines preserves real stderr while dropping progress lines
+    cleaned = strip_leck_progress_lines(f"{LECK_PROGRESS_PREFIX}{{\"event\":\"plan\"}}\nactual error line\n")
+    assert cleaned == "actual error line"
+
+
+def test_sandbox_streams_stderr_lines_and_large_stdout(tmp_path: Path) -> None:
+    """SandboxRunner.run() streams stderr line-by-line without failing on >64 KiB single-line stdout."""
+    import sys
+
+    from goldbach_ci.worker.sandbox import SandboxRunner
+
+    sb = SandboxRunner(mode="subprocess")
+    seen: list[str] = []
+    script = (
+        "import sys; "
+        "sys.stderr.write('@leck-progress {\"event\":\"plan\"}\\n'); sys.stderr.flush(); "
+        "sys.stderr.write('@leck-progress {\"event\":\"module_done\"}\\n'); sys.stderr.flush(); "
+        "sys.stdout.write('{\"big\":\"' + ('x' * 150000) + '\"}\\n'); sys.stdout.flush()"
+    )
+    res = asyncio.run(
+        sb.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env={},
+            limits=ResourceLimits(cpus=1.0, memory_mb=1024, compile_timeout_s=60, replay_timeout_s=60),
+            timeout_s=10.0,
+            on_stderr_line=seen.append,
+        )
+    )
+    assert res.returncode == 0
+    assert len(seen) == 2
+    assert seen[0].startswith("@leck-progress ")
+    assert len(res.stdout) > 150000

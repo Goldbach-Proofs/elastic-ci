@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -41,6 +42,160 @@ _LECK_ALLOC_OOM_RE = re.compile(
     r"std::bad_alloc|out of memory|cannot allocate memory|memory exhausted|killed by signal 9|sigkill",
     re.IGNORECASE,
 )
+
+LECK_PROGRESS_PREFIX = "@leck-progress "
+
+_PROGRESS_SUPPORT_CACHE: dict[tuple[str, int], bool] = {}
+
+
+def supports_leck_progress_jsonl(leck_bin: str) -> bool:
+    """Return True if the installed `leck` binary accepts `match --progress jsonl` (cached by path+mtime)."""
+    resolved = _resolve_binary_path(leck_bin)
+    if resolved is None:
+        return False
+    sig = _leck_binary_signature(str(resolved))
+    cached = _PROGRESS_SUPPORT_CACHE.get(sig)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        proc = subprocess.run(
+            [str(resolved), "match", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        supported = "--progress" in (proc.stdout or "")
+    except Exception:
+        supported = False
+    _PROGRESS_SUPPORT_CACHE[sig] = supported
+    return supported
+
+
+def strip_leck_progress_lines(stderr: str) -> str:
+    """Remove structured `@leck-progress ` telemetry lines so error diagnostics stay clean."""
+    if not stderr or LECK_PROGRESS_PREFIX not in stderr:
+        return stderr
+    return "\n".join(line for line in stderr.splitlines() if not line.startswith(LECK_PROGRESS_PREFIX))
+
+
+class _LeckProgressTracker:
+    """Streams per-module Leck replay logs & live stage updates from `@leck-progress ` JSONL stderr lines."""
+
+    def __init__(
+        self,
+        *,
+        eff_j: int,
+        eff_t: int,
+        expected_replay_total: int,
+        log_fn: Callable[[str], None],
+        stage_fn: Callable[[str], None] | None,
+        sandbox: SandboxRunner,
+    ) -> None:
+        self.eff_j = eff_j
+        self.eff_t = eff_t
+        self.expected_replay_total = max(1, int(expected_replay_total))
+        self.log_fn = log_fn
+        self.stage_fn = stage_fn
+        self.sandbox = sandbox
+        self.reused_count = 0
+        self.reused_flushed = False
+        self.replayed_done = 0
+        self.in_flight: dict[str, tuple[float, int]] = {}
+
+    def _flush_reused(self) -> None:
+        if self.reused_count > 0 and not self.reused_flushed:
+            self.reused_flushed = True
+            self.log_fn(
+                f"[LECK] Reused {self.reused_count} cached dependency modules ({self.eff_j}j/{self.eff_t}t)"
+            )
+
+    def handle_stderr_line(self, line: str) -> None:
+        if not line.startswith(LECK_PROGRESS_PREFIX):
+            return
+        try:
+            ev = json.loads(line[len(LECK_PROGRESS_PREFIX) :])
+        except (ValueError, TypeError):
+            return
+        if not isinstance(ev, dict):
+            return
+        kind = str(ev.get("event") or "")
+        if kind == "module_start":
+            mod = str(ev.get("module") or "")
+            if not mod:
+                return
+            self._flush_reused()
+            self.in_flight[mod] = (time.monotonic(), int(ev.get("olean_bytes") or 0))
+            return
+        if kind != "module_done":
+            return
+
+        mod = str(ev.get("module") or "")
+        if not mod:
+            return
+        self.in_flight.pop(mod, None)
+        state = str(ev.get("state") or "")
+        if state == "reused":
+            self.reused_count += 1
+            return
+
+        self._flush_reused()
+        self.replayed_done += 1
+        disp_total = max(self.expected_replay_total, self.replayed_done)
+        dur_ms = int(ev.get("duration_ms") or 0)
+        wall_s = dur_ms / 1000.0
+        restore_ms = ev.get("restore_ms")
+        replay_ms = ev.get("replay_ms")
+        save_ms = ev.get("save_ms")
+        breakdown = ""
+        if restore_ms is not None and replay_ms is not None:
+            breakdown = (
+                f" (imp={int(restore_ms) / 1000:.2f}s "
+                f"kernel={int(replay_ms) / 1000:.2f}s "
+                f"save={int(save_ms or 0) / 1000:.2f}s)"
+            )
+        decls = ev.get("declarations")
+        decls_part = f"  decls={int(decls)}" if decls is not None else ""
+        olean_bytes = int(ev.get("olean_bytes") or 0)
+        olean_part = f"  olean={olean_bytes / (1024 * 1024):.2f}MiB" if olean_bytes > 0 else ""
+        rss_bytes = ev.get("worker_rss_bytes")
+        rss_part = f"  rss={int(rss_bytes) / (1024**3):.2f}GiB" if rss_bytes else ""
+        mem_part = ""
+        try:
+            u = self.sandbox.get_live_usage_detail()
+            if u.mem_mb > 0:
+                mem_part = f"  mem={format_mem_peak(u.mem_mb, u.ram_mb, u.swap_mb)}"
+        except Exception:
+            pass
+
+        if state == "replayed":
+            self.log_fn(
+                f"[LECK {self.replayed_done}/{disp_total}] OK   {mod}  ({self.eff_j}j/{self.eff_t}t)  "
+                f"wall={wall_s:.2f}s{breakdown}{decls_part}{olean_part}{rss_part}{mem_part}"
+            )
+        else:
+            reason = str(ev.get("reason") or "").strip()
+            reason_part = f": {reason[:240]}" if reason else ""
+            self.log_fn(
+                f"[LECK {self.replayed_done}/{disp_total}] FAIL {mod} ({state}, {self.eff_j}j/{self.eff_t}t)  "
+                f"wall={wall_s:.2f}s{rss_part}{mem_part}{reason_part}"
+            )
+        if self.stage_fn is not None:
+            short = mod.rsplit(".", 1)[-1]
+            self.stage_fn(f"replaying {self.replayed_done}/{disp_total} ({self.eff_j}j/{self.eff_t}t) · {short}")
+
+    def format_in_flight(self) -> str:
+        if not self.in_flight:
+            return ""
+        now = time.monotonic()
+        items = sorted(self.in_flight.items(), key=lambda kv: kv[1][0])
+        parts: list[str] = []
+        for mod, (started, obytes) in items[:8]:
+            elapsed_s = max(0.0, now - started)
+            size_part = f", {obytes / (1024 * 1024):.1f}MiB" if obytes > 0 else ""
+            parts.append(f"{mod} ({elapsed_s:.0f}s{size_part})")
+        return ", ".join(parts)
 
 
 def build_leck_ladder(
@@ -651,6 +806,7 @@ class LeckRunner:
                 stage_fn(stage_label)
 
             goal_args = ["--goal-id", frozen_goal_id] if frozen_goal_id else ["--expect", str(expect_file)]
+            use_progress = supports_leck_progress_jsonl(self.leck_bin)
             cmd = [
                 self.leck_bin,
                 "match",
@@ -666,6 +822,17 @@ class LeckRunner:
                 f"-t{eff_t}",
                 "--json",
             ]
+            if use_progress:
+                cmd.extend(["--progress", "jsonl"])
+
+            tracker = _LeckProgressTracker(
+                eff_j=eff_j,
+                eff_t=eff_t,
+                expected_replay_total=effective_mod_count,
+                log_fn=log_fn,
+                stage_fn=stage_fn,
+                sandbox=self.sandbox,
+            )
 
             goal_log = f"--goal-id {frozen_goal_id[:16]}" if frozen_goal_id else "--expect expected_statement.txt"
             log_fn(
@@ -681,6 +848,8 @@ class LeckRunner:
                 "readwrite_paths": [work_dir, leck_store_dir],
                 "cancel_event": cancel_event,
             }
+            if use_progress:
+                run_kwargs["on_stderr_line"] = tracker.handle_stderr_line
             if deadline_fn is not None:
                 run_kwargs["deadline_fn"] = current_deadline
             res = await self.sandbox.run(cmd, **run_kwargs)
@@ -699,11 +868,17 @@ class LeckRunner:
                 )
             if res.timed_out:
                 cur_budget = max(effective_timeout, current_deadline() - t0)
-                log_fn(f"[LECK] TIMEOUT at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s (budget={cur_budget:.0f}s)")
+                inflight = tracker.format_in_flight()
+                inflight_part = (
+                    f" ({tracker.replayed_done}/{max(effective_mod_count, tracker.replayed_done)} done; in-flight: {inflight})"
+                    if inflight
+                    else ""
+                )
+                log_fn(f"[LECK] TIMEOUT at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s (budget={cur_budget:.0f}s){inflight_part}")
                 return LeckOutcome(
                     Verdict.REJECTED,
                     "replay_timeout",
-                    f"leck kernel replay timed out (budget={cur_budget:.0f}s)",
+                    f"leck kernel replay timed out (budget={cur_budget:.0f}s){inflight_part}",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
                     backoff_steps=backoff_steps,
@@ -711,26 +886,29 @@ class LeckRunner:
                 )
 
             report = _parse_json_tail(res.stdout)
+            clean_stderr = strip_leck_progress_lines(res.stderr or "")
             alloc_oom = (
                 not res.oom_killed
                 and res.returncode != 0
-                and bool(_LECK_ALLOC_OOM_RE.search((res.stderr or "") + "\n" + (res.stdout or "")))
+                and bool(_LECK_ALLOC_OOM_RE.search(clean_stderr + "\n" + (res.stdout or "")))
             )
             if res.oom_killed or alloc_oom:
                 peak_str = format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)
+                inflight = tracker.format_in_flight()
+                inflight_part = f" [in-flight: {inflight}]" if inflight else ""
                 if rung_idx + 1 < len(ladder):
                     next_j, next_t = ladder[rung_idx + 1]
                     backoff_steps += 1
                     log_fn(
-                        f"[LECK] OOM at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s peak={peak_str}; "
+                        f"[LECK] OOM at {eff_j}j/{eff_t}t wall={res.wall_s:.2f}s peak={peak_str}{inflight_part}; "
                         f"stepping down to {next_j}j/{next_t}t (verified modules reused from artifact store)"
                     )
                     continue
-                log_fn(f"[LECK] OOM at {eff_j}j/{eff_t}t (final rung) wall={res.wall_s:.2f}s peak={peak_str}")
+                log_fn(f"[LECK] OOM at {eff_j}j/{eff_t}t (final rung) wall={res.wall_s:.2f}s peak={peak_str}{inflight_part}")
                 return LeckOutcome(
                     Verdict.REJECTED,
                     "oom_killed",
-                    "leck kernel replay exceeded memory limit",
+                    f"leck kernel replay exceeded memory limit{inflight_part}",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
                     backoff_steps=backoff_steps,
@@ -738,7 +916,7 @@ class LeckRunner:
                 )
 
             if report is None:
-                raw_out = (res.stderr or res.stdout or "").strip()
+                raw_out = (clean_stderr or res.stdout or "").strip()
                 sig_note = (
                     format_exec_failure(res, "leck")
                     if (
