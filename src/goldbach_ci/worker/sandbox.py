@@ -322,6 +322,8 @@ class SandboxRunner:
         cpus_override: float | None = None,
         memory_mb_override: int | None = None,
         deadline_fn: Callable[[], float] | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
+        on_stderr_line: Callable[[str], None] | None = None,
     ) -> ExecResult:
         self.ensure_pool_limits(limits)
         full_cmd, unit = self.build_command(
@@ -437,9 +439,51 @@ class SandboxRunner:
                     return
                 await asyncio.sleep(0.15)
 
+        async def _drain_stream(
+            stream: asyncio.StreamReader | None,
+            on_line: Callable[[str], None] | None,
+        ) -> bytes:
+            if stream is None:
+                return b""
+            chunks: list[bytes] = []
+            pending = bytearray()
+            while True:
+                data = await stream.read(65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if on_line is not None:
+                    pending.extend(data)
+                    while True:
+                        nl = pending.find(b"\n")
+                        if nl < 0:
+                            break
+                        raw_line = bytes(pending[:nl])
+                        del pending[: nl + 1]
+                        if raw_line.endswith(b"\r"):
+                            raw_line = raw_line[:-1]
+                        try:
+                            on_line(raw_line.decode("utf-8", errors="replace"))
+                        except Exception:
+                            LOG.debug("Sandbox stream callback error", exc_info=True)
+            if on_line is not None and pending:
+                raw_line = bytes(pending[:-1] if pending.endswith(b"\r") else pending)
+                try:
+                    on_line(raw_line.decode("utf-8", errors="replace"))
+                except Exception:
+                    LOG.debug("Sandbox stream callback error", exc_info=True)
+            return b"".join(chunks)
+
         mon = asyncio.create_task(monitor_proc())
         try:
-            out_b, err_b = await proc.communicate()
+            if on_stdout_line is None and on_stderr_line is None:
+                out_b, err_b = await proc.communicate()
+            else:
+                out_b, err_b, _ = await asyncio.gather(
+                    _drain_stream(proc.stdout, on_stdout_line),
+                    _drain_stream(proc.stderr, on_stderr_line),
+                    proc.wait(),
+                )
         finally:
             self._active_sandboxes.pop(run_key, None)
             mon.cancel()
