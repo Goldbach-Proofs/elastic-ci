@@ -107,7 +107,12 @@ class CacheAndOutboxMixin:
     def due_outbox_events(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM web_outbox WHERE delivered_at IS NULL AND next_retry_at <= ? ORDER BY id ASC LIMIT ?",
+                """
+                SELECT * FROM web_outbox
+                WHERE delivered_at IS NULL AND next_retry_at <= ?
+                ORDER BY attempts ASC, next_retry_at ASC, id ASC
+                LIMIT ?
+                """,
                 (time.time(), limit),
             ).fetchall()
             return [dict(r) for r in rows]
