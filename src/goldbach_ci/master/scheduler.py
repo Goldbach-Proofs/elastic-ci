@@ -734,11 +734,12 @@ class MasterRuntime:
 
     async def _outbox_loop(self) -> None:
         while not self._stop.is_set():
+            delivered = 0
             try:
-                await self.flush_outbox_once()
+                delivered = await self.flush_outbox_once()
             except Exception:
                 LOG.exception("Web outbox error")
-            await self._sleep(2.0)
+            await self._sleep(0.1 if delivered >= 20 else 2.0)
 
     async def flush_outbox_once(self) -> int:
         due = self.store.due_outbox_events(limit=20)

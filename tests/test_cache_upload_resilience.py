@@ -248,3 +248,38 @@ async def test_worker_post_verdict_cache_upload_failure_does_not_overwrite_verdi
     assert result_posts[0]["verdict"] == "accepted"
     # LRU prune MUST still execute in finally!
     assert prune_calls == 1
+
+
+def test_due_outbox_events_prioritizes_fresh_events_ahead_of_retrying_rows(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    old_ids = []
+    for i in range(25):
+        eid = store.enqueue_outbox(
+            job_id=f"job_old_{i}",
+            event_type="completed",
+            target_url="https://web.example/events",
+            payload_json="{}",
+        )
+        old_ids.append(eid)
+    # Mark all 25 old rows as having failed 10 times with next_retry_at in the past
+    with store._lock:
+        store._conn.execute("UPDATE web_outbox SET attempts = 10, next_retry_at = 0, last_error = 'HTTP 500'")
+        store._conn.commit()
+
+    # Now enqueue 3 brand-new attempts=0 events
+    fresh_jobs = ["job_fresh_1", "job_fresh_2", "job_fresh_3"]
+    for jid in fresh_jobs:
+        store.enqueue_outbox(
+            job_id=jid,
+            event_type="completed",
+            target_url="https://web.example/events",
+            payload_json="{}",
+        )
+
+    due = store.due_outbox_events(limit=5)
+    assert [row["job_id"] for row in due[:3]] == fresh_jobs
+    assert all(row["attempts"] == 0 for row in due[:3])
+    assert all(row["attempts"] == 10 for row in due[3:])
+    store.close()
