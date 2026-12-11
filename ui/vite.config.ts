@@ -25,7 +25,7 @@ export default defineConfig({
             },
             {
               name: "vendor-vue",
-              test: /node_modules[\\/](?:vue|@vue)/,
+              test: /node_modules[\\/](?:vue|@vue|@tanstack)/,
               priority: 20,
             },
             {

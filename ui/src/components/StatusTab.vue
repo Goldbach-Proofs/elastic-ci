@@ -5,6 +5,16 @@ import { AlertTriangle, Layers, Server } from "lucide-vue-next";
 import EChart from "./EChart.vue";
 import type { PublicStatus } from "../api";
 import {
+  CHART_COLORS,
+  darkCategoryXAxis,
+  darkChartOption,
+  darkLegend,
+  darkMarkLine,
+  darkShadowAxisPointer,
+  darkTooltip,
+  darkValueYAxis,
+} from "../utils/chartTheme";
+import {
   dayjs,
   errorMeta,
   fmtHourShort,
@@ -42,16 +52,11 @@ const throughputChartOption = computed<EChartsCoreOption>(() => {
   const accepted = buckets.map((b) => b.accepted);
   const rejected = buckets.map((b) => b.rejected);
   const errors = buckets.map((b) => b.error);
-  return {
-    backgroundColor: "transparent",
+  return darkChartOption({
     animationDuration: 260,
     grid: { top: 30, left: 42, right: 14, bottom: 26 },
-    tooltip: {
-      trigger: "axis",
-      axisPointer: { type: "shadow", shadowStyle: { color: "rgba(56, 189, 248, 0.08)" } },
-      backgroundColor: "#0e1722",
-      borderColor: "#2f435c",
-      textStyle: { color: "#e6edf3", fontSize: 12 },
+    tooltip: darkTooltip({
+      axisPointer: darkShadowAxisPointer(),
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [];
         if (!list.length) return "";
@@ -68,39 +73,18 @@ const throughputChartOption = computed<EChartsCoreOption>(() => {
           `<div style="color:#f87171">● 异常：${b.error}</div>`,
         ].join("");
       },
-    },
-    legend: {
-      top: 0,
-      right: 4,
-      itemWidth: 10,
-      itemHeight: 10,
-      textStyle: { color: "#8b9bb0", fontSize: 12 },
-    },
-    xAxis: {
-      type: "category",
-      data: labels,
-      axisLine: { lineStyle: { color: "#253445" } },
-      axisTick: { show: false },
-      axisLabel: {
-        color: "#8b9bb0",
-        fontSize: 11,
-        fontFamily: "ui-monospace, monospace",
-        interval: (index: number) => index % 4 === 0 || index === labels.length - 1,
-      },
-    },
-    yAxis: {
-      type: "value",
-      minInterval: 1,
-      splitNumber: 3,
-      axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-    },
+    }),
+    legend: darkLegend({ right: 4, itemWidth: 10, itemHeight: 10, textStyle: { color: CHART_COLORS.muted, fontSize: 12 } }),
+    xAxis: darkCategoryXAxis(labels, {
+      axisLabel: { interval: (index: number) => index % 4 === 0 || index === labels.length - 1 },
+    }),
+    yAxis: darkValueYAxis({ minInterval: 1, splitNumber: 3 }),
     series: [
-      { name: "通过", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#22c55e", borderRadius: [0, 0, 2, 2] }, data: accepted },
-      { name: "拒绝", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#f59e0b" }, data: rejected },
-      { name: "异常", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: "#ef4444", borderRadius: [2, 2, 0, 0] }, data: errors },
+      { name: "通过", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: CHART_COLORS.ok, borderRadius: [0, 0, 2, 2] }, data: accepted },
+      { name: "拒绝", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: CHART_COLORS.warn }, data: rejected },
+      { name: "异常", type: "bar", stack: "jobs", barMaxWidth: 18, itemStyle: { color: CHART_COLORS.err, borderRadius: [2, 2, 0, 0] }, data: errors },
     ],
-  };
+  });
 });
 
 const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
@@ -117,52 +101,27 @@ const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
     const totalGb = Math.max(16, Math.round(h.mem_total_mb / 1024));
     const sliceCapGb = h.slice_mem_max_mb > 0 ? Math.round(h.slice_mem_max_mb / 1024) : 0;
 
-    result[h.hostname] = {
-      backgroundColor: "transparent",
+    result[h.hostname] = darkChartOption({
       animation: false,
       grid: { top: 38, left: 48, right: 44, bottom: 24 },
-      tooltip: {
-        trigger: "axis",
-        backgroundColor: "#0e1722",
-        borderColor: "#2f435c",
-        textStyle: { color: "#e6edf3", fontSize: 12 },
-      },
-      legend: {
-        top: 0,
-        right: 48,
-        itemWidth: 12,
-        itemHeight: 8,
-        textStyle: { color: "#8b9bb0", fontSize: 11 },
-      },
-      xAxis: {
-        type: "category",
-        data: labels,
-        boundaryGap: false,
-        axisLine: { lineStyle: { color: "#253445" } },
-        axisTick: { show: false },
-        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-      },
+      tooltip: darkTooltip(),
+      legend: darkLegend({ right: 48, itemWidth: 12 }),
+      xAxis: darkCategoryXAxis(labels, { boundaryGap: false }),
       yAxis: [
-        {
-          type: "value",
+        darkValueYAxis({
           name: "GiB",
-          nameGap: 10,
-          nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 14, 0, 0] },
           min: 0,
           max: totalGb,
-          axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
-          splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
-        },
-        {
-          type: "value",
+          nameTextStyle: { padding: [0, 14, 0, 0] },
+        }),
+        darkValueYAxis({
           name: "CPU%",
-          nameGap: 10,
-          nameTextStyle: { color: "#38bdf8", fontSize: 11, padding: [0, 0, 0, 12] },
           min: 0,
           max: 100,
-          axisLabel: { color: "#38bdf8", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+          nameTextStyle: { color: CHART_COLORS.info, padding: [0, 0, 0, 12] },
+          axisLabel: { color: CHART_COLORS.info },
           splitLine: { show: false },
-        },
+        }),
       ],
       series: [
         {
@@ -171,8 +130,8 @@ const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
           yAxisIndex: 0,
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#22c55e" },
-          lineStyle: { width: 2, color: "#22c55e" },
+          itemStyle: { color: CHART_COLORS.ok },
+          lineStyle: { width: 2, color: CHART_COLORS.ok },
           areaStyle: { color: "rgba(34, 197, 94, 0.10)" },
           data: ramGb,
         },
@@ -182,18 +141,11 @@ const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
           yAxisIndex: 0,
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#c084fc" },
-          lineStyle: { width: 2, color: "#c084fc" },
+          itemStyle: { color: CHART_COLORS.purple },
+          lineStyle: { width: 2, color: CHART_COLORS.purple },
           markLine:
             sliceCapGb > 0
-              ? {
-                  silent: true,
-                  animation: false,
-                  symbol: "none",
-                  lineStyle: { color: "#f59e0b", type: "dashed", width: 1 },
-                  label: { formatter: `护栏 ${sliceCapGb}G`, color: "#fbbf24", fontSize: 10, position: "insideEndTop" },
-                  data: [{ yAxis: sliceCapGb }],
-                }
+              ? darkMarkLine(`护栏 ${sliceCapGb}G`, sliceCapGb, CHART_COLORS.warn, "y", CHART_COLORS.warnBright)
               : undefined,
           data: sliceGb,
         },
@@ -203,8 +155,8 @@ const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
           yAxisIndex: 0,
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#f59e0b" },
-          lineStyle: { width: 1.5, color: "#f59e0b" },
+          itemStyle: { color: CHART_COLORS.warn },
+          lineStyle: { width: 1.5, color: CHART_COLORS.warn },
           data: zramGb,
         },
         {
@@ -213,12 +165,12 @@ const hostHistoryOptions = computed<Record<string, EChartsCoreOption>>(() => {
           yAxisIndex: 1,
           smooth: true,
           showSymbol: false,
-          itemStyle: { color: "#38bdf8" },
-          lineStyle: { width: 2, color: "#38bdf8" },
+          itemStyle: { color: CHART_COLORS.info },
+          lineStyle: { width: 2, color: CHART_COLORS.info },
           data: cpu,
         },
       ],
-    };
+    });
   }
   return result;
 });
