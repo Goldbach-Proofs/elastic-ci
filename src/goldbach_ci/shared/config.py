@@ -274,6 +274,8 @@ class WorkerConfig(BaseModel):
     auto_restart_on_upgrade: bool = True
     config_path: str = Field(default="", exclude=True)
     max_cache_gb: float = 500.0
+    cache_low_watermark_ratio: float = 0.85
+    cache_min_free_disk_gb: float = 0.0
     min_free_disk_gb: float = 5.0
     cache_fetch_concurrency: int = 6
 
@@ -353,4 +355,8 @@ class WorkerConfig(BaseModel):
             cfg.max_memory_mb = int(os.environ["CI_WORKER_MAX_MEMORY_MB"])
         if os.environ.get("CI_WORKER_CACHE_FETCH_CONCURRENCY"):
             cfg.cache_fetch_concurrency = max(1, int(os.environ["CI_WORKER_CACHE_FETCH_CONCURRENCY"]))
+        if os.environ.get("CI_WORKER_CACHE_LOW_WATERMARK_RATIO"):
+            cfg.cache_low_watermark_ratio = float(os.environ["CI_WORKER_CACHE_LOW_WATERMARK_RATIO"])
+        if os.environ.get("CI_WORKER_CACHE_MIN_FREE_DISK_GB"):
+            cfg.cache_min_free_disk_gb = max(0.0, float(os.environ["CI_WORKER_CACHE_MIN_FREE_DISK_GB"]))
         return cfg

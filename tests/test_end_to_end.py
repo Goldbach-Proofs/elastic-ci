@@ -191,10 +191,17 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         assert "Cold-built Conjectures.Goldbach.ExtLemma" in log_data["content"]
         assert "ACCEPTED Conjectures.Cuts.TaskDemo" in log_data["content"]
 
-        # 5. Verify Outbox has exact state & milestone transitions: running -> phase(compiled) -> completed
+        # 5. Verify Outbox coalesced obsolete running/phase rows into the terminal completed event
         outbox = store.due_outbox_events(limit=10)
-        assert [ev["event_type"] for ev in outbox] == ["running", "phase", "completed"]
-        phase_payload = json.loads(outbox[1]["payload_json"])
+        assert [ev["event_type"] for ev in outbox] == ["completed"]
+        all_outbox = store._conn.execute(
+            "SELECT event_type, payload_json, last_error FROM web_outbox WHERE job_id = ? ORDER BY id ASC",
+            ("job-e2e-001",),
+        ).fetchall()
+        assert [row["event_type"] for row in all_outbox] == ["running", "phase", "completed"]
+        assert all_outbox[0]["last_error"] == "superseded_by_terminal"
+        assert all_outbox[1]["last_error"] == "superseded_by_terminal"
+        phase_payload = json.loads(all_outbox[1]["payload_json"])
         assert phase_payload["phase"] == "compiled"
         assert phase_payload["compiled_at"] is not None
         assert phase_payload["metrics"]["compile_ms"] > 0

@@ -222,7 +222,12 @@ class WorkerAgent:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self._leck_version = "mock" if cfg.mock_executor else _detect_leck_version(cfg.leck_bin)
 
-        self.cache = SharedLocalCache(Path(cfg.cache_dir), max_gb=cfg.max_cache_gb)
+        self.cache = SharedLocalCache(
+            Path(cfg.cache_dir),
+            max_gb=cfg.max_cache_gb,
+            low_watermark_ratio=cfg.cache_low_watermark_ratio,
+            min_free_gb=cfg.cache_min_free_disk_gb,
+        )
         self._worker_id = _worker_id_from_jwt(cfg.worker_jwt)
         self.sandbox = SandboxRunner(
             mode=cfg.sandbox,
@@ -944,8 +949,12 @@ class WorkerAgent:
                             ),
                         )
                     )
+                leck_upload_dir = job_tmp / "_leck_upload"
                 for mod, ckey in all_keys.items():
-                    leck_dst = self.cache.path_for(ArtifactKind.LECK_RECORD, ckey)
+                    # Stage portable .leck.tar.gz inside job_tmp for OSS upload instead of permanently
+                    # duplicating the already-unpacked cache/leck/{objects,records} into cache/olean/.
+                    # `shutil.rmtree(job_tmp)` in `finally:` reclaims the tarball automatically after upload.
+                    leck_dst = leck_upload_dir / f"{ckey}.leck.tar.gz"
                     manifest: list[str] = []
                     size = export_module_leck_bundle_to_file(
                         leck_store, mod, leck_dst, compresslevel=1, out_manifest=manifest
@@ -1040,9 +1049,9 @@ class WorkerAgent:
                     cached_ext_modules.add(mod)
                     metrics.cache_hits += 1
                     if not is_statement:
-                        leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
                         if self.cache.is_leck_bundle_installed(ckey):
                             continue
+                        leck_hit = self.cache.get(ArtifactKind.LECK_RECORD, ckey)
                         if leck_hit is not None:
                             pending_local_leck_installs.append((ckey, leck_hit))
                         elif lease.remote_cache_enabled:
@@ -1107,11 +1116,9 @@ class WorkerAgent:
                                     return
                             if grant.kind == ArtifactKind.LECK_RECORD:
                                 if not is_statement:
-                                    ok = await asyncio.to_thread(_install_and_mark_leck, grant.cache_key, data)
-                                    if ok:
-                                        await asyncio.to_thread(
-                                            self.cache.put_bytes, ArtifactKind.LECK_RECORD, grant.cache_key, data
-                                        )
+                                    # Unpack directly into cache/leck/{objects,records} + installed marker;
+                                    # do NOT keep a duplicate .leck.tar.gz copy in cache/olean/ (OSS already stores it).
+                                    await asyncio.to_thread(_install_and_mark_leck, grant.cache_key, data)
                                 return
                             stored = await asyncio.to_thread(self.cache.put_bytes, grant.kind, grant.cache_key, data)
                             mod = ckey_to_mod.get(grant.cache_key)
