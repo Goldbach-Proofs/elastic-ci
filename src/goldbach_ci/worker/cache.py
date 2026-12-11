@@ -24,6 +24,28 @@ _MIB = 1024 * 1024
 _GIB = 1024**3
 
 
+def _pid_alive(pid: int) -> bool:
+    """Return True if local process `pid` still exists (used to protect active long-running workers)."""
+    if pid <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    try:
+        import psutil
+
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return True
+
+
 class SharedLocalCache:
     """Content-addressed cache directory safely shared by all Workers on the same host."""
 
@@ -37,6 +59,7 @@ class SharedLocalCache:
         protect_age_s: float = 300.0,
         ephemeral_max_age_s: float = 3600.0,
         ephemeral_sweep_interval_s: float = 300.0,
+        pending_upload_orphan_ttl_s: float = 12 * 3600.0,
     ) -> None:
         self.root = root_dir.resolve()
         self.olean_dir = self.root / "olean"
@@ -47,14 +70,22 @@ class SharedLocalCache:
         self.leck_queries_dir = self.leck_dir / "queries"
         self.leck_staging_dir = self.leck_dir / "staging"
         self.leck_locks_dir = self.leck_dir / "locks"
+        self.pending_upload_dir = self.root / ".pending_upload"
         self.max_bytes = int(max(0.5, max_gb) * _GIB)
         self.low_watermark_ratio = min(0.98, max(0.5, float(low_watermark_ratio)))
         self.min_free_bytes = int(max(0.0, min_free_gb) * _GIB)
         self.protect_age_s = max(0.0, float(protect_age_s))
         self.ephemeral_max_age_s = max(60.0, float(ephemeral_max_age_s))
         self.ephemeral_sweep_interval_s = max(0.0, float(ephemeral_sweep_interval_s))
+        self.pending_upload_orphan_ttl_s = max(60.0, float(pending_upload_orphan_ttl_s))
         self._inproc_prune_lock = threading.Lock()
-        for d in (self.olean_dir, self.leck_records_dir, self.leck_objects_dir, self.leck_installed_dir):
+        for d in (
+            self.olean_dir,
+            self.leck_records_dir,
+            self.leck_objects_dir,
+            self.leck_installed_dir,
+            self.pending_upload_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
 
     def path_for(self, kind: ArtifactKind, cache_key: str) -> Path:
@@ -123,6 +154,103 @@ class SharedLocalCache:
 
     def leck_installed_marker_path(self, cache_key: str) -> Path:
         return self.leck_installed_dir / f"{cache_key}.json"
+
+    def pending_upload_path(self, cache_key: str, kind: ArtifactKind) -> Path:
+        return self.pending_upload_dir / f"{cache_key}.{kind.value}.json"
+
+    def pin_pending_upload(
+        self,
+        cache_key: str,
+        kind: ArtifactKind,
+        *,
+        leck_files: Sequence[str] | None = None,
+    ) -> Path:
+        """Pin a newly produced local cache artifact until Master confirms it is uploaded to OSS.
+
+        `prune_lru()` unconditionally skips pinned `.olean` / `.leck` files even under disk pressure
+        so no co-located worker can evict an artifact before it reaches durable remote storage.
+        """
+        self.pending_upload_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.pending_upload_path(cache_key, kind)
+        payload = json.dumps(
+            {
+                "cache_key": cache_key,
+                "kind": kind.value,
+                "pid": os.getpid(),
+                "created_at": time.time(),
+                "leck_files": sorted(set(leck_files or ())),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.pending_upload_dir, prefix=".pin-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dst)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        return dst
+
+    def unpin_pending_upload(self, cache_key: str, kind: ArtifactKind) -> None:
+        """Release the local upload-protection pin once the artifact is confirmed on OSS."""
+        try:
+            self.pending_upload_path(cache_key, kind).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _collect_pinned_upload_paths(self, now: float) -> tuple[set[str], set[str]]:
+        """Return `(pinned_olean_dir_filenames, pinned_leck_relpaths)` protected from LRU eviction."""
+        pinned_olean_names: set[str] = set()
+        pinned_leck_rels: set[str] = set()
+        if not self.pending_upload_dir.is_dir():
+            return pinned_olean_names, pinned_leck_rels
+        for marker in self.pending_upload_dir.iterdir():
+            if not marker.is_file() or marker.name.startswith(".") or not marker.name.endswith(".json"):
+                continue
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except Exception:
+                marker.unlink(missing_ok=True)
+                continue
+            if not isinstance(data, dict):
+                marker.unlink(missing_ok=True)
+                continue
+            ckey = str(data.get("cache_key") or "").strip()
+            kind_str = str(data.get("kind") or "").strip()
+            pid = int(data.get("pid") or 0)
+            created_at = float(data.get("created_at") or 0.0)
+            age_s = max(0.0, now - created_at) if created_at > 0 else self.pending_upload_orphan_ttl_s
+            # Only reap dead-worker orphan markers once they exceed the orphan TTL.
+            if age_s >= self.pending_upload_orphan_ttl_s and not _pid_alive(pid):
+                marker.unlink(missing_ok=True)
+                continue
+            if not ckey:
+                continue
+            if kind_str == ArtifactKind.OLEAN.value:
+                pinned_olean_names.add(f"{ckey}.olean")
+            elif kind_str == ArtifactKind.LECK_RECORD.value:
+                pinned_olean_names.add(f"{ckey}.leck.tar.gz")
+                raw_files = data.get("leck_files")
+                if isinstance(raw_files, list) and raw_files:
+                    for rel in raw_files:
+                        if isinstance(rel, str) and "/" in rel and ".." not in rel.split("/"):
+                            pinned_leck_rels.add(rel)
+                else:
+                    inst = self.leck_installed_marker_path(ckey)
+                    if inst.is_file():
+                        try:
+                            idata = json.loads(inst.read_text(encoding="utf-8"))
+                            for rel in idata.get("files") or ():
+                                if isinstance(rel, str) and "/" in rel and ".." not in rel.split("/"):
+                                    pinned_leck_rels.add(rel)
+                        except Exception:
+                            pass
+            elif kind_str == ArtifactKind.LECK_OBJECT.value:
+                pinned_leck_rels.add(f"objects/{ckey}")
+        return pinned_olean_names, pinned_leck_rels
 
     def mark_leck_bundle_installed(self, cache_key: str, rel_files: Sequence[str]) -> Path:
         """Persist a lightweight manifest marker recording which leck files a bundle installed."""
@@ -250,7 +378,7 @@ class SharedLocalCache:
                 rel_to_markers.setdefault(rel, set()).add(marker)
         return rel_to_markers, removed
 
-    def _prune_ephemeral_locked(self, now: float) -> int:
+    def _prune_ephemeral_locked(self, now: float, *, pinned_olean_names: set[str] | None = None) -> int:
         """Clean stale `leck/queries`, `leck/staging`, `leck/locks`, and redundant installed `.leck.tar.gz`."""
         removed = 0
         q_cutoff = now - self.ephemeral_max_age_s
@@ -300,6 +428,8 @@ class SharedLocalCache:
             for p in self.olean_dir.iterdir():
                 if not p.name.endswith(".leck.tar.gz") or p.name.startswith(".") or not p.is_file():
                     continue
+                if pinned_olean_names and p.name in pinned_olean_names:
+                    continue
                 ckey = p.name[: -len(".leck.tar.gz")]
                 if not self.leck_installed_marker_path(ckey).is_file():
                     continue
@@ -344,10 +474,11 @@ class SharedLocalCache:
                 return 0
             now = time.time()
             evicted = 0
+            pinned_olean_names, pinned_leck_rels = self._collect_pinned_upload_paths(now)
 
             ran_ephemeral = False
             if force_ephemeral or self._should_run_ephemeral_sweep(now):
-                evicted += self._prune_ephemeral_locked(now)
+                evicted += self._prune_ephemeral_locked(now, pinned_olean_names=pinned_olean_names)
                 self._touch_ephemeral_stamp()
                 ran_ephemeral = True
 
@@ -390,7 +521,7 @@ class SharedLocalCache:
 
             # If we hit pressure and skipped the throttled ephemeral sweep, run it now first!
             if not ran_ephemeral:
-                evicted += self._prune_ephemeral_locked(now)
+                evicted += self._prune_ephemeral_locked(now, pinned_olean_names=pinned_olean_names)
                 self._touch_ephemeral_stamp()
 
             target_bytes = int(self.max_bytes * self.low_watermark_ratio) if over_cap else total
@@ -410,6 +541,11 @@ class SharedLocalCache:
             unreferenced_grace_s = max(1200.0, self.protect_age_s * 2.0)
 
             for mtime_ns, size, p, leck_rel in entries:
+                # Never evict artifacts waiting to be confirmed uploaded to OSS!
+                if leck_rel is None and p.name in pinned_olean_names:
+                    continue
+                if leck_rel is not None and leck_rel in pinned_leck_rels:
+                    continue
                 age_s = max(1.0, now - (mtime_ns / 1e9))
                 size_mib = max(1.0, size / _MIB)
                 if p.name.endswith(".leck.tar.gz"):
@@ -499,6 +635,7 @@ class SharedLocalCache:
         candidate_leck_rels: set[str] = set()
         for ckey in unique_keys:
             for kind in (ArtifactKind.OLEAN, ArtifactKind.LECK_RECORD):
+                self.unpin_pending_upload(ckey, kind)
                 p = self.path_for(kind, ckey)
                 try:
                     p.unlink()

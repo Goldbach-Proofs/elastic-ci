@@ -658,6 +658,12 @@ class WorkerAgent:
             res.raise_for_status()
             result_resp = JobResultResponse.model_validate(res.json())
 
+            granted_pairs = {(g.cache_key, g.kind) for g in result_resp.upload_grants}
+            for art in result_req.new_artifacts:
+                if (art.cache_key, art.kind) not in granted_pairs:
+                    # Already available on OSS (or remote cache disabled): safe to release local upload pin.
+                    self.cache.unpin_pending_upload(art.cache_key, art.kind)
+
             if result_resp.upload_grants:
                 artifact_modules = {(a.cache_key, a.kind): a.module for a in result_req.new_artifacts}
                 try:
@@ -670,7 +676,7 @@ class WorkerAgent:
                     )
                 except Exception:
                     LOG.warning(
-                        "Post-verdict cache upload failed for job %s (verdict already recorded)",
+                        "Post-verdict cache upload failed for job %s (verdict already recorded; local upload pins kept)",
                         job_id,
                         exc_info=True,
                     )
@@ -970,6 +976,7 @@ class WorkerAgent:
                 for mod, cm in sub_res.compiled.items():
                     ckey = all_keys[mod]
                     cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                    self.cache.pin_pending_upload(ckey, ArtifactKind.OLEAN)
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
                     published.append(
                         (
@@ -1000,6 +1007,7 @@ class WorkerAgent:
                         continue
                     if manifest:
                         self.cache.mark_leck_bundle_installed(ckey, manifest)
+                    self.cache.pin_pending_upload(ckey, ArtifactKind.LECK_RECORD, leck_files=manifest)
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(leck_dst)
                     published.append(
                         (
@@ -1326,6 +1334,7 @@ class WorkerAgent:
             for mod, cm in dep_res.compiled.items():
                 ckey = ext_keys[mod]
                 cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
+                self.cache.pin_pending_upload(ckey, ArtifactKind.OLEAN)
                 sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
                 published.append(
                     (
@@ -1599,6 +1608,7 @@ class WorkerAgent:
                     log_line(f"[DEP] Cold-built {sg.module} ({len(src)} B)")
                     ck = ext_keys[sg.module]
                     fake_olean = self.cache.put_bytes(ArtifactKind.OLEAN, ck, b"MOCK_OLEAN:" + src)
+                    self.cache.pin_pending_upload(ck, ArtifactKind.OLEAN)
                     artifact_paths[(ck, ArtifactKind.OLEAN)] = fake_olean
                     new_artifacts.append(
                         ArtifactDescriptor(
@@ -1785,32 +1795,62 @@ class WorkerAgent:
                         break
                     yield chunk
 
-        async with self._make_external_http_client(timeout_s=600.0) as ext:
-            for g in grants:
-                path = artifact_paths.get((g.cache_key, g.kind))
-                if path is None or not path.is_file():
-                    continue
-                try:
-                    size_bytes = path.stat().st_size
-                    sha_hex = await asyncio.to_thread(sha256_file, path)
-                    headers = {**g.headers, "Content-Length": str(size_bytes)}
-                    rel = self._master_relative_storage_path(g.url)
-                    if rel is not None:
-                        resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
-                    else:
-                        resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
-                    if resp.status_code in (200, 201):
-                        uploaded.append(
-                            UploadedItem(
+        upload_conc = min(4, max(1, int(self.cfg.cache_fetch_concurrency)))
+        sem = asyncio.Semaphore(upload_conc)
+
+        async def _upload_one(ext: httpx2.AsyncClient, g: Any) -> UploadedItem | None:
+            path = artifact_paths.get((g.cache_key, g.kind))
+            if path is None or not path.is_file():
+                LOG.warning(
+                    "Local artifact missing before OSS PUT for %s (%s) on job %s",
+                    g.cache_key,
+                    g.kind,
+                    job_id,
+                )
+                return None
+            async with sem:
+                size_bytes = path.stat().st_size
+                sha_hex = await asyncio.to_thread(sha256_file, path)
+                headers = {**g.headers, "Content-Length": str(size_bytes)}
+                rel = self._master_relative_storage_path(g.url)
+                last_err: str = ""
+                for attempt, delay_s in enumerate((0.0, 1.0, 3.0), start=1):
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
+                    try:
+                        if rel is not None:
+                            resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
+                        else:
+                            resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
+                        if resp.status_code in (200, 201):
+                            return UploadedItem(
                                 cache_key=g.cache_key,
                                 kind=g.kind,
                                 module=mod_map.get((g.cache_key, g.kind), ""),
                                 size_bytes=size_bytes,
                                 sha256=sha_hex,
                             )
-                        )
-                except Exception as exc:
-                    LOG.warning("Cache PUT failed for %s (%s) on job %s: %s", g.cache_key, g.kind, job_id, exc)
+                        last_err = f"HTTP {resp.status_code}"
+                        if resp.status_code < 500 and resp.status_code != 429:
+                            break
+                    except Exception as exc:
+                        last_err = str(exc)
+                LOG.warning(
+                    "Cache PUT failed after %d attempts for %s (%s) on job %s (%s); keeping local upload pin",
+                    attempt,
+                    g.cache_key,
+                    g.kind,
+                    job_id,
+                    last_err,
+                )
+                return None
+
+        async with self._make_external_http_client(timeout_s=600.0) as ext:
+            results = await asyncio.gather(*(_upload_one(ext, g) for g in grants))
+            for item in results:
+                if item is not None:
+                    uploaded.append(item)
+
         if uploaded:
             chunk_size = 64
             for i in range(0, len(uploaded), chunk_size):
@@ -1823,9 +1863,11 @@ class WorkerAgent:
                         timeout=180.0,
                     )
                     resp.raise_for_status()
+                    for item in batch:
+                        self.cache.unpin_pending_upload(item.cache_key, item.kind)
                 except Exception as exc:
                     LOG.warning(
-                        "cache-uploaded batch %d..%d failed for job %s: %s",
+                        "cache-uploaded batch %d..%d failed for job %s (%s); keeping local upload pins",
                         i,
                         i + len(batch),
                         job_id,
