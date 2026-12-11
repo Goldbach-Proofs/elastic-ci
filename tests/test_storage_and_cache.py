@@ -651,4 +651,169 @@ def test_sample_storage_breakdown_splits_tiers_and_excludes_hardlinks(tmp_path: 
     assert bd_cached["work_used_gb"] == bd["work_used_gb"]
 
 
+def test_pending_upload_pin_blocks_lru_and_emergency_eviction_until_unpinned(tmp_path: Path) -> None:
+    """Artifacts pinned for OSS upload cannot be evicted by prune_lru()—even past protect_age or under disk pressure."""
+    import os
+    import time
+
+    cache = SharedLocalCache(
+        tmp_path / "cache",
+        max_gb=0.5,
+        low_watermark_ratio=0.5,
+        protect_age_s=60.0,
+        pending_upload_orphan_ttl_s=3600.0,
+    )
+    # Set tiny byte ceiling (10 KiB) & huge min_free_bytes (emergency deficit!) to force aggressive eviction
+    cache.max_bytes = 10 * 1024
+    cache.min_free_bytes = 10**18  # guaranteed emergency disk_deficit > 0
+
+    pinned_ck = "a" * 64
+    unpinned_ck = "b" * 64
+    p_pinned = cache.put_bytes(ArtifactKind.OLEAN, pinned_ck, b"P" * (20 * 1024))
+    p_unpinned = cache.put_bytes(ArtifactKind.OLEAN, unpinned_ck, b"U" * (20 * 1024))
+    leck_obj = cache.leck_objects_dir / ("c" * 64)
+    leck_obj.write_bytes(b"O" * (20 * 1024))
+
+    # Backdate all files by 2 hours (well past protect_age_s=60s)
+    old_ts = time.time() - 7200.0
+    for p in (p_pinned, p_unpinned, leck_obj):
+        os.utime(p, (old_ts, old_ts))
+
+    cache.pin_pending_upload(pinned_ck, ArtifactKind.OLEAN)
+    cache.pin_pending_upload(pinned_ck, ArtifactKind.LECK_RECORD, leck_files=[f"objects/{'c' * 64}"])
+
+    evicted = cache.prune_lru()
+    assert evicted >= 1
+    assert not p_unpinned.exists()
+    # Both pinned .olean and pinned leck object MUST survive even emergency disk_deficit eviction!
+    assert p_pinned.is_file()
+    assert leck_obj.is_file()
+
+    # Once confirmed uploaded to OSS and unpinned, normal LRU eviction can reclaim them
+    cache.unpin_pending_upload(pinned_ck, ArtifactKind.OLEAN)
+    cache.unpin_pending_upload(pinned_ck, ArtifactKind.LECK_RECORD)
+    evicted2 = cache.prune_lru()
+    assert evicted2 >= 2
+    assert not p_pinned.exists()
+    assert not leck_obj.exists()
+
+
+def test_pending_upload_orphan_reaping_respects_live_pid(tmp_path: Path, monkeypatch) -> None:
+    """Orphan markers from dead workers are reaped after TTL, while live workers stay protected indefinitely."""
+    import json as _json
+    import time
+
+    from goldbach_ci.worker import cache as cache_mod
+
+    cache = SharedLocalCache(tmp_path / "cache", max_gb=0.5, pending_upload_orphan_ttl_s=60.0)
+    live_ck = "1" * 64
+    dead_ck = "2" * 64
+    live_pin = cache.pending_upload_path(live_ck, ArtifactKind.OLEAN)
+    dead_pin = cache.pending_upload_path(dead_ck, ArtifactKind.OLEAN)
+
+    old_created = time.time() - 7200.0
+    live_pin.write_text(
+        _json.dumps({"cache_key": live_ck, "kind": "olean", "pid": 11111, "created_at": old_created}),
+        encoding="utf-8",
+    )
+    dead_pin.write_text(
+        _json.dumps({"cache_key": dead_ck, "kind": "olean", "pid": 22222, "created_at": old_created}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cache_mod, "_pid_alive", lambda pid: pid == 11111)
+
+    pinned_oleans, _ = cache._collect_pinned_upload_paths(time.time())
+    assert f"{live_ck}.olean" in pinned_oleans
+    assert f"{dead_ck}.olean" not in pinned_oleans
+    assert live_pin.is_file()
+    assert not dead_pin.exists()
+
+
+async def test_upload_cache_grants_retries_and_only_unpins_after_confirmed(tmp_path: Path, monkeypatch) -> None:
+    """Worker retries transient 503 PUTs, unpins only after /cache-uploaded 200 OK, and keeps pin on failure."""
+    from types import SimpleNamespace
+
+    from goldbach_ci.shared.config import WorkerConfig
+    from goldbach_ci.worker.agent import WorkerAgent
+
+    cfg = WorkerConfig(
+        master_url="http://127.0.0.1:8780",
+        worker_jwt="tok",
+        work_dir=str(tmp_path / "work"),
+        cache_dir=str(tmp_path / "cache"),
+        base_dir=str(tmp_path / "base"),
+        mock_executor=True,
+        cache_fetch_concurrency=2,
+    )
+    worker = WorkerAgent(cfg)
+    ck_ok = "a" * 64
+    ck_fail = "b" * 64
+    p_ok = worker.cache.put_bytes(ArtifactKind.OLEAN, ck_ok, b"good-olean")
+    p_fail = worker.cache.put_bytes(ArtifactKind.OLEAN, ck_fail, b"fail-olean")
+    worker.cache.pin_pending_upload(ck_ok, ArtifactKind.OLEAN)
+    worker.cache.pin_pending_upload(ck_fail, ArtifactKind.OLEAN)
+
+    put_counts = {ck_ok: 0, ck_fail: 0}
+    confirmed_keys: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _FakeExtClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def put(self, url: str, *, content, headers):
+            async for _ in content:
+                pass
+            if ck_ok in url:
+                put_counts[ck_ok] += 1
+                # First attempt returns transient 503, second succeeds 200
+                return _FakeResp(503 if put_counts[ck_ok] == 1 else 200)
+            put_counts[ck_fail] += 1
+            return _FakeResp(503)
+
+    class _FakeMasterClient:
+        async def post(self, path: str, *, json, headers, timeout=60.0):
+            for item in json["uploaded"]:
+                confirmed_keys.append(item["cache_key"])
+            return _FakeResp(200)
+
+    monkeypatch.setattr(worker, "_make_external_http_client", lambda **_kw: _FakeExtClient())
+    monkeypatch.setattr(worker, "_client", _FakeMasterClient())
+
+    async def _fast_sleep(_s: float) -> None:
+        return None
+
+    import asyncio as _asyncio
+
+    monkeypatch.setattr(_asyncio, "sleep", _fast_sleep)
+
+    grants = [
+        SimpleNamespace(cache_key=ck_ok, kind=ArtifactKind.OLEAN, url=f"https://oss.example/{ck_ok}", headers={}),
+        SimpleNamespace(cache_key=ck_fail, kind=ArtifactKind.OLEAN, url=f"https://oss.example/{ck_fail}", headers={}),
+    ]
+    await worker._upload_cache_grants(
+        "job_retry_1",
+        "lease-tok",
+        grants,
+        {(ck_ok, ArtifactKind.OLEAN): p_ok, (ck_fail, ArtifactKind.OLEAN): p_fail},
+        {(ck_ok, ArtifactKind.OLEAN): "Mod.Ok", (ck_fail, ArtifactKind.OLEAN): "Mod.Fail"},
+    )
+    assert put_counts[ck_ok] == 2
+    assert put_counts[ck_fail] == 3
+    assert confirmed_keys == [ck_ok]
+    # Confirmed upload was unpinned; failed upload stays pinned!
+    assert not worker.cache.pending_upload_path(ck_ok, ArtifactKind.OLEAN).exists()
+    assert worker.cache.pending_upload_path(ck_fail, ArtifactKind.OLEAN).is_file()
+
+
 
