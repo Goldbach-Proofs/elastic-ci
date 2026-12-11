@@ -40,6 +40,18 @@ export interface HostTelemetryView {
   mem_used_mb: number;
   mem_total_mb: number;
   disk_free_gb: number;
+  disk_total_gb: number;
+  disk_used_gb: number;
+  disk_min_free_gb: number;
+  cache_total_gb: number;
+  cache_max_gb: number;
+  cache_low_gb: number;
+  cache_small_gb: number;
+  cache_small_files: number;
+  cache_large_gb: number;
+  cache_large_files: number;
+  cache_ephemeral_gb: number;
+  work_used_gb: number;
   zram_used_mb: number;
   zram_total_mb: number;
   zram_phys_mb: number;
@@ -56,6 +68,10 @@ export interface HostHistoryPoint {
   mem_total_mb: number;
   zram_used_mb: number;
   slice_mem_used_mb: number;
+  disk_used_gb: number;
+  disk_total_gb: number;
+  cache_total_gb: number;
+  work_used_gb: number;
 }
 
 export interface MaintenanceState {

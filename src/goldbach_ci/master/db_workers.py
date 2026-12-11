@@ -60,10 +60,14 @@ class WorkersMixin:
                     slice_mem_used_mb, slice_mem_max_mb,
                     base_snapshot_id,
                     cpu_cores, cpu_pct, mem_used_mb, mem_total_mb, disk_free_gb,
+                    disk_total_gb, disk_used_gb, disk_min_free_gb,
+                    cache_total_gb, cache_max_gb, cache_low_gb,
+                    cache_small_gb, cache_small_files, cache_large_gb, cache_large_files,
+                    cache_ephemeral_gb, work_used_gb,
                     worker_cpu_cores, worker_mem_mb, worker_ram_mb, worker_swap_mb, worker_peak_mem_mb, active_sandboxes,
                     worker_cpu_limit, worker_mem_limit_mb, worker_swap_limit_mb,
                     active_job_id, active_stage, active_progress, last_heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     hostname = excluded.hostname,
                     trust = excluded.trust,
@@ -85,6 +89,18 @@ class WorkersMixin:
                     mem_used_mb = excluded.mem_used_mb,
                     mem_total_mb = excluded.mem_total_mb,
                     disk_free_gb = excluded.disk_free_gb,
+                    disk_total_gb = excluded.disk_total_gb,
+                    disk_used_gb = excluded.disk_used_gb,
+                    disk_min_free_gb = excluded.disk_min_free_gb,
+                    cache_total_gb = excluded.cache_total_gb,
+                    cache_max_gb = excluded.cache_max_gb,
+                    cache_low_gb = excluded.cache_low_gb,
+                    cache_small_gb = excluded.cache_small_gb,
+                    cache_small_files = excluded.cache_small_files,
+                    cache_large_gb = excluded.cache_large_gb,
+                    cache_large_files = excluded.cache_large_files,
+                    cache_ephemeral_gb = excluded.cache_ephemeral_gb,
+                    work_used_gb = excluded.work_used_gb,
                     worker_cpu_cores = excluded.worker_cpu_cores,
                     worker_mem_mb = excluded.worker_mem_mb,
                     worker_ram_mb = excluded.worker_ram_mb,
@@ -122,6 +138,18 @@ class WorkersMixin:
                     req.mem_used_mb,
                     req.mem_total_mb,
                     req.disk_free_gb,
+                    req.disk_total_gb,
+                    req.disk_used_gb,
+                    req.disk_min_free_gb,
+                    req.cache_total_gb,
+                    req.cache_max_gb,
+                    req.cache_low_gb,
+                    req.cache_small_gb,
+                    int(req.cache_small_files or 0),
+                    req.cache_large_gb,
+                    int(req.cache_large_files or 0),
+                    req.cache_ephemeral_gb,
+                    req.work_used_gb,
                     req.worker_cpu_cores,
                     req.worker_mem_mb,
                     req.worker_ram_mb,
@@ -151,6 +179,11 @@ class WorkersMixin:
                     if (is_legacy_hb and prev is not None)
                     else round(float(req.slice_mem_used_mb), 1)
                 )
+                has_storage = req.disk_total_gb > 0
+                disk_used = round(float(req.disk_used_gb), 1) if has_storage else (prev.disk_used_gb if prev else 0.0)
+                disk_total = round(float(req.disk_total_gb), 1) if has_storage else (prev.disk_total_gb if prev else 0.0)
+                cache_total = round(float(req.cache_total_gb), 1) if has_storage else (prev.cache_total_gb if prev else 0.0)
+                work_used = round(float(req.work_used_gb), 1) if has_storage else (prev.work_used_gb if prev else 0.0)
                 buf.append(
                     HostHistoryPoint(
                         sampled_at=datetime.fromtimestamp(now_ts, tz=UTC),
@@ -159,8 +192,24 @@ class WorkersMixin:
                         mem_total_mb=int(req.mem_total_mb),
                         zram_used_mb=zram_used,
                         slice_mem_used_mb=slice_used,
+                        disk_used_gb=disk_used,
+                        disk_total_gb=disk_total,
+                        cache_total_gb=cache_total,
+                        work_used_gb=work_used,
                     )
                 )
+            elif req.disk_total_gb > 0:
+                buf = self._host_history.get(hkey)
+                if buf and buf[-1].disk_total_gb <= 0:
+                    prev = buf[-1]
+                    buf[-1] = prev.model_copy(
+                        update={
+                            "disk_used_gb": round(float(req.disk_used_gb), 1),
+                            "disk_total_gb": round(float(req.disk_total_gb), 1),
+                            "cache_total_gb": round(float(req.cache_total_gb), 1),
+                            "work_used_gb": round(float(req.work_used_gb), 1),
+                        }
+                    )
             for active in req.active_jobs:
                 jrow = self._conn.execute(
                     "SELECT status, lease_token, worker_id FROM jobs WHERE job_id = ?", (active.job_id,)

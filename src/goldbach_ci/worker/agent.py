@@ -393,7 +393,15 @@ class WorkerAgent:
             LOG.warning("Background goal-env warm error (will fall back to full import): %s", exc)
 
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
-        telem = sample_host_telemetry(self.work_dir, sandbox_slice=self.cfg.sandbox_slice)
+        telem = await asyncio.to_thread(
+            sample_host_telemetry,
+            self.work_dir,
+            sandbox_slice=self.cfg.sandbox_slice,
+            cache_dir=self.cache.root,
+            cache_max_gb=self.cfg.max_cache_gb,
+            cache_low_ratio=self.cfg.cache_low_watermark_ratio,
+            disk_min_free_gb=self.cfg.cache_min_free_disk_gb,
+        )
         self_telem = sample_self_process_telemetry()
         sb = self.sandbox.get_live_usage_detail()
         worker_cpu_cores = round(self_telem.cpu_cores + sb.cpu_cores, 2)
@@ -416,6 +424,18 @@ class WorkerAgent:
             mem_used_mb=telem.mem_used_mb,
             mem_total_mb=telem.mem_total_mb,
             disk_free_gb=telem.disk_free_gb,
+            disk_total_gb=telem.disk_total_gb,
+            disk_used_gb=telem.disk_used_gb,
+            disk_min_free_gb=telem.disk_min_free_gb,
+            cache_total_gb=telem.cache_total_gb,
+            cache_max_gb=telem.cache_max_gb,
+            cache_low_gb=telem.cache_low_gb,
+            cache_small_gb=telem.cache_small_gb,
+            cache_small_files=telem.cache_small_files,
+            cache_large_gb=telem.cache_large_gb,
+            cache_large_files=telem.cache_large_files,
+            cache_ephemeral_gb=telem.cache_ephemeral_gb,
+            work_used_gb=telem.work_used_gb,
             worker_cpu_cores=worker_cpu_cores,
             worker_mem_mb=worker_mem_mb,
             worker_ram_mb=worker_ram_mb,

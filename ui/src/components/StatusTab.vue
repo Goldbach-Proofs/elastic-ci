@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
-import { AlertTriangle, Clock, Layers, Server } from "lucide-vue-next";
+import { AlertTriangle, Clock, HardDrive, Layers, Server } from "lucide-vue-next";
 import EChart from "./EChart.vue";
-import type { PublicStatus } from "../api";
+import type { HostTelemetryView, PublicStatus } from "../api";
 import {
   dayjs,
   errorMeta,
@@ -236,6 +236,228 @@ const stageCards = computed(() => {
     { name: "4. Leck 内核重放", p50: st?.leck_replay_p50_ms, p95: st?.leck_replay_p95_ms },
   ];
 });
+
+function fmtInt(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+function storageSummary(h: HostTelemetryView) {
+  const total = Math.max(0, h.disk_total_gb || 0);
+  const used = Math.max(0, h.disk_used_gb || 0);
+  const free = Math.max(0, h.disk_free_gb || 0);
+  const minFree = Math.max(0, h.disk_min_free_gb || 0);
+  const largeGb = Math.max(0, h.cache_large_gb || 0);
+  const smallGb = Math.max(0, h.cache_small_gb || 0);
+  const ephGb = Math.max(0, h.cache_ephemeral_gb || 0);
+  const cacheTotal = Math.max(0, h.cache_total_gb || largeGb + smallGb + ephGb);
+  const workNet = Math.max(0, h.work_used_gb || 0);
+  const workAndEph = workNet + ephGb;
+  const sysGb = Math.max(0, used - largeGb - smallGb - workAndEph);
+
+  const usedPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const pctOfDisk = (gb: number) => (total > 0 ? Math.max(0, Math.min(100, (gb / total) * 100)) : 0);
+
+  // Clamp stacked segments so total width never exceeds 100%
+  const rawLargePct = pctOfDisk(largeGb);
+  const rawSmallPct = pctOfDisk(smallGb);
+  const rawWorkPct = pctOfDisk(workAndEph);
+  const rawSysPct = pctOfDisk(sysGb);
+  const segSum = rawLargePct + rawSmallPct + rawWorkPct + rawSysPct;
+  const scale = segSum > 100 ? 100 / segSum : 1;
+
+  const minFreeCeilingPct =
+    total > 0 && minFree > 0 ? Math.max(5, Math.min(98, ((total - minFree) / total) * 100)) : null;
+  const marginGb = minFree > 0 ? free - minFree : free - total * 0.15;
+
+  const cacheMax = Math.max(0, h.cache_max_gb || 0);
+  const cacheLow = Math.max(0, h.cache_low_gb || 0);
+  const cacheScaleBase = Math.max(cacheMax, cacheTotal, 1);
+  const cachePct = cacheMax > 0 ? (cacheTotal / cacheMax) * 100 : 0;
+  const cacheLargePct = Math.min(100, (largeGb / cacheScaleBase) * 100);
+  const cacheSmallPct = Math.min(100 - cacheLargePct, (smallGb / cacheScaleBase) * 100);
+  const cacheEphPct = Math.min(100 - cacheLargePct - cacheSmallPct, (ephGb / cacheScaleBase) * 100);
+  const cacheLowMarkerPct = cacheLow > 0 ? Math.min(99, (cacheLow / cacheScaleBase) * 100) : null;
+  const cacheMaxMarkerPct = cacheMax > 0 && cacheTotal > cacheMax ? Math.min(99, (cacheMax / cacheScaleBase) * 100) : null;
+
+  const smallSharePct = cacheTotal > 0 ? (smallGb / cacheTotal) * 100 : 0;
+  const largeSharePct = cacheTotal > 0 ? (largeGb / cacheTotal) * 100 : 0;
+
+  let badgeClass = "b-ok";
+  let badgeText = "水位健康";
+  if (total <= 0) {
+    badgeClass = "b-muted";
+    badgeText = "等待新版心跳";
+  } else if (usedPct >= 85 || (minFree > 0 && free <= minFree)) {
+    badgeClass = "b-err";
+    badgeText = "逼近保底红线";
+  } else if (usedPct >= 75 || (cacheMax > 0 && cacheTotal >= cacheMax * 0.92)) {
+    badgeClass = "b-warn";
+    badgeText = "接近缓存上限";
+  }
+
+  const marginClass =
+    marginGb < 20 ? "storage-kpi-val-err" : marginGb < 80 ? "storage-kpi-val-warn" : "storage-kpi-val-ok";
+
+  return {
+    total,
+    used,
+    free,
+    minFree,
+    largeGb,
+    smallGb,
+    ephGb,
+    cacheTotal,
+    workNet,
+    workAndEph,
+    sysGb,
+    usedPct,
+    diskSegLargePct: rawLargePct * scale,
+    diskSegSmallPct: rawSmallPct * scale,
+    diskSegWorkPct: rawWorkPct * scale,
+    diskSegSysPct: rawSysPct * scale,
+    minFreeCeilingPct,
+    marginGb,
+    marginClass,
+    cacheMax,
+    cacheLow,
+    cachePct,
+    cacheLargePct,
+    cacheSmallPct,
+    cacheEphPct,
+    cacheLowMarkerPct,
+    cacheMaxMarkerPct,
+    smallSharePct,
+    largeSharePct,
+    badgeClass,
+    badgeText,
+  };
+}
+
+const hostStorageHistoryOptions = computed<Record<string, EChartsCoreOption | null>>(() => {
+  const result: Record<string, EChartsCoreOption | null> = {};
+  const hosts = props.pubStatus.hosts || [];
+  const histMap = props.pubStatus.host_history || {};
+  for (const h of hosts) {
+    const pts = (histMap[h.hostname] || []).filter((p) => (p.disk_total_gb || 0) > 0);
+    if (pts.length < 2) {
+      result[h.hostname] = null;
+      continue;
+    }
+    const labels = pts.map((p) => dayjs(p.sampled_at).format("HH:mm"));
+    const diskUsed = pts.map((p) => Number((p.disk_used_gb || 0).toFixed(1)));
+    const cacheGb = pts.map((p) => Number((p.cache_total_gb || 0).toFixed(1)));
+    const workGb = pts.map((p) => Number((p.work_used_gb || 0).toFixed(1)));
+    const diskTotal = Math.max(
+      100,
+      Math.round(h.disk_total_gb || pts[pts.length - 1]?.disk_total_gb || 100),
+    );
+    const minFreeCap =
+      h.disk_min_free_gb > 0 && diskTotal > h.disk_min_free_gb
+        ? Math.round(diskTotal - h.disk_min_free_gb)
+        : 0;
+    const cacheCap = h.cache_max_gb > 0 ? Math.round(h.cache_max_gb) : 0;
+
+    result[h.hostname] = {
+      backgroundColor: "transparent",
+      animation: false,
+      grid: { top: 36, left: 52, right: 20, bottom: 24 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "#0e1722",
+        borderColor: "#2f435c",
+        textStyle: { color: "#e6edf3", fontSize: 12 },
+      },
+      legend: {
+        top: 0,
+        right: 8,
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: "#8b9bb0", fontSize: 11 },
+      },
+      xAxis: {
+        type: "category",
+        data: labels,
+        boundaryGap: false,
+        axisLine: { lineStyle: { color: "#253445" } },
+        axisTick: { show: false },
+        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+      },
+      yAxis: {
+        type: "value",
+        name: "GiB",
+        nameGap: 10,
+        nameTextStyle: { color: "#8b9bb0", fontSize: 11, padding: [0, 14, 0, 0] },
+        min: 0,
+        max: diskTotal,
+        axisLabel: { color: "#8b9bb0", fontSize: 11, fontFamily: "ui-monospace, monospace" },
+        splitLine: { lineStyle: { color: "#1d2b3b", type: "dashed" } },
+      },
+      series: [
+        {
+          name: "整盘已用 (GiB)",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#22c55e" },
+          lineStyle: { width: 2, color: "#22c55e" },
+          areaStyle: { color: "rgba(34, 197, 94, 0.09)" },
+          markLine:
+            minFreeCap > 0
+              ? {
+                  silent: true,
+                  animation: false,
+                  symbol: "none",
+                  lineStyle: { color: "#f87171", type: "dashed", width: 1 },
+                  label: {
+                    formatter: `保底红线 ${minFreeCap}G`,
+                    color: "#f87171",
+                    fontSize: 10,
+                    position: "insideEndTop",
+                  },
+                  data: [{ yAxis: minFreeCap }],
+                }
+              : undefined,
+          data: diskUsed,
+        },
+        {
+          name: "本地缓存 (GiB)",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#c084fc" },
+          lineStyle: { width: 2, color: "#c084fc" },
+          markLine:
+            cacheCap > 0
+              ? {
+                  silent: true,
+                  animation: false,
+                  symbol: "none",
+                  lineStyle: { color: "#38bdf8", type: "dashed", width: 1 },
+                  label: {
+                    formatter: `缓存上限 ${cacheCap}G`,
+                    color: "#7dd3fc",
+                    fontSize: 10,
+                    position: "insideEndTop",
+                  },
+                  data: [{ yAxis: cacheCap }],
+                }
+              : undefined,
+          data: cacheGb,
+        },
+        {
+          name: "并发 work/ (GiB)",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          itemStyle: { color: "#f59e0b" },
+          lineStyle: { width: 1.5, color: "#f59e0b" },
+          data: workGb,
+        },
+      ],
+    };
+  }
+  return result;
+});
 </script>
 
 <template>
@@ -383,19 +605,179 @@ const stageCards = computed(() => {
                 <template v-if="h.zram_compr_ratio">压缩比 {{ h.zram_compr_ratio }}x</template>
               </div>
             </div>
-            <div>
-              <div class="host-metric-label">
-                <span>工作盘可用空间</span>
-                <span class="mono">{{ h.disk_free_gb.toFixed(1) }} GiB</span>
-              </div>
-              <div class="sub" style="margin-top: 4px">共享 .olean 缓存与临时作业目录</div>
-            </div>
           </div>
 
           <div v-if="(pubStatus.host_history?.[h.hostname]?.length || 0) >= 2" style="margin-top: 14px">
             <div class="sub" style="margin-bottom: 4px">近期资源水位趋势（最近 6 小时内存环缓冲，30s 粒度）</div>
             <EChart :option="hostHistoryOptions[h.hostname]" height="195px" />
           </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card mt">
+      <div class="row-between" style="margin-bottom: 10px">
+        <h3 style="margin: 0"><HardDrive :size="15" />本机存储水平线（整盘 / 分层缓存 / 并发工作区）</h3>
+        <span class="sub" style="margin: 0">每 60s 采样宿主机磁盘与共享缓存池（已排除 work/ 硬链接重复计数），实时对照高/低水位与保底红线</span>
+      </div>
+      <div v-if="!pubStatus.hosts.length" class="empty-hint">暂无在线宿主机上报存储遥测</div>
+      <div v-else class="host-grid">
+        <div v-for="h in pubStatus.hosts" :key="`storage-${h.hostname}`" class="host-card">
+          <template v-for="st in [storageSummary(h)]" :key="`st-${h.hostname}`">
+            <div class="row-between" style="margin-bottom: 12px">
+              <div class="mono" style="font-weight: 600">
+                {{ h.hostname }}
+                <span class="badge" :class="st.badgeClass" style="margin-left: 8px">{{ st.badgeText }}</span>
+              </div>
+              <div class="sub mono" style="margin: 0">
+                <template v-if="st.total > 0">
+                  已用 {{ st.used.toFixed(1) }} / {{ st.total.toFixed(1) }} GiB ({{ st.usedPct.toFixed(1) }}%) · 剩余 {{ st.free.toFixed(1) }} GiB
+                </template>
+                <template v-else>
+                  可用 {{ st.free.toFixed(1) }} GiB（等待 Worker 上报整盘明细）
+                </template>
+              </div>
+            </div>
+
+            <div v-if="st.total > 0" class="storage-section">
+              <div class="storage-bar-wrap">
+                <div class="host-metric-label">
+                  <span>整盘空间水平线</span>
+                  <span class="mono">
+                    警戒线 85%
+                    <template v-if="st.minFreeCeilingPct != null">
+                      · 保底红线 {{ st.minFreeCeilingPct.toFixed(0) }}%（留足 {{ st.minFree.toFixed(0) }} GiB）
+                    </template>
+                  </span>
+                </div>
+                <div class="storage-bar-track">
+                  <div
+                    class="storage-seg storage-seg-large"
+                    :style="{ width: st.diskSegLargePct + '%' }"
+                    :title="`>=50MB 大模块池: ${st.largeGb.toFixed(1)} GiB`"
+                  ></div>
+                  <div
+                    class="storage-seg storage-seg-small"
+                    :style="{ width: st.diskSegSmallPct + '%' }"
+                    :title="`<50MB 常规小池: ${st.smallGb.toFixed(1)} GiB`"
+                  ></div>
+                  <div
+                    class="storage-seg storage-seg-work"
+                    :style="{ width: st.diskSegWorkPct + '%' }"
+                    :title="`并发 work/ + 临时 Leck: ${st.workAndEph.toFixed(1)} GiB`"
+                  ></div>
+                  <div
+                    class="storage-seg storage-seg-sys"
+                    :style="{ width: st.diskSegSysPct + '%' }"
+                    :title="`系统 / DB / 底座: ${st.sysGb.toFixed(1)} GiB`"
+                  ></div>
+                  <div class="storage-marker warn" style="left: 85%" title="85% 整盘警戒线"></div>
+                  <div
+                    v-if="st.minFreeCeilingPct != null"
+                    class="storage-marker danger"
+                    :style="{ left: st.minFreeCeilingPct + '%' }"
+                    :title="`保底红线（预留 ${st.minFree.toFixed(0)} GiB）`"
+                  ></div>
+                </div>
+                <div class="storage-legend">
+                  <span class="storage-legend-item">
+                    <span class="storage-dot storage-seg-large"></span>
+                    ≥50MB大池 {{ st.largeGb.toFixed(1) }}G ({{ ((st.largeGb / st.total) * 100).toFixed(1) }}%)
+                  </span>
+                  <span class="storage-legend-item">
+                    <span class="storage-dot storage-seg-small"></span>
+                    &lt;50MB小池 {{ st.smallGb.toFixed(1) }}G ({{ ((st.smallGb / st.total) * 100).toFixed(1) }}%)
+                  </span>
+                  <span class="storage-legend-item">
+                    <span class="storage-dot storage-seg-work"></span>
+                    work/与临时 {{ st.workAndEph.toFixed(1) }}G ({{ ((st.workAndEph / st.total) * 100).toFixed(1) }}%)
+                  </span>
+                  <span class="storage-legend-item">
+                    <span class="storage-dot storage-seg-sys"></span>
+                    系统/DB/底座 {{ st.sysGb.toFixed(1) }}G ({{ ((st.sysGb / st.total) * 100).toFixed(1) }}%)
+                  </span>
+                  <span class="storage-legend-item" style="color: var(--ok)">
+                    剩余可用 {{ st.free.toFixed(1) }}G ({{ ((st.free / st.total) * 100).toFixed(1) }}%)
+                  </span>
+                </div>
+              </div>
+
+              <div v-if="st.cacheMax > 0" class="storage-bar-wrap">
+                <div class="host-metric-label">
+                  <span>共享本地缓存池水位（LRU 触发区间）</span>
+                  <span class="mono">
+                    {{ st.cacheTotal.toFixed(1) }} / {{ st.cacheMax.toFixed(0) }} GiB ({{ st.cachePct.toFixed(1) }}%)
+                    <template v-if="st.cacheLow > 0"> · 低水位回落线 {{ st.cacheLow.toFixed(0) }} GiB</template>
+                  </span>
+                </div>
+                <div class="storage-bar-track sm">
+                  <div
+                    class="storage-seg storage-seg-large"
+                    :style="{ width: st.cacheLargePct + '%' }"
+                    :title="`>=50MB 大模块池: ${st.largeGb.toFixed(1)} GiB`"
+                  ></div>
+                  <div
+                    class="storage-seg storage-seg-small"
+                    :style="{ width: st.cacheSmallPct + '%' }"
+                    :title="`<50MB 常规小池: ${st.smallGb.toFixed(1)} GiB`"
+                  ></div>
+                  <div
+                    class="storage-seg storage-seg-eph"
+                    :style="{ width: st.cacheEphPct + '%' }"
+                    :title="`Leck 临时态: ${st.ephGb.toFixed(2)} GiB`"
+                  ></div>
+                  <div
+                    v-if="st.cacheLowMarkerPct != null"
+                    class="storage-marker low"
+                    :style="{ left: st.cacheLowMarkerPct + '%' }"
+                    :title="`低水位回落目标: ${st.cacheLow.toFixed(0)} GiB`"
+                  ></div>
+                  <div
+                    v-if="st.cacheMaxMarkerPct != null"
+                    class="storage-marker danger"
+                    :style="{ left: st.cacheMaxMarkerPct + '%' }"
+                    :title="`缓存上限: ${st.cacheMax.toFixed(0)} GiB`"
+                  ></div>
+                </div>
+              </div>
+
+              <div class="stage-grid">
+                <div class="stage-cell">
+                  <div class="stage-title">&lt;50MB 常规小模块池</div>
+                  <div class="stage-val" style="color: #38bdf8">{{ st.smallGb.toFixed(1) }} GiB</div>
+                  <div class="sub mono">
+                    {{ fmtInt(h.cache_small_files) }} 文件 · 占缓存 {{ st.smallSharePct.toFixed(1) }}%
+                  </div>
+                </div>
+                <div class="stage-cell">
+                  <div class="stage-title">≥50MB 超大模块池</div>
+                  <div class="stage-val" style="color: #c084fc">{{ st.largeGb.toFixed(1) }} GiB</div>
+                  <div class="sub mono">
+                    {{ fmtInt(h.cache_large_files) }} 文件 · 占缓存 {{ st.largeSharePct.toFixed(1) }}%
+                  </div>
+                </div>
+                <div class="stage-cell">
+                  <div class="stage-title">并发 work/ 净占盘</div>
+                  <div class="stage-val" style="color: #f59e0b">{{ st.workNet.toFixed(1) }} GiB</div>
+                  <div class="sub mono">不含缓存硬链接 · 临时 Leck {{ st.ephGb.toFixed(2) }} GiB</div>
+                </div>
+                <div class="stage-cell">
+                  <div class="stage-title">保底红线安全余量</div>
+                  <div class="stage-val" :class="st.marginClass">
+                    {{ st.marginGb >= 0 ? "+" : "" }}{{ st.marginGb.toFixed(1) }} GiB
+                  </div>
+                  <div class="sub mono">
+                    当前可用 {{ st.free.toFixed(1) }}G vs 保底 {{ st.minFree > 0 ? `${st.minFree.toFixed(0)}G` : "15%" }}
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="hostStorageHistoryOptions[h.hostname]" style="margin-top: 2px">
+                <div class="sub" style="margin-bottom: 4px">近期存储水位趋势（最近 6 小时环缓冲，30s 粒度）</div>
+                <EChart :option="hostStorageHistoryOptions[h.hostname]!" height="185px" />
+              </div>
+            </div>
+          </template>
         </div>
       </div>
     </div>
