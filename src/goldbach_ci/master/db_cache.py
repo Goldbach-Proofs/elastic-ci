@@ -93,16 +93,56 @@ class CacheAndOutboxMixin:
 
     def enqueue_outbox(self, *, job_id: str, event_type: str, target_url: str, payload_json: str) -> str:
         event_id = uuid.uuid4().hex
+        now_iso = utc_iso()
         with self._lock:
+            if event_type in ("completed", "cancelled"):
+                # Terminal event supersedes any undelivered ephemeral running/phase updates for the same job.
+                self._conn.execute(
+                    """
+                    UPDATE web_outbox
+                    SET delivered_at = ?, last_error = 'superseded_by_terminal'
+                    WHERE job_id = ? AND delivered_at IS NULL AND event_type IN ('running', 'phase')
+                    """,
+                    (now_iso, job_id),
+                )
+            elif event_type == "phase":
+                # Keep only the latest pending phase update per job.
+                self._conn.execute(
+                    """
+                    UPDATE web_outbox
+                    SET delivered_at = ?, last_error = 'superseded_by_newer_phase'
+                    WHERE job_id = ? AND delivered_at IS NULL AND event_type = 'phase'
+                    """,
+                    (now_iso, job_id),
+                )
             self._conn.execute(
                 """
                 INSERT INTO web_outbox (event_id, job_id, event_type, target_url, payload_json, next_retry_at, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (event_id, job_id, event_type, target_url, payload_json, time.time(), utc_iso()),
+                (event_id, job_id, event_type, target_url, payload_json, time.time(), now_iso),
             )
             self._conn.commit()
         return event_id
+
+    def coalesce_obsolete_outbox(self) -> int:
+        """Retire undelivered running/phase outbox rows for jobs that have already reached a terminal state."""
+        now_iso = utc_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE web_outbox
+                SET delivered_at = ?, last_error = 'superseded_by_terminal'
+                WHERE delivered_at IS NULL
+                  AND event_type IN ('running', 'phase')
+                  AND job_id IN (
+                      SELECT job_id FROM jobs WHERE status IN ('accepted', 'rejected', 'cancelled', 'error')
+                  )
+                """,
+                (now_iso,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     def due_outbox_events(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
@@ -110,7 +150,15 @@ class CacheAndOutboxMixin:
                 """
                 SELECT * FROM web_outbox
                 WHERE delivered_at IS NULL AND next_retry_at <= ?
-                ORDER BY attempts ASC, next_retry_at ASC, id ASC
+                ORDER BY attempts ASC,
+                         CASE event_type
+                             WHEN 'completed' THEN 0
+                             WHEN 'cancelled' THEN 0
+                             WHEN 'archived' THEN 1
+                             ELSE 2
+                         END ASC,
+                         next_retry_at ASC,
+                         id ASC
                 LIMIT ?
                 """,
                 (time.time(), limit),

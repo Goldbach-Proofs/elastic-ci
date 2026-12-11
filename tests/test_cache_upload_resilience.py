@@ -283,3 +283,36 @@ def test_due_outbox_events_prioritizes_fresh_events_ahead_of_retrying_rows(tmp_p
     assert all(row["attempts"] == 0 for row in due[:3])
     assert all(row["attempts"] == 10 for row in due[3:])
     store.close()
+
+
+def test_outbox_coalesces_obsolete_running_phase_and_prioritizes_terminal(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    # 1) Older phase is superseded by newer phase for the same job
+    store.enqueue_outbox(job_id="j1", event_type="running", target_url="https://web.example/events", payload_json="{}")
+    store.enqueue_outbox(job_id="j1", event_type="phase", target_url="https://web.example/events", payload_json='{"p":1}')
+    store.enqueue_outbox(job_id="j1", event_type="phase", target_url="https://web.example/events", payload_json='{"p":2}')
+    due_j1 = store.due_outbox_events(limit=10)
+    assert [(r["job_id"], r["event_type"], r["payload_json"]) for r in due_j1] == [
+        ("j1", "running", "{}"),
+        ("j1", "phase", '{"p":2}'),
+    ]
+
+    # 2) Enqueuing completed retires both undelivered running & phase for j1
+    store.enqueue_outbox(job_id="j1", event_type="completed", target_url="https://web.example/events", payload_json='{"v":"ok"}')
+    due_after = store.due_outbox_events(limit=10)
+    assert [(r["job_id"], r["event_type"]) for r in due_after] == [("j1", "completed")]
+
+    # 3) Priority ordering across jobs: completed/cancelled > archived > running/phase
+    store.enqueue_outbox(job_id="j2", event_type="running", target_url="https://web.example/events", payload_json="{}")
+    store.enqueue_outbox(job_id="j3", event_type="archived", target_url="https://web.example/archived", payload_json="{}")
+    store.enqueue_outbox(job_id="j4", event_type="cancelled", target_url="https://web.example/events", payload_json="{}")
+    due_prio = store.due_outbox_events(limit=10)
+    assert [(r["job_id"], r["event_type"]) for r in due_prio] == [
+        ("j1", "completed"),
+        ("j4", "cancelled"),
+        ("j3", "archived"),
+        ("j2", "running"),
+    ]
+    store.close()
