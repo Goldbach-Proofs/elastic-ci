@@ -733,6 +733,12 @@ class MasterRuntime:
             await self._sleep(self.cfg.reaper_interval_s)
 
     async def _outbox_loop(self) -> None:
+        try:
+            retired = self.store.coalesce_obsolete_outbox()
+            if retired:
+                LOG.info("Retired %d obsolete running/phase web_outbox events for terminal jobs", retired)
+        except Exception:
+            LOG.exception("Failed to coalesce obsolete web_outbox events on startup")
         while not self._stop.is_set():
             delivered = 0
             try:
@@ -746,7 +752,7 @@ class MasterRuntime:
         delivered = 0
         if not due:
             return 0
-        async with httpx2.AsyncClient(timeout=10.0) as client:
+        async with httpx2.AsyncClient(timeout=20.0) as client:
             for item in due:
                 raw_body = item["payload_json"].encode("utf-8")
                 ts = int(time.time())
@@ -769,7 +775,8 @@ class MasterRuntime:
                             int(item["id"]), int(item["attempts"]) + 1, f"HTTP {resp.status_code}: {resp.text[:200]}"
                         )
                 except Exception as exc:
-                    self.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, str(exc))
+                    err_text = str(exc).strip() or type(exc).__name__
+                    self.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, err_text)
         return delivered
 
     async def _git_poll_loop(self) -> None:
