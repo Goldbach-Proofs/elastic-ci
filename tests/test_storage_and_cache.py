@@ -354,3 +354,250 @@ async def test_worker_local_leck_hit_unpacks_once_then_skips(tmp_path: Path, mon
     assert worker.cache.is_leck_bundle_installed(ckey) is True
 
 
+def test_prune_lru_size_weighted_hysteresis_and_ephemeral_hygiene(tmp_path: Path) -> None:
+    """Giant unused Cut blobs must be evicted before older small foundation lemmas; stale ephemeral dirs cleaned."""
+    import os
+    import time
+
+    cache = SharedLocalCache(
+        tmp_path / "cache",
+        max_gb=0.5,
+        low_watermark_ratio=0.50,
+        protect_age_s=60.0,
+        ephemeral_max_age_s=120.0,
+        ephemeral_sweep_interval_s=0.0,
+    )
+    # Override max_bytes to 10 MiB for fast deterministic test (low watermark = 5 MiB)
+    cache.max_bytes = 10 * 1024 * 1024
+    now = time.time()
+
+    # 1. Old small foundation lemma (200 KiB, 2 days old -> score ~ 172,800)
+    small_old = cache.put_bytes(ArtifactKind.OLEAN, "a" * 64, b"x" * (200 * 1024))
+    os.utime(small_old, (now - 2 * 86400, now - 2 * 86400))
+
+    # 2. Giant Cut leaf (6 MiB, 10 hours old -> score ~ 36,000 * 6 = 216,000 > small_old!)
+    giant_cut = cache.put_bytes(ArtifactKind.OLEAN, "b" * 64, b"y" * (6 * 1024 * 1024))
+    os.utime(giant_cut, (now - 36000, now - 36000))
+
+    # 3. Unreferenced Leck object from a rejected job (5 MiB, 2h old -> 10x tier mult -> score 360,000 > small_old!)
+    unreferenced_obj = cache.leck_objects_dir / ("c" * 64)
+    unreferenced_obj.write_bytes(b"z" * (5 * 1024 * 1024))
+    os.utime(unreferenced_obj, (now - 7200, now - 7200))
+
+    # 4. Hot recent file (1 MiB, 10s old < protect_age_s=60s -> protected)
+    hot_recent = cache.put_bytes(ArtifactKind.OLEAN, "d" * 64, b"h" * (1 * 1024 * 1024))
+    os.utime(hot_recent, (now - 10, now - 10))
+
+    # 5. Stale ephemeral files in leck/queries, leck/staging, leck/locks + fresh query file
+    q_dir = cache.leck_queries_dir / "records"
+    q_dir.mkdir(parents=True, exist_ok=True)
+    stale_q = q_dir / "old.query"
+    stale_q.write_bytes(b"q" * 1024)
+    os.utime(stale_q, (now - 600, now - 600))
+    fresh_q = q_dir / "fresh.query"
+    fresh_q.write_bytes(b"f" * 1024)
+
+    cache.leck_staging_dir.mkdir(parents=True, exist_ok=True)
+    stale_stage = cache.leck_staging_dir / "tmp-old"
+    stale_stage.mkdir()
+    (stale_stage / "a.bin").write_bytes(b"s" * 512)
+    os.utime(stale_stage, (now - 600, now - 600))
+
+    cache.leck_locks_dir.mkdir(parents=True, exist_ok=True)
+    stale_lock = cache.leck_locks_dir / "dead.lock"
+    stale_lock.write_bytes(b"")
+    os.utime(stale_lock, (now - 600, now - 600))
+
+    # 6. Redundant .leck.tar.gz whose installed marker already exists (>10m old)
+    dup_ck = "e" * 64
+    dup_obj = cache.leck_objects_dir / ("f" * 64)
+    dup_obj.write_bytes(b"o" * 1024)
+    dup_rec = cache.leck_records_dir / f"{'1' * 64}.leck"
+    dup_rec.write_bytes(b"{}")
+    cache.mark_leck_bundle_installed(dup_ck, [f"objects/{dup_obj.name}", f"records/{dup_rec.name}"])
+    dup_tar = cache.put_bytes(ArtifactKind.LECK_RECORD, dup_ck, b"t" * (512 * 1024))
+    os.utime(dup_tar, (now - 900, now - 900))
+
+    # 7. Broken installed marker pointing to missing object
+    broken_marker = cache.mark_leck_bundle_installed("2" * 64, ["objects/" + "3" * 64])
+
+    # Total persistent before prune: 0.2 + 8 + 3 + 1 + 0.5 = 12.7 MiB > 10 MiB cap; low watermark = 7 MiB
+    evicted = cache.prune_lru()
+    assert evicted >= 5
+
+    # Ephemeral hygiene verified
+    assert not stale_q.exists()
+    assert fresh_q.exists()
+    assert not stale_stage.exists()
+    assert not stale_lock.exists()
+    assert not dup_tar.exists()
+    assert not broken_marker.exists()
+
+    # Giant Cut leaf & unreferenced Leck blob evicted; small old foundation lemma & hot file survived!
+    assert not giant_cut.exists()
+    assert not unreferenced_obj.exists()
+    assert small_old.exists()
+    assert hot_recent.exists()
+
+
+def test_prune_lru_disk_free_guard_triggers_below_max_bytes(tmp_path: Path, monkeypatch) -> None:
+    """When host free disk falls below min_free_gb, cache prunes even if under max_bytes."""
+    import os
+    import shutil
+    import time
+    from collections import namedtuple
+
+    cache = SharedLocalCache(
+        tmp_path / "cache",
+        max_gb=100.0,
+        min_free_gb=50.0,
+        protect_age_s=60.0,
+        ephemeral_sweep_interval_s=0.0,
+    )
+    now = time.time()
+    p1 = cache.put_bytes(ArtifactKind.OLEAN, "a" * 64, b"x" * (2 * 1024 * 1024))
+    os.utime(p1, (now - 600, now - 600))
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100 * 1024**3, 60 * 1024**3, 40 * 1024**3))
+
+    evicted = cache.prune_lru()
+    assert evicted >= 1
+    assert not p1.exists()
+
+
+async def test_worker_remote_leck_fetch_does_not_duplicate_tarball_locally(tmp_path: Path, monkeypatch) -> None:
+    """Fetching LECK_RECORD from OSS must unpack into cache/leck/ without keeping a redundant .leck.tar.gz."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from goldbach_ci.shared.config import WorkerConfig
+    from goldbach_ci.shared.protocol import (
+        CacheGetResponse,
+        JobMetrics,
+        PresignedGrant,
+        ResourceLimits,
+        WorkerLeaseResponse,
+    )
+    from goldbach_ci.worker.agent import WorkerAgent
+
+    src_store = tmp_path / "leck-src"
+    (src_store / "objects").mkdir(parents=True)
+    (src_store / "records").mkdir(parents=True)
+    obj_bytes = b"remote-leck-delta-payload"
+    obj_sha = hashlib.sha256(obj_bytes).hexdigest()
+    rec_key = hashlib.sha256(b"remote-rec").hexdigest()
+    rec_json = json.dumps(
+        {
+            "format": 1,
+            "module": "Conjectures.CITest.RemoteDep",
+            "key": rec_key,
+            "object": obj_sha,
+            "bytes": len(obj_bytes),
+            "dependencies": [],
+        }
+    ).encode("utf-8")
+    (src_store / "objects" / obj_sha).write_bytes(obj_bytes)
+    (src_store / "records" / f"{rec_key}.leck").write_bytes(rec_json)
+    bundle = export_module_leck_bundle(src_store, "Conjectures.CITest.RemoteDep")
+    assert bundle is not None
+
+    cfg = WorkerConfig(
+        master_url="http://127.0.0.1:8780",
+        worker_jwt="test-token",
+        work_dir=str(tmp_path / "work"),
+        cache_dir=str(tmp_path / "cache"),
+        base_dir=str(tmp_path / "base"),
+        mock_executor=True,
+        cache_fetch_concurrency=4,
+    )
+    worker = WorkerAgent(cfg)
+    worker._base_snapshot_id = "snap-test"
+
+    mod = "Conjectures.CITest.RemoteDep"
+    ext_dag = {mod: []}
+    ext_hashes = {mod: "2" * 64}
+    ext_keys = worker._compute_dag_cache_keys(ext_dag, ext_hashes, "snap-test", cfg.expected_lean_version)
+    ckey = ext_keys[mod]
+    worker.cache.put_bytes(ArtifactKind.OLEAN, ckey, b"fake-olean")
+
+    async def _noop_report_phase(*_args, **_kwargs) -> None:
+        return None
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return CacheGetResponse(
+                grants=[
+                    PresignedGrant(
+                        cache_key=ckey,
+                        kind=ArtifactKind.LECK_RECORD,
+                        method="GET",
+                        url="https://oss.example/fake.leck.tar.gz",
+                        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                        sha256=hashlib.sha256(bundle).hexdigest(),
+                    )
+                ]
+            ).model_dump(mode="json")
+
+    class _FakeMasterClient:
+        async def post(self, *_args, **_kwargs) -> _FakeResp:
+            return _FakeResp()
+
+    async def _fake_download_bytes(_url: str, *, client=None) -> bytes:
+        return bundle
+
+    monkeypatch.setattr(worker, "_report_phase", _noop_report_phase)
+    monkeypatch.setattr(worker, "_client", _FakeMasterClient())
+    monkeypatch.setattr(worker, "_download_bytes", _fake_download_bytes)
+
+    lease = WorkerLeaseResponse(
+        job_id="job_remote_leck_1",
+        attempt=1,
+        lease_token="lease-tok",
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        task_id="L-test-remote-leck",
+        module="Conjectures.CITest.Sub",
+        kind=JobKind.VERIFY_PROOF,
+        tier="grh",
+        resource_limits=ResourceLimits(
+            cpus=4.0,
+            memory_mb=8192,
+            cache_fetch_timeout_s=60,
+            compile_timeout_s=300,
+            replay_timeout_s=300,
+        ),
+        submission_dag={"Conjectures.CITest.Sub": [mod]},
+        external_dag=ext_dag,
+        external_sources_sha256=ext_hashes,
+        remote_cache_enabled=True,
+    )
+
+    src_root = tmp_path / "src"
+    out_root = tmp_path / "out"
+    src_root.mkdir()
+    out_root.mkdir()
+    err = await worker._prepare_official_deps(
+        lease=lease,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        metrics=JobMetrics(file_count=1),
+        artifact_paths={},
+        new_artifacts=[],
+        log_line=lambda _msg: None,
+        cancel_event=asyncio.Event(),
+        stage_budget=lambda s: float(s),
+        is_statement=False,
+    )
+    assert err is None
+    assert worker.cache.is_leck_bundle_installed(ckey) is True
+    # Crucial: NO redundant .leck.tar.gz persisted in cache/olean/!
+    assert not worker.cache.path_for(ArtifactKind.LECK_RECORD, ckey).exists()
+
+
+

@@ -658,58 +658,62 @@ async def main() -> None:
     in_flight: dict[asyncio.Task[bool], str] = {}
     last_yield_log = 0.0
 
-    async with httpx2.AsyncClient(
-        timeout=httpx2.Timeout(600.0, connect=30.0),
-        limits=httpx2.Limits(max_connections=12, max_keepalive_connections=8),
-        http2=True,
-    ) as client:
-        while (ready_heap or in_flight) and not stop_event.is_set():
-            if args.limit > 0 and stats["compiled"] >= args.limit:
-                break
-
-            allowed, reason = desired_concurrency(db_path, cache.root, args.max_lanes)
-            if allowed == 0 and not in_flight:
-                now = time.monotonic()
-                if now - last_yield_log >= 60.0:
-                    LOG.info("Yielding to live CI: %s (ready=%d compiled=%d)", reason, len(ready_heap), stats["compiled"])
-                    last_yield_log = now
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=20.0)
-                except TimeoutError:
-                    pass
-                continue
-
-            while ready_heap and len(in_flight) < allowed and not stop_event.is_set():
-                if args.limit > 0 and (stats["compiled"] + len(in_flight)) >= args.limit:
+    try:
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(600.0, connect=30.0),
+            limits=httpx2.Limits(max_connections=12, max_keepalive_connections=8),
+            http2=True,
+        ) as client:
+            while (ready_heap or in_flight) and not stop_event.is_set():
+                if args.limit > 0 and stats["compiled"] >= args.limit:
                     break
-                _, mod = heapq.heappop(ready_heap)
-                t = asyncio.create_task(_compile_and_publish(mod, client))
-                in_flight[t] = mod
 
-            if not in_flight:
-                continue
+                allowed, reason = desired_concurrency(db_path, cache.root, args.max_lanes)
+                if allowed == 0 and not in_flight:
+                    now = time.monotonic()
+                    if now - last_yield_log >= 60.0:
+                        LOG.info("Yielding to live CI: %s (ready=%d compiled=%d)", reason, len(ready_heap), stats["compiled"])
+                        last_yield_log = now
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+                    except TimeoutError:
+                        pass
+                    continue
 
-            done_tasks, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED, timeout=15.0)
-            for dt in done_tasks:
-                mod = in_flight.pop(dt)
-                try:
-                    ok = dt.result()
-                except Exception as exc:
-                    LOG.exception("Unexpected error compiling %s: %s", mod, exc)
-                    stats["failed"] += 1
-                    ok = False
+                while ready_heap and len(in_flight) < allowed and not stop_event.is_set():
+                    if args.limit > 0 and (stats["compiled"] + len(in_flight)) >= args.limit:
+                        break
+                    _, mod = heapq.heappop(ready_heap)
+                    t = asyncio.create_task(_compile_and_publish(mod, client))
+                    in_flight[t] = mod
 
-                if ok:
-                    for ch in dependents.get(mod, []):
-                        in_degree[ch] -= 1
-                        if in_degree[ch] == 0:
-                            heapq.heappush(ready_heap, (_prio(ch), ch))
-                else:
-                    stats["blocked"] += _mark_blocked_descendants(mod)
+                if not in_flight:
+                    continue
 
-        if in_flight:
-            LOG.info("Draining %d in-flight prewarm tasks before exit...", len(in_flight))
-            await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+                done_tasks, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED, timeout=15.0)
+                for dt in done_tasks:
+                    mod = in_flight.pop(dt)
+                    try:
+                        ok = dt.result()
+                    except Exception as exc:
+                        LOG.exception("Unexpected error compiling %s: %s", mod, exc)
+                        stats["failed"] += 1
+                        ok = False
+
+                    if ok:
+                        for ch in dependents.get(mod, []):
+                            in_degree[ch] -= 1
+                            if in_degree[ch] == 0:
+                                heapq.heappush(ready_heap, (_prio(ch), ch))
+                    else:
+                        stats["blocked"] += _mark_blocked_descendants(mod)
+
+            if in_flight:
+                LOG.info("Draining %d in-flight prewarm tasks before exit...", len(in_flight))
+                await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+    finally:
+        # Release all hardlinks pinned into work_base so cache LRU eviction actually reclaims disk blocks.
+        shutil.rmtree(work_base, ignore_errors=True)
 
     dt_all = time.monotonic() - t_start
     LOG.info(

@@ -1,4 +1,4 @@
-"""Shared host-local content-addressed cache (.olean / .leck) with atomic writes and LRU pruning."""
+"""Shared host-local content-addressed cache (.olean / .leck) with atomic writes and size-aware LRU pruning."""
 
 from __future__ import annotations
 
@@ -6,23 +6,54 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..shared.hashing import sha256_file
 from ..shared.protocol import ArtifactKind
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
+
+_MIB = 1024 * 1024
+_GIB = 1024**3
+
 
 class SharedLocalCache:
     """Content-addressed cache directory safely shared by all Workers on the same host."""
 
-    def __init__(self, root_dir: Path, *, max_gb: float = 100.0) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        max_gb: float = 100.0,
+        low_watermark_ratio: float = 0.85,
+        min_free_gb: float = 0.0,
+        protect_age_s: float = 300.0,
+        ephemeral_max_age_s: float = 3600.0,
+        ephemeral_sweep_interval_s: float = 300.0,
+    ) -> None:
         self.root = root_dir.resolve()
         self.olean_dir = self.root / "olean"
-        self.leck_records_dir = self.root / "leck" / "records"
-        self.leck_objects_dir = self.root / "leck" / "objects"
-        self.leck_installed_dir = self.root / "leck" / "installed"
-        self.max_bytes = int(max(0.5, max_gb) * (1024**3))
+        self.leck_dir = self.root / "leck"
+        self.leck_records_dir = self.leck_dir / "records"
+        self.leck_objects_dir = self.leck_dir / "objects"
+        self.leck_installed_dir = self.leck_dir / "installed"
+        self.leck_queries_dir = self.leck_dir / "queries"
+        self.leck_staging_dir = self.leck_dir / "staging"
+        self.leck_locks_dir = self.leck_dir / "locks"
+        self.max_bytes = int(max(0.5, max_gb) * _GIB)
+        self.low_watermark_ratio = min(0.98, max(0.5, float(low_watermark_ratio)))
+        self.min_free_bytes = int(max(0.0, min_free_gb) * _GIB)
+        self.protect_age_s = max(0.0, float(protect_age_s))
+        self.ephemeral_max_age_s = max(60.0, float(ephemeral_max_age_s))
+        self.ephemeral_sweep_interval_s = max(0.0, float(ephemeral_sweep_interval_s))
+        self._inproc_prune_lock = threading.Lock()
         for d in (self.olean_dir, self.leck_records_dir, self.leck_objects_dir, self.leck_installed_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -151,33 +182,277 @@ class SharedLocalCache:
             pass
         return True
 
-    def prune_lru(self) -> int:
-        """Evict oldest cached files when total size exceeds max_bytes. Returns evicted count."""
-        entries: list[tuple[int, int, Path]] = []
-        total = 0
-        for d in (self.olean_dir, self.leck_records_dir, self.leck_objects_dir):
-            if not d.is_dir():
+    @contextmanager
+    def _try_prune_lock(self):
+        """Acquire a non-blocking cross-process prune lock so concurrent workers don't stampede."""
+        if not self._inproc_prune_lock.acquire(blocking=False):
+            yield False
+            return
+        fh = None
+        try:
+            if _fcntl is not None:
+                lock_path = self.root / ".prune.lock"
+                fh = lock_path.open("a+b")
+                try:
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+            yield True
+        finally:
+            if fh is not None:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            self._inproc_prune_lock.release()
+
+    def _collect_installed_leck_index(self) -> tuple[dict[str, set[Path]], int]:
+        """Scan `leck/installed/*.json`, remove broken markers, and map relpath -> marker paths."""
+        rel_to_markers: dict[str, set[Path]] = {}
+        removed = 0
+        if not self.leck_installed_dir.is_dir():
+            return rel_to_markers, 0
+        for marker in self.leck_installed_dir.iterdir():
+            if not marker.is_file() or marker.name.startswith(".") or not marker.name.endswith(".json"):
                 continue
-            for p in d.iterdir():
-                if not p.is_file() or p.name.startswith("."):
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except Exception:
+                marker.unlink(missing_ok=True)
+                removed += 1
+                continue
+            files = data.get("files") if isinstance(data, dict) else None
+            if not isinstance(files, list) or not files:
+                marker.unlink(missing_ok=True)
+                removed += 1
+                continue
+            valid = True
+            valid_rels: list[str] = []
+            for rel in files:
+                if not isinstance(rel, str) or "/" not in rel or ".." in rel.split("/"):
+                    valid = False
+                    break
+                if not (self.leck_dir / rel).is_file():
+                    valid = False
+                    break
+                valid_rels.append(rel)
+            if not valid:
+                marker.unlink(missing_ok=True)
+                removed += 1
+                continue
+            for rel in valid_rels:
+                rel_to_markers.setdefault(rel, set()).add(marker)
+        return rel_to_markers, removed
+
+    def _prune_ephemeral_locked(self, now: float) -> int:
+        """Clean stale `leck/queries`, `leck/staging`, `leck/locks`, and redundant installed `.leck.tar.gz`."""
+        removed = 0
+        q_cutoff = now - self.ephemeral_max_age_s
+        l_cutoff = now - (self.ephemeral_max_age_s * 2.0)
+
+        # 1. Stale files under leck/queries/** (preserve top-level subdirs records/objects/goals)
+        if self.leck_queries_dir.is_dir():
+            for root_str, _dirs, filenames in os.walk(self.leck_queries_dir):
+                root_p = Path(root_str)
+                for fname in filenames:
+                    p = root_p / fname
+                    try:
+                        if p.stat().st_mtime < q_cutoff:
+                            p.unlink(missing_ok=True)
+                            removed += 1
+                    except OSError:
+                        pass
+
+        # 2. Stale entries in leck/staging
+        if self.leck_staging_dir.is_dir():
+            for entry in self.leck_staging_dir.iterdir():
+                try:
+                    if entry.stat().st_mtime < q_cutoff:
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+
+        # 3. Stale lock files in leck/locks
+        if self.leck_locks_dir.is_dir():
+            for entry in self.leck_locks_dir.iterdir():
+                if not entry.is_file():
                     continue
                 try:
-                    st = p.stat()
-                    entries.append((st.st_mtime_ns, st.st_size, p))
-                    total += st.st_size
-                except FileNotFoundError:
+                    if entry.stat().st_mtime < l_cutoff:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+
+        # 4. Redundant *.leck.tar.gz in olean_dir that are already unpacked+installed locally (>10m old)
+        tar_cutoff = now - max(600.0, self.protect_age_s)
+        if self.olean_dir.is_dir() and self.leck_installed_dir.is_dir():
+            for p in self.olean_dir.iterdir():
+                if not p.name.endswith(".leck.tar.gz") or p.name.startswith(".") or not p.is_file():
                     continue
-        if total <= self.max_bytes:
-            return 0
-        entries.sort(key=lambda x: x[0])
-        evicted = 0
-        for _, size, p in entries:
-            if total <= self.max_bytes:
-                break
-            try:
-                p.unlink(missing_ok=True)
-                total -= size
-                evicted += 1
-            except OSError:
-                pass
-        return evicted
+                ckey = p.name[: -len(".leck.tar.gz")]
+                if not self.leck_installed_marker_path(ckey).is_file():
+                    continue
+                try:
+                    if p.stat().st_mtime < tar_cutoff:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+
+        return removed
+
+    def _should_run_ephemeral_sweep(self, now: float) -> bool:
+        if self.ephemeral_sweep_interval_s <= 0:
+            return True
+        stamp = self.root / ".prune_ephemeral.stamp"
+        try:
+            return (now - stamp.stat().st_mtime) >= self.ephemeral_sweep_interval_s
+        except OSError:
+            return True
+
+    def _touch_ephemeral_stamp(self) -> None:
+        stamp = self.root / ".prune_ephemeral.stamp"
+        try:
+            stamp.touch(exist_ok=True)
+            os.utime(stamp, None)
+        except OSError:
+            pass
+
+    def prune_lru(self, *, force_ephemeral: bool = False) -> int:
+        """Size-aware, hysteresis-governed, lock-protected cache eviction + ephemeral Leck hygiene.
+
+        - Uses a non-blocking cross-process lock (`.prune.lock`) so concurrent workers don't stampede.
+        - Cleans stale `leck/queries`, `leck/staging`, `leck/locks`, and redundant `.leck.tar.gz`.
+        - Evicts down to `low_watermark_ratio * max_bytes` (default 85%) once `max_bytes` is exceeded,
+          or further if host free disk space falls below `min_free_bytes`.
+        - Ranks candidates by `age_s * max(1.0, size_mib) * tier_mult` so giant one-shot Cut leaves
+          and unreferenced failed-job Leck blobs are evicted before small, frequently reused lemmas.
+        """
+        with self._try_prune_lock() as acquired:
+            if not acquired:
+                return 0
+            now = time.time()
+            evicted = 0
+
+            ran_ephemeral = False
+            if force_ephemeral or self._should_run_ephemeral_sweep(now):
+                evicted += self._prune_ephemeral_locked(now)
+                self._touch_ephemeral_stamp()
+                ran_ephemeral = True
+
+            # Scan persistent cache directories
+            entries: list[tuple[int, int, Path, str | None]] = []
+            total = 0
+            scan_dirs = (
+                (self.olean_dir, None),
+                (self.leck_records_dir, "records"),
+                (self.leck_objects_dir, "objects"),
+            )
+            for d, leck_sub in scan_dirs:
+                if not d.is_dir():
+                    continue
+                for p in d.iterdir():
+                    if not p.is_file() or p.name.startswith("."):
+                        continue
+                    try:
+                        st = p.stat()
+                    except FileNotFoundError:
+                        continue
+                    leck_rel = f"{leck_sub}/{p.name}" if leck_sub is not None else None
+                    entries.append((st.st_mtime_ns, st.st_size, p, leck_rel))
+                    total += st.st_size
+
+            # Determine if eviction is needed (cache cap OR whole-disk free floor)
+            disk_deficit = 0
+            if self.min_free_bytes > 0:
+                try:
+                    free_bytes = shutil.disk_usage(self.root).free
+                    if free_bytes < self.min_free_bytes:
+                        headroom = min(20 * _GIB, max(1 * _GIB, int(self.max_bytes * (1.0 - self.low_watermark_ratio))))
+                        disk_deficit = (self.min_free_bytes - free_bytes) + headroom
+                except OSError:
+                    pass
+
+            over_cap = total > self.max_bytes
+            if not over_cap and disk_deficit <= 0:
+                return evicted
+
+            # If we hit pressure and skipped the throttled ephemeral sweep, run it now first!
+            if not ran_ephemeral:
+                evicted += self._prune_ephemeral_locked(now)
+                self._touch_ephemeral_stamp()
+
+            target_bytes = int(self.max_bytes * self.low_watermark_ratio) if over_cap else total
+            if disk_deficit > 0:
+                target_bytes = min(target_bytes, max(0, total - disk_deficit))
+            if total <= target_bytes:
+                return evicted
+
+            rel_to_markers, broken_removed = self._collect_installed_leck_index()
+            evicted += broken_removed
+
+            # Score each candidate: higher score = evict FIRST.
+            # Small files (<= 1 MiB) reduce to pure LRU; huge unused files (e.g. 900 MiB Cut leaves)
+            # and unreferenced stale Leck objects (failed/rejected runs) are evicted much sooner.
+            protected_candidates: list[tuple[float, int, Path, str | None]] = []
+            eligible_candidates: list[tuple[float, int, Path, str | None]] = []
+            unreferenced_grace_s = max(1200.0, self.protect_age_s * 2.0)
+
+            for mtime_ns, size, p, leck_rel in entries:
+                age_s = max(1.0, now - (mtime_ns / 1e9))
+                size_mib = max(1.0, size / _MIB)
+                if p.name.endswith(".leck.tar.gz"):
+                    tier_mult = 100.0
+                elif leck_rel is not None and leck_rel not in rel_to_markers and age_s >= unreferenced_grace_s:
+                    tier_mult = 10.0
+                else:
+                    tier_mult = 1.0
+                score = age_s * size_mib * tier_mult
+                item = (score, size, p, leck_rel)
+                if age_s < self.protect_age_s:
+                    protected_candidates.append(item)
+                else:
+                    eligible_candidates.append(item)
+
+            eligible_candidates.sort(key=lambda x: x[0], reverse=True)
+
+            def _evict_from(candidates: list[tuple[float, int, Path, str | None]]) -> None:
+                nonlocal total, evicted
+                for _, size, p, leck_rel in candidates:
+                    if total <= target_bytes:
+                        break
+                    try:
+                        p.unlink()
+                        total -= size
+                        evicted += 1
+                    except FileNotFoundError:
+                        total -= size
+                        continue
+                    except OSError:
+                        continue
+                    if leck_rel is not None:
+                        for marker in rel_to_markers.pop(leck_rel, ()):
+                            try:
+                                marker.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+            _evict_from(eligible_candidates)
+
+            # Emergency pass: only touch hot (< protect_age_s) files if whole-disk free space is still critical
+            if disk_deficit > 0 and total > target_bytes and protected_candidates:
+                protected_candidates.sort(key=lambda x: x[0], reverse=True)
+                _evict_from(protected_candidates)
+
+            return evicted
