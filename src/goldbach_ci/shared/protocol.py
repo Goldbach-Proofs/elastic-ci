@@ -220,6 +220,7 @@ class JobSubmitMeta(BaseModel):
     task_id: str
     kind: Literal["verify_proof", "check_statement", "refute"]
     tier: str = "standard"
+    priority: int = Field(default=0, ge=0, le=10)
     compile_profile: str | None = None
     extra_compile_timeout_s: int = Field(default=0, ge=0)
     extra_replay_timeout_s: int = Field(default=0, ge=0)
@@ -244,6 +245,7 @@ class JobSubmitResponse(BaseModel):
     status: JobStatus
     phase: JobPhase = JobPhase.QUEUED
     tier: str
+    priority: int = 0
     uses_grh: bool = False
     bundle_sha256: str | None = None
     file_count: int = 0
@@ -755,6 +757,7 @@ class JobSummaryView(BaseModel):
     task_points: int | None = None
     kind: JobKind
     tier: str
+    priority: int = 0
     compile_profile: str | None = None
     extra_compile_timeout_s: int = 0
     extra_replay_timeout_s: int = 0

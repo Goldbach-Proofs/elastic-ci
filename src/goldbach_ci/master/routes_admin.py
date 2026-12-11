@@ -168,7 +168,11 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:
             runtime.enqueue_job_event(row, "cancelled")
-            if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+            if (
+                int(row.get("extra_compile_timeout_s") or 0) > 0
+                or int(row.get("extra_replay_timeout_s") or 0) > 0
+                or int(row.get("priority") or 0) > 0
+            ):
                 runtime.notify_all_tiers()
         return JobCancelResponse(
             job_id=job_id,

@@ -90,6 +90,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 status=JobStatus(existing["status"]),
                 phase=JobPhase(existing.get("phase") or JobPhase.QUEUED.value),
                 tier=existing["tier"],
+                priority=int(existing.get("priority") or 0),
                 bundle_sha256=existing["bundle_sha256"],
                 file_count=int(existing["file_count"]),
                 external_imports=sorted(json.loads(existing["external_dag_json"] or "{}").keys()),
@@ -307,6 +308,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             bundle_sha256=bundle_sha,
             file_count=file_count,
             max_attempts=cfg.max_attempts,
+            priority=parsed.priority,
             compile_profile=norm_compile_profile,
             extra_compile_timeout_s=parsed.extra_compile_timeout_s,
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
@@ -343,6 +345,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             status=JobStatus(row["status"]),
             phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
             tier=row["tier"],
+            priority=int(row.get("priority") or 0),
             uses_grh=uses_grh,
             bundle_sha256=row["bundle_sha256"],
             file_count=int(row["file_count"]),
@@ -416,7 +419,11 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:
             runtime.enqueue_job_event(row, "cancelled")
-            if int(row.get("extra_compile_timeout_s") or 0) > 0 or int(row.get("extra_replay_timeout_s") or 0) > 0:
+            if (
+                int(row.get("extra_compile_timeout_s") or 0) > 0
+                or int(row.get("extra_replay_timeout_s") or 0) > 0
+                or int(row.get("priority") or 0) > 0
+            ):
                 runtime.notify_all_tiers()
         return JobCancelResponse(
             job_id=job_id,

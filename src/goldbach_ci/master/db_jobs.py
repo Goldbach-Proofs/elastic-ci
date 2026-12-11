@@ -62,6 +62,7 @@ class JobsMixin:
         file_count: int,
         max_attempts: int = 2,
         target_main_sha: str | None = None,
+        priority: int = 0,
         compile_profile: str | None = None,
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
@@ -70,6 +71,7 @@ class JobsMixin:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
         log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
+        eff_priority = max(0, min(10, int(priority)))
         extra_c = max(0, int(extra_compile_timeout_s))
         extra_r = max(0, int(extra_replay_timeout_s))
         boost_reason = (timeout_boost_reason or "").strip()[:256]
@@ -80,7 +82,7 @@ class JobsMixin:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, compile_profile,
+                    job_id, task_id, kind, tier, priority, compile_profile,
                     extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
                     module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
@@ -90,7 +92,7 @@ class JobsMixin:
                     bundle_key, bundle_sha256, file_count, target_main_sha,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?,
                     ?, ?, ?,
@@ -106,6 +108,7 @@ class JobsMixin:
                     task_id,
                     kind.value,
                     tier,
+                    eff_priority,
                     compile_profile,
                     extra_c,
                     extra_r,
@@ -364,11 +367,13 @@ class JobsMixin:
         lease_timeout_s: int,
         max_concurrent_boosted_global: int = 0,
         max_concurrent_boosted_per_submitter: int = 0,
+        max_concurrent_priority_global: int = 0,
+        max_concurrent_priority_per_submitter: int = 0,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
-        Priority: build_base_snapshot > official goldbach-assembly > ordinary proof jobs.
-        When boosted concurrency limits are configured, temporarily throttled boosted jobs
+        Priority: build_base_snapshot > official goldbach-assembly > priority DESC > created_at ASC.
+        When boosted or priority concurrency limits are configured, temporarily throttled jobs
         are skipped without head-of-line blocking normal jobs behind them.
         """
         now_ts = time.time()
@@ -408,7 +413,7 @@ class JobsMixin:
                     "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, created_at ASC LIMIT 64",
+                    "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
                     (tier,),
                 ).fetchall()
             else:
@@ -417,7 +422,7 @@ class JobsMixin:
                     "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, created_at ASC LIMIT 64",
+                    "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
                     (tier,),
                 ).fetchall()
             if not candidates:
@@ -445,22 +450,113 @@ class JobsMixin:
                     k = _submitter_key(br)
                     running_boosted_by_sub[k] = running_boosted_by_sub.get(k, 0) + 1
 
-            row = None
-            for cand in candidates:
-                is_user_boosted = (
-                    cand["kind"] != JobKind.BUILD_BASE_SNAPSHOT.value
-                    and str(cand["submitter"] or "") != "goldbach-assembly"
-                    and (int(cand["extra_compile_timeout_s"] or 0) > 0 or int(cand["extra_replay_timeout_s"] or 0) > 0)
-                )
-                if enforce_boost_quota and is_user_boosted:
-                    if max_concurrent_boosted_global > 0 and running_boosted_global >= max_concurrent_boosted_global:
-                        continue
-                    if max_concurrent_boosted_per_submitter > 0:
-                        sk = _submitter_key(cand)
-                        if running_boosted_by_sub.get(sk, 0) >= max_concurrent_boosted_per_submitter:
+            enforce_prio_quota = max_concurrent_priority_global > 0 or max_concurrent_priority_per_submitter > 0
+            running_prio_global = 0
+            running_prio_by_sub: dict[str, int] = {}
+            if enforce_prio_quota:
+                prows = self._conn.execute(
+                    """
+                    SELECT submitter, submitter_github_id FROM jobs
+                    WHERE status = 'running'
+                      AND priority > 0
+                      AND kind IN ('verify_proof', 'refute')
+                      AND submitter != 'goldbach-assembly'
+                    """
+                ).fetchall()
+                running_prio_global = len(prows)
+                for pr in prows:
+                    k = _submitter_key(pr)
+                    running_prio_by_sub[k] = running_prio_by_sub.get(k, 0) + 1
+
+            def _pick_candidate(pool: list[sqlite3.Row]) -> sqlite3.Row | None:
+                for cand in pool:
+                    is_user_boosted = (
+                        cand["kind"] != JobKind.BUILD_BASE_SNAPSHOT.value
+                        and str(cand["submitter"] or "") != "goldbach-assembly"
+                        and (int(cand["extra_compile_timeout_s"] or 0) > 0 or int(cand["extra_replay_timeout_s"] or 0) > 0)
+                    )
+                    if enforce_boost_quota and is_user_boosted:
+                        if max_concurrent_boosted_global > 0 and running_boosted_global >= max_concurrent_boosted_global:
                             continue
-                row = cand
-                break
+                        if max_concurrent_boosted_per_submitter > 0:
+                            sk = _submitter_key(cand)
+                            if running_boosted_by_sub.get(sk, 0) >= max_concurrent_boosted_per_submitter:
+                                continue
+                    is_user_priority = (
+                        cand["kind"] in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value)
+                        and str(cand["submitter"] or "") != "goldbach-assembly"
+                        and int(cand["priority"] or 0) > 0
+                    )
+                    if enforce_prio_quota and is_user_priority:
+                        if max_concurrent_priority_global > 0 and running_prio_global >= max_concurrent_priority_global:
+                            continue
+                        if max_concurrent_priority_per_submitter > 0:
+                            sk = _submitter_key(cand)
+                            if running_prio_by_sub.get(sk, 0) >= max_concurrent_priority_per_submitter:
+                                continue
+                    return cand
+                return None
+
+            row = _pick_candidate(candidates)
+            if row is None and enforce_prio_quota and not (target_snap and base_snapshot_id != target_snap):
+                # Prevent head-of-line starvation when >64 queued priority jobs are throttled by quota:
+                # 1) First consider quota-exempt check_statement jobs and unthrottled submitters' priority > 0 jobs
+                #    (when global priority quota is not saturated).
+                stmt_clause = "" if can_run_stmt else "AND kind != 'check_statement' "
+                global_prio_full = (
+                    max_concurrent_priority_global > 0
+                    and running_prio_global >= max_concurrent_priority_global
+                )
+                if not global_prio_full and max_concurrent_priority_per_submitter > 0:
+                    excl_parts: list[str] = []
+                    excl_params: list[Any] = [tier]
+                    throttled_gh = [
+                        int(k[3:])
+                        for k, cnt in running_prio_by_sub.items()
+                        if k.startswith("gh:") and cnt >= max_concurrent_priority_per_submitter
+                    ]
+                    throttled_sub = [
+                        k[4:]
+                        for k, cnt in running_prio_by_sub.items()
+                        if k.startswith("sub:") and cnt >= max_concurrent_priority_per_submitter
+                    ]
+                    if throttled_gh:
+                        ph = ",".join("?" for _ in throttled_gh)
+                        excl_parts.append(f"(submitter_github_id IS NOT NULL AND submitter_github_id IN ({ph}))")
+                        excl_params.extend(throttled_gh)
+                    if throttled_sub:
+                        ph = ",".join("?" for _ in throttled_sub)
+                        excl_parts.append(
+                            f"(submitter_github_id IS NULL AND LOWER(TRIM(COALESCE(submitter, ''))) IN ({ph}))"
+                        )
+                        excl_params.extend(throttled_sub)
+                    unthrottled_clause = f"AND NOT ({' OR '.join(excl_parts)}) " if excl_parts else ""
+                    if can_run_stmt:
+                        prio_filter = f"(kind = 'check_statement' OR (priority > 0 {unthrottled_clause}))"
+                    else:
+                        prio_filter = f"(kind != 'check_statement' AND priority > 0 {unthrottled_clause})"
+                    prio_fallback = self._conn.execute(
+                        f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND {prio_filter} "
+                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        tuple(excl_params),
+                    ).fetchall()
+                    row = _pick_candidate(prio_fallback)
+                elif can_run_stmt:
+                    stmt_fallback = self._conn.execute(
+                        "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'check_statement' "
+                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        (tier,),
+                    ).fetchall()
+                    row = _pick_candidate(stmt_fallback)
+
+                # 2) Finally fall back to normal (priority = 0) jobs.
+                if row is None:
+                    fallback_candidates = self._conn.execute(
+                        f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND priority = 0 {stmt_clause}"
+                        "ORDER BY created_at ASC LIMIT 64",
+                        (tier,),
+                    ).fetchall()
+                    row = _pick_candidate(fallback_candidates)
             if row is None:
                 return None
 
@@ -896,6 +992,7 @@ class JobsMixin:
             task_id=r["task_id"],
             kind=JobKind(r["kind"]),
             tier=r["tier"],
+            priority=int(r["priority"] or 0) if "priority" in r.keys() else 0,
             compile_profile=r["compile_profile"] if "compile_profile" in r.keys() else None,
             extra_compile_timeout_s=int(r["extra_compile_timeout_s"] or 0) if "extra_compile_timeout_s" in r.keys() else 0,
             extra_replay_timeout_s=int(r["extra_replay_timeout_s"] or 0) if "extra_replay_timeout_s" in r.keys() else 0,
