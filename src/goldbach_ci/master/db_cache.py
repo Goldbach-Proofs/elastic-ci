@@ -350,3 +350,12 @@ class CacheAndOutboxMixin:
                 (attempts, time.time() + backoff, error[:1000], outbox_id),
             )
             self._conn.commit()
+
+    def mark_outbox_dead_letter(self, outbox_id: int, attempts: int, error: str) -> None:
+        """Terminate an outbox row after a permanent non-retryable 4xx rejection from goldbach-web."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE web_outbox SET attempts = ?, delivered_at = ?, last_error = ? WHERE id = ?",
+                (attempts, utc_iso(), f"dead_letter:{error}"[:1000], outbox_id),
+            )
+            self._conn.commit()
