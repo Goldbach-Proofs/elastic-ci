@@ -285,6 +285,49 @@ def resolve_statement_imports(
     )
 
 
+# Lean term-local scope headers used in the imported Erdős statements. Keep
+# global opens, arbitrary namespaces and standalone "scoped" forbidden.
+_TERM_OPEN_NAMES = frozenset(
+    "ArithmeticFunction ArithmeticFunction.sigma Asymptotics BigOperators Cardinal Configuration "
+    "ENNReal EuclideanGeometry Filter Finset MeasureTheory Metric Nat Ordinal Polynomial Real Set "
+    "SimpleGraph Topology".split()
+)
+_TERM_SCOPED_NAMES = frozenset(
+    "ArithmeticFunction ArithmeticFunction.omega ArithmeticFunction.sigma Asymptotics BigOperators "
+    "Cardinal Classical ENNReal EuclideanGeometry Finset NNReal Nat Nat.Prime Omega Ordinal Pointwise "
+    "Polynomial Real Topology omega".split()
+)
+
+
+def _is_local_open_header(line: str) -> bool:
+    # A whole ASCII header on its own line, without comments, aliases or options.
+    if not (line.startswith("open ") and line.endswith(" in")):
+        return False
+    names = line[5:-3].split(" ")
+    scoped = names[0] == "scoped"
+    if scoped:
+        names = names[1:]
+    allowed = _TERM_SCOPED_NAMES if scoped else _TERM_OPEN_NAMES
+    return 1 <= len(names) <= 4 and all(name in allowed for name in names)
+
+
+def _forbidden_statement_token(statement: str) -> str | None:
+    # Only recognize a header at a possible term start, with a following
+    # body. Scan that body normally. Never rewrite the input to hashing or Leck.
+    lines = statement.rstrip(" \t\r\n").split("\n")
+    term_start = True
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip(" \t\r")
+        if not line:
+            continue
+        if term_start and index + 1 < len(lines) and _is_local_open_header(line):
+            continue
+        if match := STATEMENT_FORBIDDEN_RE.search(raw_line):
+            return match.group(0)
+        term_start = line == "(" or line.endswith((";", ":="))
+    return None
+
+
 def validate_statement_text(statement: str) -> list[GuardViolation]:
     violations: list[GuardViolation] = []
     if not statement or not statement.strip():
@@ -294,10 +337,10 @@ def validate_statement_text(statement: str) -> list[GuardViolation]:
         violations.append(GuardViolation("<statement>", "statement_too_large", "frozen_statement exceeds 8192 bytes"))
     if any(ch in BIDI_OR_INVISIBLE for ch in statement):
         violations.append(GuardViolation("<statement>", "invisible_char", "bidi or invisible character detected"))
-    m = STATEMENT_FORBIDDEN_RE.search(statement)
-    if m:
+    token = _forbidden_statement_token(statement)
+    if token:
         violations.append(
-            GuardViolation("<statement>", "forbidden_statement_token", f"forbidden token in statement: {m.group(0)!r}")
+            GuardViolation("<statement>", "forbidden_statement_token", f"forbidden token in statement: {token!r}")
         )
     return violations
 
