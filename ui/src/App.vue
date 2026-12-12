@@ -374,7 +374,7 @@ onUnmounted(() => {
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Goldbach CI v4</span>
-        <span class="badge b-info">{{ pubStatus?.service_version || "4.5.2" }}</span>
+        <span class="badge b-info">{{ pubStatus?.service_version || "4.5.3" }}</span>
       </div>
       <nav class="tabs">
         <button class="tab" :class="{ active: tab === 'status' }" @click="tab = 'status'">
