@@ -63,6 +63,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             parsed = JobSubmitMeta.model_validate_json(meta)
         except Exception as exc:
             return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
+        parse_ms = int((time.monotonic() - t0) * 1000)
 
         if parsed.tier not in cfg.tiers:
             if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
@@ -99,7 +100,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 effective_compile_timeout_s=ex_lim.compile_timeout_s,
                 effective_replay_timeout_s=ex_lim.replay_timeout_s,
                 effective_job_timeout_s=ex_lim.effective_job_timeout_s(),
-                guard_ms=0,
+                parse_ms=existing["parse_ms"],
+                guard_ms=existing["guard_ms"],
                 queued_at=parse_dt(existing["created_at"]) or utc_now(),
             )
             return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
@@ -317,6 +319,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
             timeout_boost_reason=parsed.timeout_boost_reason,
             target_main_sha=target_main_sha,
+            parse_ms=parse_ms,
+            guard_ms=guard_ms,
         )
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
@@ -358,7 +362,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             effective_compile_timeout_s=eff_lim.compile_timeout_s,
             effective_replay_timeout_s=eff_lim.replay_timeout_s,
             effective_job_timeout_s=eff_lim.effective_job_timeout_s(),
-            guard_ms=guard_ms,
+            parse_ms=row["parse_ms"],
+            guard_ms=row["guard_ms"],
             queued_at=parse_dt(row["created_at"]) or utc_now(),
         )
         return JSONResponse(status_code=202 if created else 200, content=resp.model_dump(mode="json"))

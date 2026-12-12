@@ -67,7 +67,7 @@ from .leck_runner import (
     export_module_leck_bundle_to_file,
     install_leck_bundle_manifest,
 )
-from .sandbox import SandboxRunner
+from .sandbox import SandboxRunner, sandbox_cpu_observer
 from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 
 LOG = logging.getLogger("goldbach_ci.worker")
@@ -759,6 +759,11 @@ class WorkerAgent:
         log_stop = asyncio.Event()
         log_flusher = asyncio.create_task(self._log_flush_loop(job_id, lease.lease_token, log_file, log_stop))
         t_all = time.monotonic()
+        observed_cpu_us: int | None = None
+
+        def observe_cpu(usage_us: int) -> None:
+            nonlocal observed_cpu_us
+            observed_cpu_us = (observed_cpu_us or 0) + usage_us
 
         try:
             prof_part = f", compile_profile={lease.compile_profile}" if lease.compile_profile else ""
@@ -768,18 +773,20 @@ class WorkerAgent:
                 f"module={lease.module}{prof_part}, compile_timeout={lim.compile_timeout_s}s, "
                 f"replay_timeout={lim.replay_timeout_s}s, job_timeout={lim.effective_job_timeout_s()}s) ==="
             )
-            if self.cfg.mock_executor:
-                result_req, local_artifact_paths = await self._run_mock_job(lease, job_tmp, log_line, cancel_event)
-            elif lease.kind == JobKind.CHECK_STATEMENT:
-                result_req, local_artifact_paths = await self._run_statement_job(lease, job_tmp, log_line, cancel_event)
-            elif lease.kind == JobKind.BUILD_BASE_SNAPSHOT:
-                result_req, local_artifact_paths = await self._run_base_snapshot_job(
-                    lease, job_tmp, log_line, cancel_event
-                )
-            else:
-                result_req, local_artifact_paths = await self._run_proof_job(lease, job_tmp, log_line, cancel_event)
+            with sandbox_cpu_observer.set(observe_cpu):
+                if self.cfg.mock_executor:
+                    result_req, local_artifact_paths = await self._run_mock_job(lease, job_tmp, log_line, cancel_event)
+                elif lease.kind == JobKind.CHECK_STATEMENT:
+                    result_req, local_artifact_paths = await self._run_statement_job(lease, job_tmp, log_line, cancel_event)
+                elif lease.kind == JobKind.BUILD_BASE_SNAPSHOT:
+                    result_req, local_artifact_paths = await self._run_base_snapshot_job(
+                        lease, job_tmp, log_line, cancel_event
+                    )
+                else:
+                    result_req, local_artifact_paths = await self._run_proof_job(lease, job_tmp, log_line, cancel_event)
 
             result_req.metrics.total_ms = int((time.monotonic() - t_all) * 1000)
+            result_req.metrics.observed_sandbox_cpu_usec = observed_cpu_us
             log_stop.set()
             await log_flusher
             await self._flush_log_once(job_id, lease.lease_token, log_file, eof=True)
@@ -830,7 +837,10 @@ class WorkerAgent:
                     verdict=Verdict.ERROR,
                     error_code="worker_exception",
                     diagnostic=str(exc)[:4000],
-                    metrics=JobMetrics(total_ms=int((time.monotonic() - t_all) * 1000)),
+                    metrics=JobMetrics(
+                        total_ms=int((time.monotonic() - t_all) * 1000),
+                        observed_sandbox_cpu_usec=observed_cpu_us,
+                    ),
                 )
                 await self._client.post(
                     f"/api/worker/v1/jobs/{job_id}/result",
