@@ -80,6 +80,8 @@ installation_id = 186036038
 private_key_path = "/etc/goldbach-ci/github-app.pem"
 poll_interval_s = 60
 merge_interval_s = 120
+merge_backlog_interval_s = 5
+merge_batch_size = 32
 dry_run = false
 
 [alerts]
