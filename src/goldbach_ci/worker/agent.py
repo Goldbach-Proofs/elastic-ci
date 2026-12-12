@@ -18,6 +18,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -1056,6 +1057,24 @@ class WorkerAgent:
             all_keys = self._compute_dag_cache_keys(all_dag, all_hashes, snap_id, self.cfg.expected_lean_version)
             leck_store = self.cache.root / "leck"
 
+            leck_targets: list[tuple[str, str]] = []
+            for mod, ckey in all_keys.items():
+                if (
+                    mod in lease.external_dag
+                    and self.cache.check_leck_bundle_installed(ckey)[0]
+                    and not self.cache.pending_upload_path(ckey, ArtifactKind.LECK_RECORD).exists()
+                ):
+                    # Already installed & confirmed in remote cache; avoid re-tarring/gzipping
+                    # tens of GiB of existing external Cut dependencies on every accepted job.
+                    continue
+                leck_targets.append((mod, ckey))
+
+            await self._report_phase(
+                lease,
+                JobPhase.REPLAYING,
+                f"packing cache ({len(leck_targets)}/{len(all_keys)} modules)...",
+            )
+
             def _publish_accepted_artifacts() -> list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]]:
                 published: list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]] = []
                 for mod, cm in sub_res.compiled.items():
@@ -1079,7 +1098,12 @@ class WorkerAgent:
                         )
                     )
                 leck_upload_dir = job_tmp / "_leck_upload"
-                for mod, ckey in all_keys.items():
+                leck_upload_dir.mkdir(parents=True, exist_ok=True)
+
+                def _pack_one_leck(
+                    item: tuple[str, str],
+                ) -> tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor] | None:
+                    mod, ckey = item
                     # Stage portable .leck.tar.gz inside job_tmp for OSS upload instead of permanently
                     # duplicating the already-unpacked cache/leck/{objects,records} into cache/olean/.
                     # `shutil.rmtree(job_tmp)` in `finally:` reclaims the tarball automatically after upload.
@@ -1089,26 +1113,36 @@ class WorkerAgent:
                         leck_store, mod, leck_dst, compresslevel=1, out_manifest=manifest
                     )
                     if size is None:
-                        continue
+                        return None
                     if manifest:
                         self.cache.mark_leck_bundle_installed(ckey, manifest, bundle_bytes=size)
                     self.cache.pin_pending_upload(ckey, ArtifactKind.LECK_RECORD, leck_files=manifest)
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(leck_dst)
-                    published.append(
-                        (
-                            (ckey, ArtifactKind.LECK_RECORD),
-                            leck_dst,
-                            ArtifactDescriptor(
-                                cache_key=ckey,
-                                module=mod,
-                                kind=ArtifactKind.LECK_RECORD,
-                                size_bytes=size,
-                                sha256=sha_hex,
-                                md5_b64=md5_b64,
-                                is_dep_rebuild=(mod in lease.external_dag),
-                            ),
-                        )
+                    return (
+                        (ckey, ArtifactKind.LECK_RECORD),
+                        leck_dst,
+                        ArtifactDescriptor(
+                            cache_key=ckey,
+                            module=mod,
+                            kind=ArtifactKind.LECK_RECORD,
+                            size_bytes=size,
+                            sha256=sha_hex,
+                            md5_b64=md5_b64,
+                            is_dep_rebuild=(mod in lease.external_dag),
+                        ),
                     )
+
+                if leck_targets:
+                    pack_workers = min(4, len(leck_targets))
+                    if pack_workers > 1:
+                        with ThreadPoolExecutor(max_workers=pack_workers) as pool:
+                            for entry in pool.map(_pack_one_leck, leck_targets):
+                                if entry is not None:
+                                    published.append(entry)
+                    else:
+                        entry = _pack_one_leck(leck_targets[0])
+                        if entry is not None:
+                            published.append(entry)
                 return published
 
             for key_pair, art_path, desc in await asyncio.to_thread(_publish_accepted_artifacts):

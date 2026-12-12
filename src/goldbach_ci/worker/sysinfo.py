@@ -104,7 +104,7 @@ def _sample_zram_sysfs() -> tuple[float, float, float, float | None]:
 
 
 def _sample_slice_memory(sandbox_slice: str) -> tuple[float, float]:
-    """Read cgroup v2 memory.current and memory.max for the configured worker guardrail slice."""
+    """Read cgroup v2 Working Set memory (memory.current - inactive_file) and memory.max."""
     if not sandbox_slice.strip():
         return 0.0, 0.0
     cg = _slice_cgroup_dir(sandbox_slice)
@@ -114,7 +114,16 @@ def _sample_slice_memory(sandbox_slice: str) -> tuple[float, float]:
     max_mb = 0.0
     try:
         cur_bytes = int((cg / "memory.current").read_text(encoding="ascii").strip())
-        cur_mb = round(cur_bytes / (1024 * 1024), 1)
+        inactive_file = 0
+        try:
+            for line in (cg / "memory.stat").read_text(encoding="ascii").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "inactive_file" and parts[1].isdigit():
+                    inactive_file = int(parts[1])
+                    break
+        except OSError:
+            pass
+        cur_mb = round(max(0, cur_bytes - inactive_file) / (1024 * 1024), 1)
     except (OSError, ValueError):
         pass
     try:

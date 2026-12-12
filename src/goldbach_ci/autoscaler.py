@@ -438,6 +438,30 @@ def _read_mem_avail_gb() -> float:
     return 0.0
 
 
+def _read_cgroup_working_set_bytes(sdir: Path) -> int:
+    """Return cgroup v2 Working Set memory: max(0, memory.current - inactive_file).
+
+    Large sequential `.olean` / `.leck.tar.gz` reads & writes can inflate `memory.current`
+    with 60-80+ GiB of immediately reclaimable cold page cache (`inactive_file`) while host
+    available RAM is still plentiful. Subtracting `inactive_file` matches Kubernetes/cAdvisor
+    Working Set semantics and avoids false memory-pressure scale-downs.
+    """
+    raw = (sdir / "memory.current").read_text(encoding="ascii").strip()
+    if not raw.isdigit():
+        return 0
+    current = int(raw)
+    inactive_file = 0
+    try:
+        for line in (sdir / "memory.stat").read_text(encoding="ascii").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "inactive_file" and parts[1].isdigit():
+                inactive_file = int(parts[1])
+                break
+    except OSError:
+        pass
+    return max(0, current - inactive_file)
+
+
 def _read_slice_mem_gb(slice_name: str) -> tuple[float, float]:
     if not slice_name:
         return 0.0, 0.0
@@ -447,9 +471,8 @@ def _read_slice_mem_gb(slice_name: str) -> tuple[float, float]:
     ram_gb = 0.0
     swap_gb = 0.0
     try:
-        raw = (sdir / "memory.current").read_text(encoding="ascii").strip()
-        if raw.isdigit():
-            ram_gb = round(int(raw) / (1024**3), 2)
+        ws_bytes = _read_cgroup_working_set_bytes(sdir)
+        ram_gb = round(ws_bytes / (1024**3), 2)
     except OSError:
         pass
     try:
