@@ -74,6 +74,54 @@ LOG = logging.getLogger("goldbach_ci.worker")
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
 
+class _JobCancelledError(Exception):
+    """Internal sentinel raised when Master cancels an active job mid-stage."""
+
+
+async def _await_with_cancel(
+    coro: Any,
+    *,
+    cancel_event: asyncio.Event | None,
+    timeout: float | None = None,
+) -> Any:
+    """Await `coro` while racing against `cancel_event` and optional `timeout`."""
+    if cancel_event is not None and cancel_event.is_set():
+        if hasattr(coro, "close"):
+            coro.close()
+        raise _JobCancelledError("cancelled by master")
+
+    work_task = asyncio.create_task(coro)
+    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+    wait_set: set[asyncio.Task[Any]] = {work_task}
+    if cancel_task is not None:
+        wait_set.add(cancel_task)
+
+    try:
+        done, pending = await asyncio.wait(wait_set, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if work_task in done:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+            return work_task.result()
+
+        # Either cancelled or timed out: abort in-flight work cleanly.
+        work_task.cancel()
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+        await asyncio.gather(work_task, *([cancel_task] if cancel_task is not None else []), return_exceptions=True)
+
+        if cancel_task is not None and cancel_task in done:
+            raise _JobCancelledError("cancelled by master")
+        raise TimeoutError()
+    except BaseException:
+        if not work_task.done():
+            work_task.cancel()
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+        await asyncio.gather(work_task, *([cancel_task] if cancel_task is not None else []), return_exceptions=True)
+        raise
+
+
 def _worker_id_from_jwt(token: str) -> str:
     """Extract the `sub` worker_id claim from a worker JWT without needing the signing secret."""
     parts = (token or "").strip().split(".")
@@ -742,6 +790,9 @@ class WorkerAgent:
                 json=result_req.model_dump(mode="json"),
                 headers=self._auth_headers(),
             )
+            if res.status_code == 403 and (cancel_event.is_set() or result_req.error_code == "cancelled"):
+                LOG.info("Job %s already cancelled on Master; skipping result/upload follow-up", job_id)
+                return
             res.raise_for_status()
             result_resp = JobResultResponse.model_validate(res.json())
 
@@ -834,8 +885,23 @@ class WorkerAgent:
         await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
         assert lease.bundle_get_url is not None
         try:
-            raw_archive = await asyncio.wait_for(
-                self._download_bytes(lease.bundle_get_url, category="bundle"), timeout=max(1.0, fetch_budget)
+            raw_archive = await _await_with_cancel(
+                self._download_bytes(lease.bundle_get_url, category="bundle"),
+                cancel_event=cancel_event,
+                timeout=max(1.0, fetch_budget),
+            )
+        except _JobCancelledError:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            log_line("[CANCEL] Job cancelled by master during bundle download")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cancelled",
+                    diagnostic="cancelled by master",
+                    metrics=metrics,
+                ),
+                artifact_paths,
             )
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
@@ -913,6 +979,19 @@ class WorkerAgent:
         )
         if dep_err is not None:
             return dep_err, artifact_paths
+        if cancel_event.is_set():
+            log_line("[CANCEL] Job cancelled by master before compiling")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cancelled",
+                    diagnostic="cancelled by master",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
         snap_id = self._base_snapshot_id or ""
 
         # 4. Compile submission DAG modules in parallel (independent compile_timeout_s, live-extensible!)
@@ -980,6 +1059,19 @@ class WorkerAgent:
         )
 
         # 5. Final kernel judgment via `leck match` CLI (independent replay_timeout_s, live-extensible!)
+        if cancel_event.is_set():
+            log_line("[CANCEL] Job cancelled by master before Leck replay")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cancelled",
+                    diagnostic="cancelled by master",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
         await self._report_phase(lease, JobPhase.REPLAYING, "leck kernel replay")
         t_replay_start = time.monotonic()
 
@@ -1036,7 +1128,7 @@ class WorkerAgent:
         # 6. On ACCEPTED: publish ALL segmented submission .oleans + paired .leck.tar.gz into host shared cache & OSS
         # Run all disk copying, hashing, and streaming gzip packaging in a worker thread so the asyncio
         # event loop (heartbeats & lease renewals) stays 100% responsive even on multi-GiB proof bundles.
-        if leck_out.verdict == Verdict.ACCEPTED:
+        if leck_out.verdict == Verdict.ACCEPTED and not cancel_event.is_set():
             sub_src_hashes = {
                 mod: files_sha256[relpath_from_module(mod)]
                 for mod in lease.submission_dag
@@ -1209,6 +1301,8 @@ class WorkerAgent:
 
         def _scan_local_cache() -> None:
             for mod, ckey in ext_keys.items():
+                if cancel_event.is_set():
+                    return
                 hit = self.cache.get(ArtifactKind.OLEAN, ckey)
                 if hit is not None:
                     try:
@@ -1257,16 +1351,26 @@ class WorkerAgent:
 
         async def _prepare_and_fetch_cache() -> None:
             nonlocal source_mismatch_err
+            if cancel_event.is_set():
+                raise _JobCancelledError("cancelled by master")
             await asyncio.to_thread(_scan_local_cache)
+            if cancel_event.is_set():
+                raise _JobCancelledError("cancelled by master")
 
             if pending_local_leck_installs:
                 local_sem = asyncio.Semaphore(fetch_conc)
 
                 async def _install_one_local(ckey: str, leck_path: Path) -> None:
+                    if cancel_event.is_set():
+                        return
                     async with local_sem:
+                        if cancel_event.is_set():
+                            return
                         await asyncio.to_thread(_install_local_leck_file, ckey, leck_path)
 
                 await asyncio.gather(*(_install_one_local(ck, p) for ck, p in pending_local_leck_installs))
+                if cancel_event.is_set():
+                    raise _JobCancelledError("cancelled by master")
 
             if not remote_queries:
                 return
@@ -1277,20 +1381,30 @@ class WorkerAgent:
 
             async with self._make_external_http_client(timeout_s=300.0) as ext_client:
                 for offset in range(0, len(remote_queries), batch_size):
+                    if cancel_event.is_set():
+                        raise _JobCancelledError("cancelled by master")
                     batch = remote_queries[offset : offset + batch_size]
                     cg_resp = await self._client.post(
                         f"/api/worker/v1/jobs/{lease.job_id}/cache-get",
                         json=CacheGetRequest(lease_token=lease.lease_token, items=batch).model_dump(mode="json"),
                         headers=self._auth_headers(),
                     )
+                    if cg_resp.status_code == 403 and cancel_event.is_set():
+                        raise _JobCancelledError("cancelled by master")
                     cg_resp.raise_for_status()
                     cg = CacheGetResponse.model_validate(cg_resp.json())
 
                     async def _fetch_grant(grant: Any) -> None:
+                        if cancel_event.is_set():
+                            return
                         async with dl_sem:
+                            if cancel_event.is_set():
+                                return
                             data = await self._download_bytes(
                                 grant.url, client=ext_client, category=grant.kind.value
                             )
+                            if cancel_event.is_set():
+                                return
                             if grant.sha256:
                                 actual_sha = await asyncio.to_thread(sha256_bytes, data)
                                 if actual_sha != grant.sha256:
@@ -1313,15 +1427,19 @@ class WorkerAgent:
 
                     if cg.grants:
                         await asyncio.gather(*(_fetch_grant(g) for g in cg.grants))
+                        if cancel_event.is_set():
+                            raise _JobCancelledError("cancelled by master")
 
                     async def _fetch_missing_source(src_grant: Any) -> None:
                         nonlocal source_mismatch_err
-                        if source_mismatch_err is not None:
+                        if source_mismatch_err is not None or cancel_event.is_set():
                             return
                         async with dl_sem:
-                            if source_mismatch_err is not None:
+                            if source_mismatch_err is not None or cancel_event.is_set():
                                 return
                             raw_src = await self._download_bytes(src_grant.url, client=ext_client)
+                            if cancel_event.is_set():
+                                return
                             actual_digest = await asyncio.to_thread(sha256_bytes, raw_src)
                             expected_pinned = lease.external_sources_sha256.get(src_grant.module)
                             if actual_digest != src_grant.sha256 or (
@@ -1345,13 +1463,30 @@ class WorkerAgent:
 
                     if cg.missing_sources:
                         await asyncio.gather(*(_fetch_missing_source(sg) for sg in cg.missing_sources))
+                        if cancel_event.is_set():
+                            raise _JobCancelledError("cancelled by master")
                         if source_mismatch_err is not None:
                             return
 
         fetch_budget = stage_budget(limits.cache_fetch_timeout_s)
         remaining_fetch = max(1.0, fetch_budget - (time.monotonic() - t_fetch))
         try:
-            await asyncio.wait_for(_prepare_and_fetch_cache(), timeout=remaining_fetch)
+            await _await_with_cancel(
+                _prepare_and_fetch_cache(),
+                cancel_event=cancel_event,
+                timeout=remaining_fetch,
+            )
+        except _JobCancelledError:
+            metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            log_line("[CANCEL] Job cancelled by master during cache/source fetch")
+            return JobResultRequest(
+                lease_token=lease.lease_token,
+                verdict=Verdict.ERROR,
+                error_code="cancelled",
+                diagnostic="cancelled by master",
+                metrics=metrics,
+                new_artifacts=new_artifacts,
+            )
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
             log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
@@ -1549,6 +1684,19 @@ class WorkerAgent:
         )
         if dep_err is not None:
             return dep_err, artifact_paths
+        if cancel_event.is_set():
+            log_line("[CANCEL] Job cancelled by master before checking statement")
+            return (
+                JobResultRequest(
+                    lease_token=lease.lease_token,
+                    verdict=Verdict.ERROR,
+                    error_code="cancelled",
+                    diagnostic="cancelled by master",
+                    metrics=metrics,
+                    new_artifacts=new_artifacts,
+                ),
+                artifact_paths,
+            )
 
         stmt_budget = stage_budget(limits.statement_timeout_s)
         if stmt_budget <= 0:
