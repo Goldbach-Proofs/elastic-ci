@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import sqlite3
 import tarfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
 
+from goldbach_ci.master import routes_web
 from goldbach_ci.master.app import create_app
 from goldbach_ci.master.db import MasterStore
 from goldbach_ci.master.git_repo import ProofRepoManager
@@ -22,6 +26,7 @@ from goldbach_ci.shared.config import MasterConfig, WorkerConfig
 from goldbach_ci.shared.hashing import sha256_bytes, sha256_text
 from goldbach_ci.shared.policy import MAX_SINGLE_FILE_BYTES, validate_bundle
 from goldbach_ci.shared.protocol import BundleProfile, ResourceLimits, TrustLevel
+from goldbach_ci.worker import sandbox
 from goldbach_ci.worker.agent import WorkerAgent
 from goldbach_ci.worker.preflight import run_worker_preflight
 
@@ -84,8 +89,107 @@ def build_test_master(tmp_path: Path, *, remote_cache: bool = True):
     return cfg, store, storage, repo, app
 
 
+async def test_submission_timings_survive_duplicate_and_lease_retry(tmp_path: Path, monkeypatch) -> None:
+    cfg, store, _storage, _repo, app = build_test_master(tmp_path, remote_cache=False)
+    clock = iter((10.0, 10.125, 10.5, 20.0, 20.25))
+    monkeypatch.setattr(routes_web, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    web_headers = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    token = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-1", tier="standard").jwt
+    worker_headers = {"Authorization": f"Bearer {token}"}
+    meta = {
+        "job_id": "job-ingress-timing",
+        "task_id": "L-ingress-timing",
+        "kind": "check_statement",
+        "module": "Conjectures.Cuts.IngressTiming",
+        "frozen_statement": "True",
+        "statement_sha256": sha256_text("True"),
+        "submitter": "alice",
+        "submitted_at": datetime.now(UTC).isoformat(),
+    }
+    job_url = f"/ci/v4/jobs/{meta['job_id']}"
+    lease_url = "/api/worker/v1/jobs/lease?wait=0"
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        submitted = await client.post("/ci/v4/jobs", headers=web_headers, data={"meta": json.dumps(meta)})
+        assert submitted.status_code == 202, submitted.text
+        assert (submitted.json()["parse_ms"], submitted.json()["guard_ms"]) == (125, 500)
+
+        duplicate = await client.post("/ci/v4/jobs", headers=web_headers, data={"meta": json.dumps(meta)})
+        assert duplicate.status_code == 200, duplicate.text
+        assert (duplicate.json()["parse_ms"], duplicate.json()["guard_ms"]) == (125, 500)
+
+        queued = await client.get(job_url, headers=web_headers)
+        assert (queued.json()["parse_ms"], queued.json()["guard_ms"]) == (125, 500)
+        first_lease = await client.post(lease_url, headers=worker_headers, json={})
+        assert first_lease.status_code == 200, first_lease.text
+        with store._lock:
+            store._conn.execute("UPDATE jobs SET lease_expires_at = 0 WHERE job_id = ?", (meta["job_id"],))
+            store._conn.commit()
+        requeued, failed = store.reap_expired_leases(cfg.lease_timeout_s)
+        assert len(requeued) == 1 and not failed
+        retry = await client.get(job_url, headers=web_headers)
+        assert (retry.json()["parse_ms"], retry.json()["guard_ms"]) == (125, 500)
+
+        second_lease = await client.post(lease_url, headers=worker_headers, json={})
+        assert second_lease.status_code == 200, second_lease.text
+        assert second_lease.json()["attempt"] == 2
+        completed = await client.post(
+            f"/api/worker/v1/jobs/{meta['job_id']}/result",
+            headers=worker_headers,
+            json={
+                "lease_token": second_lease.json()["lease_token"],
+                "verdict": "accepted",
+                "metrics": {"guard_ms": 0, "compile_ms": 77, "observed_sandbox_cpu_usec": 0},
+            },
+        )
+        assert completed.status_code == 200 and completed.json()["recorded"], completed.text
+        detail = (await client.get(job_url, headers=web_headers)).json()
+        assert (detail["parse_ms"], detail["guard_ms"]) == (125, 500)
+        assert detail["metrics"]["guard_ms"] == 500
+        assert detail["metrics"]["compile_ms"] == 77
+        assert detail["metrics"]["observed_sandbox_cpu_usec"] == 0
+        assert [tuple(row) for row in store._conn.execute(
+            "SELECT attempt, guard_ms, observed_sandbox_cpu_usec FROM job_metrics WHERE job_id = ?",
+            (meta["job_id"],),
+        )] == [(2, 500, 0)]
+    store.close()
+
+
+def test_legacy_ingress_timings_are_unknown_after_migration(tmp_path: Path) -> None:
+    db_path = tmp_path / "master.sqlite"
+    logs_dir = tmp_path / "logs"
+    store = MasterStore(db_path, logs_dir)
+    store.close()
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        for column in ("parse_ms", "guard_ms"):
+            if column in columns:
+                conn.execute(f"ALTER TABLE jobs DROP COLUMN {column}")
+        metric_columns = {row[1] for row in conn.execute("PRAGMA table_info(job_metrics)")}
+        if "observed_sandbox_cpu_usec" in metric_columns:
+            conn.execute("ALTER TABLE job_metrics DROP COLUMN observed_sandbox_cpu_usec")
+        conn.execute(
+            "INSERT INTO jobs (job_id, task_id, kind, tier, module, status, submitted_at, created_at) "
+            "VALUES ('legacy', 'L-old', 'check_statement', 'standard', 'Legacy', 'accepted', ?, ?)",
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO job_metrics (job_id, attempt, worker_id, tier, verdict, recorded_at) "
+            "VALUES ('legacy', 1, 'std-1', 'standard', 'accepted', '2026-01-01T00:00:01Z')"
+        )
+    store = MasterStore(db_path, logs_dir)
+    try:
+        detail = store.get_job_detail("legacy")
+        assert detail is not None and detail.metrics is not None
+        assert detail.parse_ms is None and detail.guard_ms is None
+        assert detail.metrics.guard_ms is None
+        assert detail.metrics.observed_sandbox_cpu_usec is None
+        assert store._conn.execute("SELECT observed_sandbox_cpu_usec FROM job_metrics").fetchone()[0] is None
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
-async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Path) -> None:
+async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Path, monkeypatch) -> None:
     cfg, store, storage, _repo, app = build_test_master(tmp_path, remote_cache=True)
     transport = httpx2.ASGITransport(app=app)
 
@@ -162,6 +266,63 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         hb = await agent.send_heartbeat_once()
         assert hb is not None and not hb.drain
 
+        async def fake_spawn(*cmd, **kwargs):
+            unit = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--unit="))
+            cgroup = tmp_path / f"{unit}.service"
+            cgroup.mkdir()
+            cpu_stat = cgroup / "cpu.stat"
+            initial, final = {
+                "compile": (10, 30),
+                "replay": (40, None),
+                "missing": (None, None),
+                "warmup": (1000, 2000),
+            }[cmd[-1]]
+            if initial is not None:
+                cpu_stat.write_text(f"usage_usec {initial}\n", encoding="ascii")
+
+            class FakeProcess:
+                pid = 123
+                returncode = None
+
+                async def communicate(self):
+                    await asyncio.sleep(0)  # Give the monitor its first poll.
+                    if final is None:
+                        cpu_stat.unlink(missing_ok=True)
+                    else:
+                        cpu_stat.write_text(f"usage_usec {final}\n", encoding="ascii")
+                    self.returncode = 1
+                    return b"", b""
+
+            return FakeProcess()
+
+        def cleanup(unit):
+            (tmp_path / f"{unit}.service" / "cpu.stat").unlink(missing_ok=True)
+            return "exit-code", None
+
+        monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(sandbox, "_slice_cgroup_dir", lambda name: tmp_path)
+        monkeypatch.setattr(sandbox.asyncio, "create_subprocess_exec", fake_spawn)
+        monkeypatch.setattr(sandbox, "_inspect_and_cleanup_systemd_unit", cleanup)
+        runner = sandbox.SandboxRunner(mode="systemd")
+        start_warmup = asyncio.Event()
+
+        async def run_sandbox(command):
+            await runner.run(command, cwd=tmp_path, env={}, limits=cfg.tiers["standard"], timeout_s=60)
+
+        async def warmup():
+            await start_warmup.wait()
+            await run_sandbox(["warmup"])
+
+        original_executor = agent._run_mock_job
+
+        async def run_with_sampled_sandboxes(*args):
+            start_warmup.set()
+            await asyncio.gather(run_sandbox(["compile"]), run_sandbox(["replay"]), run_sandbox(["missing"]))
+            await warmup_task
+            return await original_executor(*args)
+
+        warmup_task = asyncio.create_task(warmup())
+        monkeypatch.setattr(agent, "_run_mock_job", run_with_sampled_sandboxes)
         ran = await agent.run_one_job(wait_s=1)
         assert ran is True
 
@@ -181,6 +342,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         assert detail["metrics"]["cache_misses"] == 1
         assert detail["metrics"]["dep_compile_ms"] > 0
         assert detail["metrics"]["compile_ms"] > 0
+        assert detail["metrics"]["observed_sandbox_cpu_usec"] == 70
 
         log_resp = await client.get(
             "/ci/v4/jobs/job-e2e-001/log?offset=0",
@@ -234,6 +396,7 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         ).json()
         assert d2["metrics"]["cache_hits"] == 1
         assert d2["metrics"]["cache_misses"] == 0
+        assert d2["metrics"]["observed_sandbox_cpu_usec"] is None
 
         # 7. Verify Vue SPA static serving & history fallback
         spa = await client.get("/admin/jobs/job-e2e-001")

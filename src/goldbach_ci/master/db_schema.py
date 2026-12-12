@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     bundle_sha256               TEXT,
     file_count                  INTEGER NOT NULL DEFAULT 0,
     target_main_sha             TEXT,
+    parse_ms                    INTEGER,
+    guard_ms                    INTEGER,
 
     status                      TEXT NOT NULL,
     phase                       TEXT NOT NULL DEFAULT 'queued',
@@ -100,6 +102,7 @@ CREATE TABLE IF NOT EXISTS job_metrics (
     cache_hits        INTEGER NOT NULL DEFAULT 0,
     cache_misses      INTEGER NOT NULL DEFAULT 0,
     dep_rebuilt_count INTEGER NOT NULL DEFAULT 0,
+    observed_sandbox_cpu_usec INTEGER,
     recorded_at       TEXT NOT NULL,
     PRIMARY KEY (job_id, attempt)
 );
@@ -325,7 +328,10 @@ class MasterStoreBase:
             ("jobs", "extra_compile_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
             ("jobs", "extra_replay_timeout_s", "INTEGER NOT NULL DEFAULT 0"),
             ("jobs", "timeout_boost_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "parse_ms", "INTEGER"),
+            ("jobs", "guard_ms", "INTEGER"),
             ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("job_metrics", "observed_sandbox_cpu_usec", "INTEGER"),
             ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
             ("workers", "worker_cpu_cores", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "worker_mem_mb", "REAL NOT NULL DEFAULT 0.0"),

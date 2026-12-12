@@ -12,6 +12,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -21,6 +22,7 @@ import psutil
 from ..shared.protocol import ResourceLimits
 
 LOG = logging.getLogger("goldbach_ci.worker.sandbox")
+sandbox_cpu_observer: ContextVar[Callable[[int], None] | None] = ContextVar("sandbox_cpu_observer", default=None)
 
 FORWARDED_ENV_KEYS = (
     "PATH",
@@ -325,6 +327,7 @@ class SandboxRunner:
         on_stdout_line: Callable[[str], None] | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
     ) -> ExecResult:
+        observe_cpu = sandbox_cpu_observer.get()
         self.ensure_pool_limits(limits)
         full_cmd, unit = self.build_command(
             cmd,
@@ -358,6 +361,15 @@ class SandboxRunner:
         live_stats = _LiveSandboxStats()
         self._active_sandboxes[run_key] = live_stats
 
+        observed_cpu_us: int | None = None
+
+        def sample_cpu(cpu_stat: Path) -> int | None:
+            nonlocal observed_cpu_us
+            usage_us = _read_cgroup_cpu_usec(cpu_stat)
+            if usage_us is not None and (observed_cpu_us is None or usage_us > observed_cpu_us):
+                observed_cpu_us = usage_us
+            return usage_us
+
         async def monitor_proc() -> None:
             nonlocal peak_total_bytes, peak_ram_bytes, peak_swap_bytes, oom_detected, timed_out, cancelled
             deadline = t0 + timeout_s
@@ -387,7 +399,7 @@ class SandboxRunner:
                     live_stats.cur_swap_bytes = cg_swap_cur
                     live_stats.peak_mem_bytes = peak_total_bytes
 
-                    usage_us = _read_cgroup_cpu_usec(cgroup_dir / "cpu.stat")
+                    usage_us = sample_cpu(cgroup_dir / "cpu.stat")
                     if usage_us is not None:
                         if prev_cpu_us is not None and prev_cpu_ts is not None:
                             dt = now_mono - prev_cpu_ts
@@ -487,6 +499,10 @@ class SandboxRunner:
         finally:
             self._active_sandboxes.pop(run_key, None)
             mon.cancel()
+            if observe_cpu is not None and cgroup_dir is not None:
+                sample_cpu(cgroup_dir / "cpu.stat")
+                if observed_cpu_us is not None:
+                    observe_cpu(observed_cpu_us)
             try:
                 await mon
             except asyncio.CancelledError:
@@ -568,7 +584,8 @@ def _read_cgroup_cpu_usec(path: Path) -> int | None:
         for line in path.read_text(encoding="ascii").splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[0] == "usage_usec":
-                return int(parts[1])
+                usage_us = int(parts[1])
+                return usage_us if usage_us >= 0 else None
     except (OSError, ValueError):
         pass
     return None

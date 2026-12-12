@@ -172,7 +172,7 @@ class SourceGrant(BaseModel):
 
 class JobMetrics(BaseModel):
     queue_wait_ms: int = 0
-    guard_ms: int = 0
+    guard_ms: int | None = 0
     cache_fetch_ms: int = 0
     dep_compile_ms: int = 0
     compile_ms: int = 0
@@ -184,6 +184,16 @@ class JobMetrics(BaseModel):
     cache_hits: int = 0
     cache_misses: int = 0
     dep_rebuilt_count: int = 0
+    observed_sandbox_cpu_usec: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**63 - 1,
+        description=(
+            "Sampled lower bound for this attempt: sum of the maximum observed cgroup v2 usage_usec "
+            "per job sandbox unit. May omit unobserved units and CPU after the final sample. "
+            "Excludes work outside those units; null when no sample was available."
+        ),
+    )
 
 
 class BaseSnapshotRef(BaseModel):
@@ -262,7 +272,12 @@ class JobSubmitResponse(BaseModel):
     effective_compile_timeout_s: int | None = None
     effective_replay_timeout_s: int | None = None
     effective_job_timeout_s: int | None = None
-    guard_ms: int = 0
+    parse_ms: int | None = Field(
+        default=None, description="Wall time in ms for meta JSON decoding and JobSubmitMeta validation only."
+    )
+    guard_ms: int | None = Field(
+        default=None, description="Wall time in ms from the start of meta validation through ingress checks and commit pinning."
+    )
     queued_at: datetime
 
 
@@ -999,6 +1014,8 @@ class JobDetailResponse(JobSummaryView):
     effective_replay_timeout_s: int | None = None
     effective_job_timeout_s: int | None = None
     timeout_boost_history: list[TimeoutBoostAuditEntry] = Field(default_factory=list)
+    parse_ms: int | None = None
+    guard_ms: int | None = None
     manifest: ProofManifest | None = None
     metrics: JobMetrics | None = None
     archive_commit_sha: str | None = None

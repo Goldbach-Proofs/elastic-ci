@@ -69,6 +69,8 @@ class JobsMixin:
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
         timeout_boost_reason: str = "",
+        parse_ms: int | None = None,
+        guard_ms: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
@@ -91,7 +93,7 @@ class JobsMixin:
                     submission_dag_json, external_dag_json, external_sources_sha256_json,
                     submitter, submitter_github_id, submitted_at,
                     model, harness, harness_version, callback_url,
-                    bundle_key, bundle_sha256, file_count, target_main_sha,
+                    bundle_key, bundle_sha256, file_count, target_main_sha, parse_ms, guard_ms,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
@@ -101,7 +103,7 @@ class JobsMixin:
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
                     ?, ?, '', ?, 0, ?, ?, ?
                 )
                 """,
@@ -135,6 +137,8 @@ class JobsMixin:
                     bundle_sha256,
                     file_count,
                     target_main_sha,
+                    parse_ms,
+                    guard_ms,
                     JobStatus.QUEUED.value,
                     JobPhase.QUEUED.value,
                     now_iso,
@@ -814,8 +818,8 @@ class JobsMixin:
                     job_id, attempt, worker_id, tier, verdict,
                     queue_wait_ms, guard_ms, cache_fetch_ms, dep_compile_ms, compile_ms, leck_replay_ms,
                     total_ms, file_count, olean_total_mb, peak_mem_mb,
-                    cache_hits, cache_misses, dep_rebuilt_count, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cache_hits, cache_misses, dep_rebuilt_count, observed_sandbox_cpu_usec, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -824,7 +828,7 @@ class JobsMixin:
                     row["tier"],
                     verdict.value,
                     metrics.queue_wait_ms,
-                    metrics.guard_ms,
+                    row["guard_ms"] if row["guard_ms"] is not None else (metrics.guard_ms or 0),
                     metrics.cache_fetch_ms,
                     metrics.dep_compile_ms,
                     metrics.compile_ms,
@@ -836,6 +840,7 @@ class JobsMixin:
                     metrics.cache_hits,
                     metrics.cache_misses,
                     metrics.dep_rebuilt_count,
+                    metrics.observed_sandbox_cpu_usec,
                     now_iso,
                 ),
             )
@@ -1022,7 +1027,7 @@ class JobsMixin:
         metrics = (
             JobMetrics(
                 queue_wait_ms=int(mrow["queue_wait_ms"]),
-                guard_ms=int(mrow["guard_ms"]),
+                guard_ms=r["guard_ms"],
                 cache_fetch_ms=int(mrow["cache_fetch_ms"]),
                 dep_compile_ms=int(mrow["dep_compile_ms"]),
                 compile_ms=int(mrow["compile_ms"]),
@@ -1034,6 +1039,7 @@ class JobsMixin:
                 cache_hits=int(mrow["cache_hits"]),
                 cache_misses=int(mrow["cache_misses"]),
                 dep_rebuilt_count=int(mrow["dep_rebuilt_count"]),
+                observed_sandbox_cpu_usec=mrow["observed_sandbox_cpu_usec"],
             )
             if mrow
             else None
@@ -1055,6 +1061,8 @@ class JobsMixin:
             log_bytes=int(r["log_bytes"]),
             timeout_boost_reason=str(r["timeout_boost_reason"] or "") if "timeout_boost_reason" in r.keys() else "",
             timeout_boost_history=boost_history,
+            parse_ms=r["parse_ms"],
+            guard_ms=r["guard_ms"],
             manifest=manifest,
             metrics=metrics,
             archive_commit_sha=r["archive_commit_sha"],
