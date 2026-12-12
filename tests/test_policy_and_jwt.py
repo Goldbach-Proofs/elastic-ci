@@ -267,6 +267,46 @@ def test_statement_guard() -> None:
     assert any(v.code == "forbidden_statement_token" for v in validate_statement_text("sorry"))
 
 
+def test_erdos_708_local_scopes() -> None:
+    # Same term prologue as the frozen L-erdos-p708, with a small body.
+    statement = (
+        "(\nopen scoped Classical in\nletI := Classical.propDecidable;\n"
+        "open Filter in\n(∀ᶠ n : ℕ in atTop, n = n)\n)"
+    )
+    assert validate_statement_text(statement) == []
+    assert validate_statement_text(statement.replace("\n", "\r\n")) == []
+    assert validate_statement_text("open Filter Real in\nopen scoped Topology in\nTrue") == []
+    assert validate_statement_text("let p : Prop :=\n  open scoped Classical in\n  True;\np") == []
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "open Filter\nTrue",
+        "open scoped Classical\nTrue",
+        "scoped Classical in\nTrue",
+        "open Filter in\n  ",
+        "open UnknownNamespace in\nTrue",
+        "open Filter in True",
+        "open scoped in\nTrue",
+        "True\nopen Filter in\nTrue",
+        "open Filter in -- trailing comment\nTrue",
+        "open Filter in\nopen Real\nTrue",
+        "open Filter in\nopen scoped Classical in\nsorry",
+        "open Filter in\nimport Mathlib\nTrue",
+        "open scoped Classical in\n#check True",
+    ],
+)
+def test_statement_guard_still_rejects_commands_and_forbidden_bodies(statement: str) -> None:
+    assert any(v.code == "forbidden_statement_token" for v in validate_statement_text(statement))
+
+
+def test_local_scope_does_not_hide_other_statement_violations() -> None:
+    assert validate_statement_text("open Filter in\nsorry")[0].message == "forbidden token in statement: 'sorry'"
+    assert validate_statement_text("open Filter in\nTrue\u200b")[0].code == "invisible_char"
+    assert validate_statement_text("open Filter in\n" + "x" * 8192)[0].code == "statement_too_large"
+
+
 def test_stateless_jwt_issue_verify_and_trust_gate() -> None:
     secret = "s" * 48
     issued = issue_worker_jwt(secret=secret, worker_id="std-1", tier="standard", trust=TrustLevel.TRUSTED, days=30)
