@@ -272,3 +272,20 @@ async def test_autoscaler_records_per_worker_and_all_tier_telemetry(tmp_path: Pa
     assert wmap["grh-1"]["mem_mb"] == 37500.5
     assert wmap["grh-1"]["stage"] == "compiling"
 
+
+def test_read_cgroup_working_set_bytes_subtracts_inactive_file(tmp_path: Path) -> None:
+    from goldbach_ci.autoscaler import _read_cgroup_working_set_bytes
+
+    gib = 1024**3
+    (tmp_path / "memory.current").write_text(str(180 * gib), encoding="ascii")
+    (tmp_path / "memory.stat").write_text(
+        f"anon {70 * gib}\nfile {95 * gib}\ninactive_file {85 * gib}\nactive_file {10 * gib}\n",
+        encoding="ascii",
+    )
+    assert _read_cgroup_working_set_bytes(tmp_path) == 95 * gib
+
+    # Falls back to full memory.current when memory.stat is absent
+    (tmp_path / "memory.stat").unlink()
+    assert _read_cgroup_working_set_bytes(tmp_path) == 180 * gib
+
+
