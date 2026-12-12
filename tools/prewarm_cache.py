@@ -201,7 +201,11 @@ def desired_concurrency(db_path: Path, cache_root: Path, max_lanes: int) -> tupl
         return 0, f"grh_busy(running_grh={running_grh})"
     if running_grh >= 4 or avail_gb < 80.0:
         return min(2, max_lanes), f"moderate(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
-    return min(3, max_lanes), f"idle(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
+    ram_budget_lanes = max(1, int((avail_gb - 64.0) // 10.0))
+    if running_grh >= 2 or avail_gb < 140.0:
+        mid_cap = max(3, max_lanes // 2)
+        return min(mid_cap, max_lanes, ram_budget_lanes), f"light(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
+    return min(max_lanes, ram_budget_lanes), f"idle(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
 
 
 async def main() -> None:
