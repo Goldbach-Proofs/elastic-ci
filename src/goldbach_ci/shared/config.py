@@ -40,6 +40,8 @@ class GitHubSyncConfig(BaseModel):
     local_git_dir: str = "/var/lib/goldbach-ci-v4/proof-repo.git"
     poll_interval_s: int = 60
     merge_interval_s: int = 120
+    merge_backlog_interval_s: int = Field(default=5, ge=1, le=60)
+    merge_batch_size: int = Field(default=32, ge=1, le=100)
     dry_run: bool = False
     base_trigger_paths: list[str] = Field(
         default_factory=lambda: [

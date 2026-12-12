@@ -605,7 +605,7 @@ class ProofRepoManager:
                     )
                 return results
 
-            await self._run_git_async(["push", "origin", f"HEAD:refs/heads/{batch_branch}"], cwd=work, timeout=120)
+            await self._run_git_async(["push", "origin", f"HEAD:refs/heads/{batch_branch}"], cwd=work, timeout=180)
             pr_url, pr_number, merged_sha = await self._open_and_merge_pr(committed, batch_branch, branch)
             for job, csha in committed:
                 results.append(
@@ -665,7 +665,7 @@ class ProofRepoManager:
                 f"| @{job.get('submitter', '-')} | `{job.get('model') or '-'}` | `{(job.get('harness') or '-')}{hv}` |"
             )
         title = f"ci(merge-train): merge {len(committed)} verified proof(s)"
-        async with httpx2.AsyncClient(timeout=20.0) as client:
+        async with httpx2.AsyncClient(timeout=45.0) as client:
             create = await client.post(
                 f"https://api.github.com/repos/{self.cfg.repo}/pulls",
                 headers=headers,

@@ -68,6 +68,7 @@ class MasterRuntime:
         self._task_points_bulk: dict[str, int] = {}
         self._task_points_bulk_expires: float = 0.0
         self._task_points_bulk_lock = asyncio.Lock()
+        self._merge_train_has_more: bool = False
 
     def _web_origin(self) -> str:
         from urllib.parse import urlsplit
@@ -821,11 +822,18 @@ class MasterRuntime:
 
     async def _merge_train_loop(self) -> None:
         while not self._stop.is_set():
+            self._merge_train_has_more = False
             try:
                 await self.run_merge_train_once()
             except Exception:
+                self._merge_train_has_more = False
                 LOG.exception("Merge train error")
-            await self._sleep(self.cfg.github_sync.merge_interval_s)
+            sleep_s = (
+                min(self.cfg.github_sync.merge_backlog_interval_s, self.cfg.github_sync.merge_interval_s)
+                if self._merge_train_has_more
+                else self.cfg.github_sync.merge_interval_s
+            )
+            await self._sleep(sleep_s)
 
     async def reclaim_conflict_job_cache(self, job_id: str) -> tuple[int, int]:
         """Reclaim OSS/local dead-cache artifacts produced exclusively by a conflict job.
@@ -864,23 +872,40 @@ class MasterRuntime:
         return deleted_remote, len(evicted_keys)
 
     async def run_merge_train_once(self) -> int:
-        pending = self.store.list_pending_archives(limit=16)
+        batch_size = max(1, int(self.cfg.github_sync.merge_batch_size))
+        raw_pending = self.store.list_pending_archives(limit=batch_size + 1)
+        has_more = len(raw_pending) > batch_size
+        pending = raw_pending[:batch_size]
+        self._merge_train_has_more = has_more
         if not pending:
             return 0
-        payloads: list[tuple[dict[str, Any], bytes]] = []
-        for job in pending:
+
+        # Fetch submission bundles concurrently (up to 8 in flight) while keeping
+        # original FIFO ordering for deterministic merge-train commits.
+        fetch_sem = asyncio.Semaphore(8)
+
+        async def _fetch_one(job: dict[str, Any]) -> tuple[dict[str, Any], bytes | None, Exception | None]:
             if not job.get("bundle_key"):
-                continue
-            try:
-                blob = await self.storage.get_bytes(job["bundle_key"])
-                payloads.append((job, blob))
-            except Exception as exc:
+                return job, None, None
+            async with fetch_sem:
+                try:
+                    blob = await self.storage.get_bytes(job["bundle_key"])
+                    return job, blob, None
+                except Exception as exc:
+                    return job, None, exc
+
+        fetched = await asyncio.gather(*(_fetch_one(job) for job in pending))
+        payloads: list[tuple[dict[str, Any], bytes]] = []
+        for job, blob, exc in fetched:
+            if exc is not None:
                 updated = self.store.mark_job_archived(
                     job["job_id"], status=ArchiveStatus.CONFLICT, error=f"missing bundle: {exc}"
                 )
                 if updated:
                     self.enqueue_archived_event(updated)
                     await self.reclaim_conflict_job_cache(job["job_id"])
+            elif blob is not None:
+                payloads.append((job, blob))
         if not payloads:
             return 0
         outcomes = await self.repo.merge_batch(payloads)
