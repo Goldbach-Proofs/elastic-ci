@@ -203,6 +203,8 @@ class AutoscalerEngine:
 
         online_non_draining = [w for w in sample.workers if w.status == "online" and not w.drain_requested]
         draining = [w for w in sample.workers if w.status in ("online", "draining") and w.is_draining]
+        idle_draining = [w for w in draining if not w.active_job_id]
+        busy_draining_count = len(draining) - len(idle_draining)
         idle_workers = [w for w in online_non_draining if w.is_idle]
         compiling_workers = [w for w in online_non_draining if w.is_compiling]
         replaying_workers = [w for w in online_non_draining if w.is_replaying]
@@ -212,7 +214,9 @@ class AutoscalerEngine:
         idle_count = len(idle_workers)
         compiling_count = len(compiling_workers)
         replaying_count = len(replaying_workers)
-        total_present = active_count + draining_count
+        # Idle draining workers consume no active job slot and can be reclaimed in-place
+        # via undrain during scale-up; busy draining workers still occupy a slot until done.
+        occupied_slots = active_count + busy_draining_count
 
         def _make(action: ActionKind, targets: list[str], reason: str) -> ScalingDecision:
             return ScalingDecision(
@@ -296,7 +300,7 @@ class AutoscalerEngine:
         if sample.disk_swap_mb > self.cfg.scale_up_max_disk_swap_mb:
             headroom_blockers.append(f"disk_swap={sample.disk_swap_mb:.0f}M>{self.cfg.scale_up_max_disk_swap_mb:.0f}M")
 
-        if queue_demand and not headroom_blockers and total_present < self.cfg.max_workers:
+        if queue_demand and not headroom_blockers and occupied_slots < self.cfg.max_workers:
             self._scale_up_streak += 1
             self._idle_since_ts = None
             in_up_cd = (now - self._last_scale_up_ts) < self.cfg.scale_up_cooldown_s
@@ -308,7 +312,7 @@ class AutoscalerEngine:
                     and avg_slice_ram < self.cfg.scale_up_burst_max_slice_ram_gb
                 )
                 want = self.cfg.scale_up_burst_step if is_burst else self.cfg.scale_up_step
-                room = max(0, self.cfg.max_workers - total_present)
+                room = max(0, self.cfg.max_workers - occupied_slots)
                 step = min(want, room)
                 targets = self._pick_scale_up_targets(sample, step)
                 if targets:
@@ -367,13 +371,26 @@ class AutoscalerEngine:
     def _pick_scale_up_targets(self, sample: SignalSample, count: int) -> list[str]:
         if count <= 0:
             return []
-        present = {w.index for w in sample.workers if w.status in ("online", "draining")}
-        candidates = sorted(
-            idx
-            for idx in sample.provisioned_indices
-            if 1 <= idx <= self.cfg.max_workers and idx not in present
+        # 1. Reclaim already-online idle draining slots first (e.g. stale persisted drain_requested=1
+        #    after a host reboot or recently drained idle slots) before starting higher-index units.
+        idle_draining_indices = sorted(
+            w.index
+            for w in sample.workers
+            if 1 <= w.index <= self.cfg.max_workers
+            and w.status in ("online", "draining")
+            and w.is_draining
+            and not w.active_job_id
         )
-        return [f"{self.cfg.worker_prefix}{idx}" for idx in candidates[:count]]
+        picked: list[int] = list(idle_draining_indices[:count])
+        if len(picked) < count:
+            present = {w.index for w in sample.workers if w.status in ("online", "draining")}
+            offline_candidates = sorted(
+                idx
+                for idx in sample.provisioned_indices
+                if 1 <= idx <= self.cfg.max_workers and idx not in present
+            )
+            picked.extend(offline_candidates[: count - len(picked)])
+        return [f"{self.cfg.worker_prefix}{idx}" for idx in picked]
 
     def _pick_scale_down_victim(
         self,
@@ -681,6 +698,11 @@ class AutoscalerWatchdog:
             return executed
 
         if decision.action == "scale_up":
+            idle_draining_ids = {
+                w.worker_id
+                for w in sample.workers
+                if w.status in ("online", "draining") and w.is_draining and not w.active_job_id
+            }
             for wid in decision.targets:
                 # Clear stale drain flag if worker row still exists in Master DB
                 await self._client.post(
@@ -690,7 +712,8 @@ class AutoscalerWatchdog:
                 )
                 unit = self.cfg.service_template.format(worker_id=wid)
                 subprocess.run(["systemctl", "start", unit], check=False, capture_output=True)
-                executed.append(f"start:{unit}")
+                tag = "undrain+start" if wid in idle_draining_ids else "start"
+                executed.append(f"{tag}:{unit}")
 
         elif decision.action in ("pressure_scale_down", "idle_scale_down"):
             for wid in decision.targets:

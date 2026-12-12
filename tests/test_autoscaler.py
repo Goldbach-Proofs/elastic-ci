@@ -289,3 +289,46 @@ def test_read_cgroup_working_set_bytes_subtracts_inactive_file(tmp_path: Path) -
     assert _read_cgroup_working_set_bytes(tmp_path) == 180 * gib
 
 
+def test_scale_up_prefers_undraining_idle_draining_slots_before_new_units() -> None:
+    cfg = AutoscalerConfig(min_workers=6, base_workers=8, max_workers=12, dry_run=True)
+    eng = AutoscalerEngine(cfg)
+
+    # Case 1: grh-1..6 busy, grh-7 & grh-8 online+draining+idle (e.g. stale drain_requested after reboot),
+    # burst queue wants +4 -> MUST reclaim grh-7, grh-8 first, then start grh-9, grh-10.
+    w8 = _mk_workers(8, busy_indices={1, 2, 3, 4, 5, 6}, draining_indices={7, 8}, stage="compiling")
+    assert eng.evaluate(_sample(1000, workers=w8, queued=40, load1=5.0, slice_ram=40.0)).action == "noop"
+    assert eng.evaluate(_sample(1015, workers=w8, queued=40, load1=5.0, slice_ram=40.0)).action == "noop"
+    d = eng.evaluate(_sample(1030, workers=w8, queued=40, load1=5.0, slice_ram=40.0))
+    assert d.action == "scale_up"
+    assert d.targets == ["grh-7", "grh-8", "grh-9", "grh-10"]
+
+    # Case 2: All 12 slots present, with 10 active + 2 idle draining (grh-7, grh-8).
+    # occupied_slots=10 < max_workers=12 -> MUST still reclaim grh-7 & grh-8 instead of deadlocking at max_workers!
+    eng2 = AutoscalerEngine(cfg)
+    w12 = _mk_workers(
+        12,
+        busy_indices={1, 2, 3, 4, 5, 6, 9, 10, 11, 12},
+        draining_indices={7, 8},
+        stage="replaying",
+    )
+    for t in (2000, 2015):
+        assert eng2.evaluate(_sample(t, workers=w12, queued=20, load1=8.0, slice_ram=60.0)).action == "noop"
+    d2 = eng2.evaluate(_sample(2030, workers=w12, queued=20, load1=8.0, slice_ram=60.0))
+    assert d2.action == "scale_up"
+    assert d2.targets == ["grh-7", "grh-8"]
+
+    # Case 3: Busy draining workers MUST still occupy a slot and MUST NOT be picked as undrain targets
+    # when max_workers is already reached by active + busy_draining.
+    eng3 = AutoscalerEngine(cfg)
+    w12_busy_drain = _mk_workers(
+        12,
+        busy_indices=set(range(1, 13)),
+        draining_indices={7, 8},
+        stage="replaying",
+    )
+    for t in (3000, 3015, 3030):
+        d3 = eng3.evaluate(_sample(t, workers=w12_busy_drain, queued=20, load1=8.0, slice_ram=60.0))
+        assert d3.action == "noop"
+
+
+
