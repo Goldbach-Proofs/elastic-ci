@@ -288,6 +288,7 @@ class WorkerConfig(BaseModel):
     cache_min_free_disk_gb: float = 0.0
     min_free_disk_gb: float = 5.0
     cache_fetch_concurrency: int = 6
+    oss_use_internal: bool = False  # Rewrite *.oss-<region>.aliyuncs.com -> *-internal.aliyuncs.com (same-region ECS)
 
     # Execution & sandbox
     sandbox: Literal["systemd", "subprocess"] = "systemd"
@@ -369,4 +370,11 @@ class WorkerConfig(BaseModel):
             cfg.cache_low_watermark_ratio = float(os.environ["CI_WORKER_CACHE_LOW_WATERMARK_RATIO"])
         if os.environ.get("CI_WORKER_CACHE_MIN_FREE_DISK_GB"):
             cfg.cache_min_free_disk_gb = max(0.0, float(os.environ["CI_WORKER_CACHE_MIN_FREE_DISK_GB"]))
+        if os.environ.get("CI_WORKER_OSS_USE_INTERNAL"):
+            cfg.oss_use_internal = os.environ["CI_WORKER_OSS_USE_INTERNAL"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
         return cfg

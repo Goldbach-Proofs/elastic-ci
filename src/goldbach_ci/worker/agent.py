@@ -21,6 +21,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
 import psutil
@@ -1900,17 +1901,31 @@ class WorkerAgent:
             http2=_HTTP2_AVAILABLE,
         )
 
+    def _rewrite_oss_url(self, url: str) -> str:
+        """Rewrite public Alibaba Cloud OSS URLs to their free same-region `-internal` endpoint when configured."""
+        if not self.cfg.oss_use_internal or not url:
+            return url
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if host.endswith(".aliyuncs.com") and ".oss-" in host and not host.endswith("-internal.aliyuncs.com"):
+            new_host = host[: -len(".aliyuncs.com")] + "-internal.aliyuncs.com"
+            netloc = f"{new_host}:{parts.port}" if parts.port else new_host
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        return url
+
     async def _download_bytes(
         self, url: str, *, client: httpx2.AsyncClient | None = None, category: str | None = None
     ) -> bytes:
         rel = self._master_relative_storage_path(url)
         if rel is not None:
             resp = await self._client.get(rel)
-        elif client is not None:
-            resp = await client.get(url)
         else:
-            async with self._make_external_http_client(timeout_s=120.0) as ext:
-                resp = await ext.get(url)
+            target_url = self._rewrite_oss_url(url)
+            if client is not None:
+                resp = await client.get(target_url)
+            else:
+                async with self._make_external_http_client(timeout_s=120.0) as ext:
+                    resp = await ext.get(target_url)
         resp.raise_for_status()
         if category and not (rel is not None and "__repo_source__" in rel):
             self._oss_traffic.record_get(category, len(resp.content))
@@ -1964,7 +1979,8 @@ class WorkerAgent:
                         if rel is not None:
                             resp = await self._client.put(rel, content=_stream_file(path), headers=headers)
                         else:
-                            resp = await ext.put(g.url, content=_stream_file(path), headers=headers)
+                            put_url = self._rewrite_oss_url(g.url)
+                            resp = await ext.put(put_url, content=_stream_file(path), headers=headers)
                         if resp.status_code in (200, 201):
                             self._oss_traffic.record_put(g.kind.value, size_bytes)
                             return UploadedItem(
