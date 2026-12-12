@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from ..shared.hashing import sha256_bytes, sha256_text
 from ..shared.policy import (
-    MAX_BUNDLE_ARCHIVE_BYTES,
+    BUNDLE_LIMITS,
     is_grh_import,
     resolve_statement_imports,
     validate_bundle,
@@ -152,9 +152,10 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         elif parsed.kind in ("verify_proof", "refute"):
             if bundle is None:
                 return _err(422, "missing_bundle", f"kind={parsed.kind} requires a .tar.gz bundle file")
-            raw_archive = await bundle.read(MAX_BUNDLE_ARCHIVE_BYTES + 1)
-            if len(raw_archive) > MAX_BUNDLE_ARCHIVE_BYTES:
-                return _err(413, "archive_too_large", f"bundle exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
+            archive_limit = BUNDLE_LIMITS[parsed.bundle_profile].max_archive_bytes
+            raw_archive = await bundle.read(archive_limit + 1)
+            if len(raw_archive) > archive_limit:
+                return _err(413, "archive_too_large", f"bundle exceeds {archive_limit} bytes")
             actual_sha = sha256_bytes(raw_archive)
             if parsed.bundle_sha256 and actual_sha != parsed.bundle_sha256.lower():
                 return _err(422, "bundle_sha256_mismatch", f"expected {parsed.bundle_sha256}, got {actual_sha}")
@@ -164,6 +165,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 expected_module=parsed.module,
                 expected_entry_file=parsed.entry_file,
                 main_community_graph=snap.community_graph,
+                bundle_profile=parsed.bundle_profile,
             )
             if not guard.ok:
                 if snap.main_sha is None and all(v.code == "unknown_external_import" for v in guard.violations):
@@ -310,6 +312,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             max_attempts=cfg.max_attempts,
             priority=parsed.priority,
             compile_profile=norm_compile_profile,
+            bundle_profile=parsed.bundle_profile,
             extra_compile_timeout_s=parsed.extra_compile_timeout_s,
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
             timeout_boost_reason=parsed.timeout_boost_reason,

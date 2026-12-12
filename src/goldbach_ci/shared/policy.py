@@ -1,13 +1,18 @@
-"""Policy v4 static guardrail: archive safety, 128 KiB limit, forbidden tokens, and DAG closure."""
+"""Policy v4 static guardrails for archives, bundle limits, Lean syntax, and DAG closure."""
 
 from __future__ import annotations
 
+import gzip
 import io
 import re
 import tarfile
+import zlib
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import PurePosixPath
 from typing import Any
+
+from .protocol import BundleProfile
 
 LEAN_TOOLCHAIN_LOCKED = "4.36.0"
 
@@ -15,8 +20,45 @@ MAX_SINGLE_FILE_BYTES = 128 * 1024  # 128 KiB hard ceiling per .lean file
 MAX_BUNDLE_FILES = 128  # <= 128 .lean files per submission
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024  # 16 MiB total source
 MAX_BUNDLE_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed .tar.gz cap
+EXTENDED_BUNDLE_ARCHIVE_BYTES = 24 * 1024 * 1024  # Allow gzip overhead on a 20 MiB tar.
+MAX_BUNDLE_DECOMPRESSED_BYTES = 18 * 1024 * 1024
+EXTENDED_BUNDLE_DECOMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
 MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 transitive external Conjectures.* modules
+
+
+@dataclass(frozen=True)
+class BundleLimits:
+    max_files: int | None
+    max_file_bytes: int | None
+    max_source_bytes: int
+    max_decompressed_bytes: int
+    max_archive_bytes: int
+
+
+BUNDLE_LIMITS = {
+    BundleProfile.STANDARD: BundleLimits(
+        MAX_BUNDLE_FILES,
+        MAX_SINGLE_FILE_BYTES,
+        MAX_BUNDLE_UNCOMPRESSED_BYTES,
+        MAX_BUNDLE_DECOMPRESSED_BYTES,
+        MAX_BUNDLE_ARCHIVE_BYTES,
+    ),
+    BundleProfile.EXTENDED: BundleLimits(
+        None,
+        MAX_SINGLE_FILE_BYTES,
+        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+        EXTENDED_BUNDLE_ARCHIVE_BYTES,
+    ),
+    BundleProfile.ADMIN: BundleLimits(
+        None,
+        None,
+        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+        EXTENDED_BUNDLE_ARCHIVE_BYTES,
+    ),
+}
 
 SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -260,28 +302,45 @@ def validate_statement_text(statement: str) -> list[GuardViolation]:
     return violations
 
 
-def extract_and_validate_tar_gz(raw_archive: bytes) -> tuple[dict[str, bytes], list[GuardViolation]]:
+def extract_and_validate_tar_gz(
+    raw_archive: bytes,
+    *,
+    bundle_profile: BundleProfile = BundleProfile.STANDARD,
+) -> tuple[dict[str, bytes], list[GuardViolation]]:
     """Safely unpack a pure-.lean .tar.gz in memory with strict anti-bomb and path checks."""
     violations: list[GuardViolation] = []
-    if len(raw_archive) > MAX_BUNDLE_ARCHIVE_BYTES:
+    limits = BUNDLE_LIMITS[bundle_profile]
+    if len(raw_archive) > limits.max_archive_bytes:
         return {}, [
-            GuardViolation("<archive>", "archive_too_large", f"archive exceeds {MAX_BUNDLE_ARCHIVE_BYTES} bytes")
+            GuardViolation("<archive>", "archive_too_large", f"archive exceeds {limits.max_archive_bytes} bytes")
         ]
 
     files: dict[str, bytes] = {}
     total_bytes = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(raw_archive), mode="r:gz") as tf:
-            for member in tf.getmembers():
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_archive), mode="rb") as gz:
+            tar_bytes = gz.read(limits.max_decompressed_bytes + 1)
+        if len(tar_bytes) > limits.max_decompressed_bytes:
+            return {}, [
+                GuardViolation(
+                    "<archive>",
+                    "decompressed_payload_too_large",
+                    f"decompressed tar exceeds {limits.max_decompressed_bytes} bytes",
+                )
+            ]
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            for member in tf:
                 raw_name = member.name.replace("\\", "/")
                 if raw_name.startswith("./"):
                     raw_name = raw_name[2:]
                 raw_name = raw_name.rstrip("/")
+                if member.size < 0:
+                    return {}, [GuardViolation(raw_name, "invalid_entry_size", "negative tar member size")]
                 if not raw_name or raw_name == ".":
                     continue
                 if member.isdir():
                     continue
-                if not member.isfile() or member.issym() or member.islnk():
+                if not member.isfile() or member.issparse():
                     violations.append(
                         GuardViolation(raw_name, "disallowed_entry_type", "only regular .lean files are allowed")
                     )
@@ -298,22 +357,22 @@ def extract_and_validate_tar_gz(raw_archive: bytes) -> tuple[dict[str, bytes], l
                 if not raw_name.endswith(".lean"):
                     violations.append(GuardViolation(raw_name, "non_lean_file", "only .lean files may be included"))
                     continue
-                if member.size > MAX_SINGLE_FILE_BYTES:
+                if limits.max_file_bytes is not None and member.size > limits.max_file_bytes:
                     violations.append(
                         GuardViolation(
                             raw_name,
                             "file_too_large",
-                            f"file size {member.size} exceeds {MAX_SINGLE_FILE_BYTES} bytes (128 KiB)",
+                            f"file size {member.size} exceeds {limits.max_file_bytes} bytes (128 KiB)",
                         )
                     )
                     continue
                 total_bytes += member.size
-                if total_bytes > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                if total_bytes > limits.max_source_bytes:
                     violations.append(
                         GuardViolation(
                             raw_name,
                             "bundle_too_large",
-                            f"uncompressed source exceeds {MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes (12 MiB)",
+                            f"uncompressed source exceeds {limits.max_source_bytes} bytes",
                         )
                     )
                     break
@@ -324,17 +383,13 @@ def extract_and_validate_tar_gz(raw_archive: bytes) -> tuple[dict[str, bytes], l
                 if fobj is None:
                     violations.append(GuardViolation(raw_name, "unreadable_entry", "failed to read archive entry"))
                     continue
-                blob = fobj.read(MAX_SINGLE_FILE_BYTES + 1)
-                if len(blob) > MAX_SINGLE_FILE_BYTES:
-                    violations.append(GuardViolation(raw_name, "file_too_large", "file stream exceeded 128 KiB"))
-                    continue
-                files[raw_name] = blob
-                if len(files) > MAX_BUNDLE_FILES:
+                files[raw_name] = fobj.read()
+                if limits.max_files is not None and len(files) > limits.max_files:
                     violations.append(
-                        GuardViolation("<archive>", "too_many_files", f"file count exceeds {MAX_BUNDLE_FILES}")
+                        GuardViolation("<archive>", "too_many_files", f"file count exceeds {limits.max_files}")
                     )
                     break
-    except (tarfile.TarError, OSError, EOFError) as exc:
+    except (tarfile.TarError, OSError, EOFError, RecursionError, zlib.error) as exc:
         return {}, [GuardViolation("<archive>", "invalid_targz", f"failed to read .tar.gz: {exc}")]
 
     if not files and not violations:
@@ -469,9 +524,10 @@ def validate_bundle(
     expected_module: str,
     expected_entry_file: str | None,
     main_community_graph: dict[str, list[str]],
+    bundle_profile: BundleProfile = BundleProfile.STANDARD,
 ) -> GuardResult:
     """Run complete Master-side Policy v4 validation and compute submission_dag + external_dag."""
-    files, violations = extract_and_validate_tar_gz(raw_archive)
+    files, violations = extract_and_validate_tar_gz(raw_archive, bundle_profile=bundle_profile)
     if violations:
         return GuardResult(ok=False, violations=violations)
 
@@ -577,31 +633,24 @@ def validate_bundle(
     if violations:
         return GuardResult(ok=False, violations=violations)
 
-    # DFS from entry_module to detect cycles and unreachable islands
-    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
-    reachable: set[str] = set()
+    # Restrict the cycle check to the graph reachable from the entry module.
+    reachable: dict[str, list[str]] = {}
+    pending = [expected_module]
+    while pending:
+        node = pending.pop()
+        if node not in reachable:
+            reachable[node] = submission_dag[node]
+            pending.extend(reachable[node])
+    try:
+        TopologicalSorter(reachable).prepare()
+    except CycleError as exc:
+        cycle = exc.args[1]
+        violation = GuardViolation(
+            module_to_path[cycle[0]], "import_cycle", f"cyclic import detected: {' -> '.join(cycle)}"
+        )
+        return GuardResult(ok=False, violations=[violation])
 
-    def dfs_local(node: str, stack: list[str]) -> None:
-        st = state.get(node, 0)
-        if st == 1:
-            cycle_path = " -> ".join(stack[stack.index(node) :] + [node])
-            violations.append(
-                GuardViolation(module_to_path[node], "import_cycle", f"cyclic import detected: {cycle_path}")
-            )
-            return
-        if st == 2:
-            return
-        state[node] = 1
-        reachable.add(node)
-        for dep in submission_dag.get(node, []):
-            dfs_local(dep, stack + [node])
-        state[node] = 2
-
-    dfs_local(expected_module, [])
-    if violations:
-        return GuardResult(ok=False, violations=violations)
-
-    unreachable = sorted(submission_mods - reachable)
+    unreachable = sorted(submission_mods - reachable.keys())
     if unreachable:
         for mod in unreachable:
             violations.append(

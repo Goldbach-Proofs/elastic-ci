@@ -22,6 +22,7 @@ import httpx2
 from ..shared.config import GitHubSyncConfig
 from ..shared.hashing import sha256_bytes
 from ..shared.policy import extract_and_validate_tar_gz, module_from_relpath, parse_imports_fast, relpath_from_module
+from ..shared.protocol import BundleProfile
 
 LOG = logging.getLogger("goldbach_ci.git_repo")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
@@ -528,7 +529,9 @@ class ProofRepoManager:
             committed: list[tuple[dict[str, Any], str]] = []
             for job, bundle_bytes in pending_jobs:
                 job_id = job["job_id"]
-                files, violations = extract_and_validate_tar_gz(bundle_bytes)
+                files, violations = extract_and_validate_tar_gz(
+                    bundle_bytes, bundle_profile=BundleProfile(job.get("bundle_profile", BundleProfile.STANDARD))
+                )
                 if violations or not files:
                     results.append(
                         {
@@ -562,7 +565,13 @@ class ProofRepoManager:
                         dst = work / rel
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         dst.write_bytes(content)
-                    await self._run_git_async(["add", *sorted(files.keys())], cwd=work)
+                    # An extended bundle can exceed the system argument length limit.
+                    pathspec = Path(tmp) / "paths"
+                    pathspec.write_bytes(b"".join(path.encode("utf-8") + b"\0" for path in sorted(files)))
+                    await self._run_git_async(
+                        ["--literal-pathspecs", "add", f"--pathspec-from-file={pathspec}", "--pathspec-file-nul"],
+                        cwd=work,
+                    )
 
                     submitter = (
                         SAFE_NAME_RE.sub("", str(job.get("submitter") or "contributor").strip())[:64] or "contributor"

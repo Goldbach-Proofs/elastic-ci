@@ -13,6 +13,7 @@ from typing import Any
 from ..shared.protocol import (
     TERMINAL_JOB_STATUSES,
     ArchiveStatus,
+    BundleProfile,
     JobDetailResponse,
     JobKind,
     JobListResponse,
@@ -64,6 +65,7 @@ class JobsMixin:
         target_main_sha: str | None = None,
         priority: int = 0,
         compile_profile: str | None = None,
+        bundle_profile: BundleProfile = BundleProfile.STANDARD,
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
         timeout_boost_reason: str = "",
@@ -82,7 +84,7 @@ class JobsMixin:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, priority, compile_profile,
+                    job_id, task_id, kind, tier, priority, compile_profile, bundle_profile,
                     extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
                     module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
@@ -92,7 +94,7 @@ class JobsMixin:
                     bundle_key, bundle_sha256, file_count, target_main_sha,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?,
                     ?, ?, ?,
@@ -110,6 +112,7 @@ class JobsMixin:
                     tier,
                     eff_priority,
                     compile_profile,
+                    bundle_profile.value,
                     extra_c,
                     extra_r,
                     boost_reason,
@@ -369,6 +372,7 @@ class JobsMixin:
         max_concurrent_boosted_per_submitter: int = 0,
         max_concurrent_priority_global: int = 0,
         max_concurrent_priority_per_submitter: int = 0,
+        supports_bundle_profiles: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
@@ -405,25 +409,16 @@ class JobsMixin:
                     "ORDER BY created_at ASC LIMIT 1",
                     (tier,),
                 ).fetchall()
-            elif not can_run_stmt:
-                # Mixed-version rolling upgrade safety: prevent pre-4.2.6 / pre-leck-0.4.0 workers
-                # from leasing check_statement jobs that require external dep compilation or `leck goal`.
-                candidates = self._conn.execute(
-                    "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind != 'check_statement' "
-                    "ORDER BY CASE "
-                    "WHEN kind = 'build_base_snapshot' THEN 0 "
-                    "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
-                    (tier,),
-                ).fetchall()
             else:
                 candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
+                    "AND (? OR kind != 'check_statement') "
+                    "AND (? OR bundle_profile = 'standard') "
                     "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
                     "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
-                    (tier,),
+                    (tier, can_run_stmt, supports_bundle_profiles),
                 ).fetchall()
             if not candidates:
                 return None

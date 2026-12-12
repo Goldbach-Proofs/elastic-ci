@@ -20,7 +20,8 @@ from goldbach_ci.master.preflight import run_master_preflight
 from goldbach_ci.master.storage import LocalStorage
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig
 from goldbach_ci.shared.hashing import sha256_bytes, sha256_text
-from goldbach_ci.shared.protocol import ResourceLimits, TrustLevel
+from goldbach_ci.shared.policy import MAX_SINGLE_FILE_BYTES, validate_bundle
+from goldbach_ci.shared.protocol import BundleProfile, ResourceLimits, TrustLevel
 from goldbach_ci.worker.agent import WorkerAgent
 from goldbach_ci.worker.preflight import run_worker_preflight
 
@@ -238,6 +239,111 @@ async def test_full_e2e_proof_pipeline_with_cold_dep_cache_and_logs(tmp_path: Pa
         spa = await client.get("/admin/jobs/job-e2e-001")
         assert spa.status_code == 200
         assert '<div id="app">' in spa.text
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_bundle_reaches_worker_and_git_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, store, _storage, repo, app = build_test_master(tmp_path, remote_cache=False)
+    module = "Conjectures.Cuts.TaskLarge"
+    entry = "lean/Conjectures/Cuts/TaskLarge.lean"
+    files = {f"{entry[:-5]}/Part{i}.lean": f"def p{i} : Nat := {i}\n".encode() for i in range(128)}
+    files[entry] = (
+        "".join(f"import {module}.Part{i}\n" for i in range(128)) + f"theorem {module} : True := trivial\n"
+    ).encode().ljust(MAX_SINGLE_FILE_BYTES + 1, b" ")
+    archive = make_targz(files)
+    meta = {
+        "job_id": "job-large-admin",
+        "task_id": "L-goldbach-large-admin",
+        "kind": "verify_proof",
+        "module": module,
+        "entry_file": entry,
+        "frozen_statement": "True",
+        "statement_sha256": sha256_text("True"),
+        "bundle_sha256": sha256_bytes(archive),
+        "bundle_profile": BundleProfile.ADMIN,
+        "submitter": "alice",
+        "submitter_github_id": 123,
+        "submitted_at": datetime.now(UTC).isoformat(),
+    }
+    jwt = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-large", tier="standard", trust=TrustLevel.TRUSTED)
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post(
+            "/ci/v4/jobs",
+            headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)},
+            files={"bundle": ("proof.tar.gz", archive, "application/gzip")},
+        )
+        assert response.status_code == 202, response.text
+        assert response.json()["file_count"] == 129
+        legacy_lease = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0",
+            headers={"Authorization": f"Bearer {jwt.jwt}"},
+            json={},
+        )
+        assert legacy_lease.status_code == 204
+        worker = WorkerAgent(
+            WorkerConfig(
+                master_url="http://testserver",
+                worker_jwt=jwt.jwt,
+                work_dir=str(tmp_path / "work"),
+                cache_dir=str(tmp_path / "cache"),
+                base_dir=str(tmp_path / "base"),
+                sandbox="subprocess",
+                mock_executor=True,
+            ),
+            http_client=client,
+        )
+        assert await worker.run_one_job(wait_s=1)
+        detail = (
+            await client.get(
+                f"/ci/v4/jobs/{meta['job_id']}",
+                headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            )
+        ).json()
+        assert detail["status"] == "accepted"
+        assert detail["manifest"]["files_sha256"] == {path: sha256_bytes(data) for path, data in files.items()}
+
+    [job] = store.list_pending_archives()
+    assert job["bundle_profile"] == "admin"
+    source_repo = tmp_path / "proof-repo"
+    source_repo.mkdir()
+    repo._run_git(["init", "-b", "main"], cwd=source_repo)
+    repo._run_git(
+        ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "Start"],
+        cwd=source_repo,
+    )
+    monkeypatch.setattr(repo, "git_dir", tmp_path / "mirror.git")
+    monkeypatch.setattr(repo.cfg, "remote_url", str(source_repo))
+    monkeypatch.setattr(repo.cfg, "enabled", True)
+
+    async def merge_local_branch(_committed, batch_branch, _base_branch):
+        repo._run_git(["merge", "--ff-only", batch_branch], cwd=source_repo)
+        sha = repo._run_git(["rev-parse", "HEAD"], cwd=source_repo).decode().strip()
+        return "test://proof-repo", 1, sha
+
+    monkeypatch.setattr(repo, "_open_and_merge_pr", merge_local_branch)
+    assert await app.state.runtime.run_merge_train_once() == 1
+    assert repo._run_git(["show", f"HEAD:{entry}"], cwd=source_repo) == files[entry]
+    archived_paths = repo._run_git(["ls-tree", "-r", "--name-only", "HEAD"], cwd=source_repo).decode().splitlines()
+    assert sorted(archived_paths) == sorted(files)
+    repo.sync_and_scan()
+    downstream = "Conjectures.Cuts.TaskAfterLarge"
+    result = validate_bundle(
+        make_targz(
+            {
+                "lean/Conjectures/Cuts/TaskAfterLarge.lean": (
+                    f"import {module}\ntheorem {downstream} : True := {module}\n"
+                ).encode(),
+            }
+        ),
+        expected_module=downstream,
+        expected_entry_file=None,
+        main_community_graph=repo.snapshot.community_graph,
+    )
+    assert result.ok, result.violations
+    assert len(result.external_dag) == len(files)
     store.close()
 
 
