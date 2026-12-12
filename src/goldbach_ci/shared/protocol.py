@@ -9,6 +9,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+class BundleProfile(StrEnum):
+    STANDARD = "standard"
+    EXTENDED = "extended"
+    ADMIN = "admin"
+
+
 class JobKind(StrEnum):
     VERIFY_PROOF = "verify_proof"
     CHECK_STATEMENT = "check_statement"
@@ -219,6 +225,7 @@ class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
     kind: Literal["verify_proof", "check_statement", "refute"]
+    bundle_profile: BundleProfile = BundleProfile.STANDARD
     tier: str = "standard"
     priority: int = Field(default=0, ge=0, le=10)
     compile_profile: str | None = None
@@ -387,6 +394,7 @@ class WorkerLeaseRequest(BaseModel):
     base_snapshot_id: str | None = None
     max_cpus: float | None = None
     max_memory_mb: int | None = None
+    supports_bundle_profiles: bool = False
 
 
 class WorkerLeaseResponse(BaseModel):
@@ -400,6 +408,7 @@ class WorkerLeaseResponse(BaseModel):
     lease_expires_at: datetime
     module: str
     entry_file: str | None = None
+    bundle_profile: BundleProfile = BundleProfile.STANDARD
     frozen_statement: str = ""
     statement_sha256: str = ""
     statement_imports: list[str] = Field(default_factory=list)

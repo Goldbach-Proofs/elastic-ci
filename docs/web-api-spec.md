@@ -85,6 +85,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 | `kind` | enum | 是 | `"verify_proof"` \| `"check_statement"` \| `"refute"` |
 | `tier` | string | 否 | 目标资源档位，默认 `"standard"`，可选 `"grh"` / `"statement"`（必须存在于 Master `[tiers.*]`） |
 | `compile_profile` | string \| null | 否 | 可选并发档位上限：`auto` / `8j2t` / `8j1t` / `4j2t` / `4j1t` / `2j2t` / `2j1t` / `1j1t` |
+| `bundle_profile` | enum | 否 | Web 根据投稿令牌权限选定 `standard`、`extended` 或 `admin`。缺省为 `standard`。此字段独立于资源档位与队列优先级。 |
 | `extra_compile_timeout_s` | int (`>=0`) | 否 | 可选编译超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_compile_timeout_s` 硬顶约束） |
 | `extra_replay_timeout_s` | int (`>=0`) | 否 | 可选内核重放超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_replay_timeout_s` 硬顶约束） |
 | `timeout_boost_reason` | string | 否 | 可选审计备注（最大 256 字符，如 `points_redemption:200pts`） |
@@ -106,7 +107,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 
 - **`202 Accepted`**：新建入队成功。
 - **`200 OK`**：幂等重入（相同 `job_id` 已存在）。
-- **`413 Payload Too Large`**：`bundle` 超过 20 MiB。
+- **`413 Payload Too Large`**：压缩后的 `bundle` 超过档位上限，`standard` 为 20 MiB，`extended` 和 `admin` 为 24 MiB。
 - **`422 Unprocessable Entity`**：`meta` 格式错误、`tier` 不存在、SHA-256 不匹配或未通过 Policy v4 静态预检。
 
 ```json
@@ -126,7 +127,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 #### Policy v4 入口静态预检规则（Master `<10ms` 同步拒绝）
 
 1. 压缩包必须为合法 `.tar.gz`，无路径穿越、无符号链接，仅包含 `lean/Conjectures/**` 下的 `.lean` 文件。
-2. 单文件 `<= 128 KiB`，总文件数 `<= 128`，未压缩源码总计 `<= 16 MiB`（`.tar.gz` `<= 20 MiB`），目录嵌套深度 `<= 3`。
+2. `standard` 最多 128 个文件、单文件 128 KiB、源码总计 16 MiB、解包后 tar 18 MiB。`extended` 取消文件数上限，保留 128 KiB 单文件上限。`admin` 也取消独立单文件上限。两个扩展档的解包后 tar 最多 20 MiB，包含头部和填充。目录嵌套深度最多 3 层。
 3. 路径与模块段名严格符合 `^[A-Z][A-Za-z0-9]*$`，UTF-8 编码且仅允许 LF 换行（禁止 CRLF）。
 4. 禁止禁用词（`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`implemented_by`、`extern`、`native_decide`、`set_option debug.`、`#eval`、`#print` 等）及以 `add_` 开头的非规范声明。
 5. 入口模块必须存在，提交内部 `import` 构成无环 DAG 且所有文件必须从入口可达（无孤岛文件）。

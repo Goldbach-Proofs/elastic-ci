@@ -19,6 +19,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -641,6 +642,7 @@ class WorkerAgent:
             base_snapshot_id=self._base_snapshot_id,
             max_cpus=self.cfg.max_cpus,
             max_memory_mb=self.cfg.max_memory_mb,
+            supports_bundle_profiles=True,
         )
         try:
             resp = await self._client.post(
@@ -860,7 +862,7 @@ class WorkerAgent:
                 ),
                 artifact_paths,
             )
-        files, viols = extract_and_validate_tar_gz(raw_archive)
+        files, viols = extract_and_validate_tar_gz(raw_archive, bundle_profile=lease.bundle_profile)
         if viols or not files:
             return (
                 JobResultRequest(
@@ -1646,7 +1648,7 @@ class WorkerAgent:
         if lease.bundle_get_url:
             await self._report_phase(lease, JobPhase.FETCHING_BUNDLE)
             raw_archive = await self._download_bytes(lease.bundle_get_url, category="bundle")
-            files, _ = extract_and_validate_tar_gz(raw_archive)
+            files, _ = extract_and_validate_tar_gz(raw_archive, bundle_profile=lease.bundle_profile)
             for rel, content in files.items():
                 files_sha256[rel] = sha256_bytes(content)
             entry_rel = lease.entry_file or relpath_from_module(lease.module)
@@ -2094,22 +2096,15 @@ class WorkerAgent:
     ) -> dict[str, str]:
         keys: dict[str, str] = {}
 
-        def resolve(mod: str) -> str:
-            if mod in keys:
-                return keys[mod]
-            dep_keys = [resolve(d) for d in dag.get(mod, []) if d in dag]
-            ck = compute_cache_key(
+        local_dag = {mod: [dep for dep in dag[mod] if dep in dag] for mod in sorted(dag)}
+        for mod in TopologicalSorter(local_dag).static_order():
+            keys[mod] = compute_cache_key(
                 base_snapshot_id=base_snapshot_id,
                 lean_version_id=lean_version,
                 module=mod,
                 source_sha256=src_hashes.get(mod, "0" * 64),
-                direct_import_keys=dep_keys,
+                direct_import_keys=[keys[dep] for dep in local_dag[mod]],
             )
-            keys[mod] = ck
-            return ck
-
-        for m in sorted(dag):
-            resolve(m)
         return keys
 
     async def _sleep(self, seconds: float) -> None:

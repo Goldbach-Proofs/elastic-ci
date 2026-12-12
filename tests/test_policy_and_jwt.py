@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import tarfile
 import time
@@ -10,8 +11,14 @@ import jwt
 import pytest
 
 from goldbach_ci.master.jwt_auth import JwtAuthError, issue_worker_jwt, verify_worker_jwt
-from goldbach_ci.shared.policy import MAX_SINGLE_FILE_BYTES, validate_bundle, validate_statement_text
-from goldbach_ci.shared.protocol import TrustLevel
+from goldbach_ci.shared.policy import (
+    EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+    MAX_SINGLE_FILE_BYTES,
+    extract_and_validate_tar_gz,
+    validate_bundle,
+    validate_statement_text,
+)
+from goldbach_ci.shared.protocol import BundleProfile, TrustLevel
 
 
 def make_targz(files: dict[str, bytes]) -> bytes:
@@ -71,6 +78,11 @@ def test_rejects_file_over_128kib() -> None:
     )
     assert not res.ok
     assert any(v.code == "file_too_large" for v in res.violations)
+    files, violations = extract_and_validate_tar_gz(archive, bundle_profile=BundleProfile.EXTENDED)
+    assert not files and [v.code for v in violations] == ["file_too_large"]
+    files, violations = extract_and_validate_tar_gz(archive, bundle_profile=BundleProfile.ADMIN)
+    assert files == {"lean/Conjectures/Cuts/TaskBig.lean": oversized}
+    assert not violations
 
 
 def test_allows_128_bundle_files_and_rejects_129() -> None:
@@ -99,6 +111,27 @@ def test_allows_128_bundle_files_and_rejects_129() -> None:
     )
     assert not res_bad.ok
     assert any(v.code == "too_many_files" for v in res_bad.violations)
+    res_extended = validate_bundle(
+        _make_n_files(129),
+        expected_module="Conjectures.Cuts.TaskMany",
+        expected_entry_file=None,
+        main_community_graph={},
+        bundle_profile=BundleProfile.EXTENDED,
+    )
+    assert res_extended.ok, res_extended.violations
+
+
+def test_extended_tar_budget_counts_headers_padding_and_trailing_data() -> None:
+    entry = "lean/Conjectures/Cuts/TaskBig.lean"
+    size = EXTENDED_BUNDLE_DECOMPRESSED_BYTES
+    data = b" " * (size - 3 * tarfile.BLOCKSIZE)
+    archive = make_targz({entry: data})
+    assert len(gzip.decompress(archive)) == size
+    files, violations = extract_and_validate_tar_gz(archive, bundle_profile=BundleProfile.ADMIN)
+    assert not violations
+    assert files == {entry: data}
+    files, violations = extract_and_validate_tar_gz(archive + gzip.compress(b"\0"), bundle_profile=BundleProfile.ADMIN)
+    assert not files and [v.code for v in violations] == ["decompressed_payload_too_large"]
 
 
 def test_rejects_cycle_and_unreachable_island() -> None:
